@@ -28,6 +28,7 @@ use crate::program::Term;
 impl Emit<'_> {
     pub(super) fn terminator(&mut self, pc: u64, inst: &Inst, term: Term, following: Option<u64>) -> Result<(), Skip> {
         self.at = pc;
+        self.code.at(Some(pc));
         match term {
             Term::Fall { next } => self.fall(next, following),
             Term::Jump { target } => {

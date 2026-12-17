@@ -17,6 +17,7 @@ impl Emit<'_> {
     pub(super) fn inst(&mut self, pc: u64, inst: &Inst) -> Result<(), Skip> {
         use Op::*;
         self.at = pc;
+        self.code.at(Some(pc));
         let (_, defs) = inst.uses_defs();
         let held = self.held;
         let result = match inst.op {

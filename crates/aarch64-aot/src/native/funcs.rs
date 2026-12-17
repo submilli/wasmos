@@ -18,6 +18,9 @@ pub enum Role {
     Callee(Callee),
 }
 
+/// What the name of each of them starts with in the module, before its ordinal.
+const NAME: &str = "__a64_native";
+
 const HELPERS: [Helper; 5] = [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Trap, Helper::Syscall];
 const ROLES: [Role; Funcs::COUNT as usize] = [
     Role::Enter,
@@ -33,6 +36,27 @@ const ROLES: [Role; Funcs::COUNT as usize] = [
     Role::Callee(Callee::Compiled(Helper::Trap)),
     Role::Callee(Callee::Compiled(Helper::Syscall)),
 ];
+
+impl Role {
+    /// The name the function with this role has in the module.
+    #[must_use]
+    pub fn name(self) -> String {
+        format!("{NAME}{}", Funcs::ordinal(self))
+    }
+
+    /// The role of the function of the module named `name`, if it is one of these.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        name.strip_prefix(NAME)?.parse::<usize>().ok().and_then(Funcs::role)
+    }
+
+    /// Whether a frame of the function is one of the code's, which has records below its
+    /// frame pointer (`frames`): the code itself, and the thunks it calls.
+    #[must_use]
+    pub fn keeps_records(self) -> bool {
+        matches!(self, Self::Callee(Callee::Code | Callee::Thunk(_)))
+    }
+}
 
 impl Funcs {
     pub const COUNT: u32 = 2 + 2 * HELPERS.len() as u32;

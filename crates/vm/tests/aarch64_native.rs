@@ -19,7 +19,7 @@ use aarch64_diff::cases::cases;
 use aarch64_diff::run::compare_on_the_processor;
 use support::{BaseImage, OsConfig, new_host, run_os_blocking, strs, wasm_config};
 use wasmos_abi::signal::{SIGILL, SIGSEGV, SIGTRAP};
-use wasmos_vm::{A64_NATIVE_ENV, CrashReason, Host, HostConfig, a64_native};
+use wasmos_vm::{A64_NATIVE_ENV, CrashReason, CrashReport, Host, HostConfig, a64_native};
 
 const HOW: &str = "in native code";
 
@@ -113,7 +113,7 @@ fn brk_and_udf_raise_sigtrap_and_sigill() {
     assert_eq!(run(&["traps"], &["/bin/traps"], &[]), passes("traps"));
 
     let elf = read("aarch64/traps.elf");
-    for (arg, sig, line) in [("brk", SIGTRAP, "about to brk\n"), ("udf", SIGILL, "about to udf\n")] {
+    for (arg, sig, line, offset) in [("brk", SIGTRAP, "about to brk\n", 1892), ("udf", SIGILL, "about to udf\n", 1924)] {
         let cfg = OsConfig {
             memory_max: 64 << 20,
             ..wasm_config(&elf, &["/bin/traps", arg], &[], b"")
@@ -123,6 +123,8 @@ fn brk_and_udf_raise_sigtrap_and_sigill() {
         assert_eq!(out.exit_code, 128 + i32::from(sig), "{arg}");
         let crash = out.main_crash().unwrap_or_else(|| panic!("{arg}: expected crash report"));
         assert_eq!(crash.signal, sig, "{arg}");
+        // `main`, at the instruction, and libc's start code that called it.
+        assert_eq!(frames(crash), [("sub_1011a8c", offset), ("sub_10127d0", 44), ("__a64_enter", 0)], "{arg}");
     }
 }
 
@@ -197,9 +199,15 @@ fn a_call_of_an_address_that_is_no_code_is_a_segfault() {
     }
 }
 
-/// A store to an address of no mapping is the same signal at the same address. The frames
-/// are not the same: the code is one function to the engine, so the report has that
-/// function where compiled code has one frame for each of the program's.
+/// The functions a crash report names, and where in each, the youngest first.
+fn frames(crash: &CrashReport) -> Vec<(&str, u64)> {
+    crash.frames.iter().map(|f| (f.func_name.as_deref().unwrap_or("?"), f.func_offset.unwrap_or(u64::MAX))).collect()
+}
+
+/// A store to an address of no mapping is the same signal at the same address, and the
+/// report has the same frames: the code is one function to the engine, but it says which
+/// instruction each of its addresses is, and its records on the host stack say which
+/// calls it is in (`docs/arch.md` §8.17).
 #[test]
 fn a_wild_store_is_a_segfault() {
     let cfg = OsConfig { memory_max: 64 << 20, ..wasm_config(&read("aarch64/crash.elf"), &["/bin/crash"], &[], b"") };
@@ -211,14 +219,9 @@ fn a_wild_store_is_a_segfault() {
     assert_eq!(crash.signal, SIGSEGV);
     assert_eq!(crash.reason, CrashReason::MemoryOutOfBounds);
     assert_eq!(crash.fault_address, Some(0x3000_0000));
-    let names: Vec<&str> = crash.frames.iter().filter_map(|f| f.func_name.as_deref()).collect();
-    let (entry, guest) = names.split_last().unwrap_or_else(|| panic!("no frames"));
-    assert_eq!(*entry, "__a64_enter", "{names:?}");
-    if a64_native() {
-        assert!(guest.iter().all(|name| name.starts_with("__a64_native")), "{names:?}");
-    } else {
-        assert!(guest.iter().all(|name| name.starts_with("sub_")), "{names:?}");
-    }
+    // `store` at the store, `middle`, `main`, libc's start code, then the module's entry.
+    let expected = [("sub_1010418", 8), ("sub_10103f0", 20), ("sub_10103c0", 36), ("sub_1010660", 44), ("__a64_enter", 0)];
+    assert_eq!(frames(crash), expected);
 }
 
 /// One vector in sixteen, as in `aarch64_differential.rs`: what the host's processor does

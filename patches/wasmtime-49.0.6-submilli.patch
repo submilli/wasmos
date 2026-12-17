@@ -1,5 +1,5 @@
 diff --git a/src/compile.rs b/src/compile.rs
-index deb540d..16ff393 100644
+index deb540d..8f15989 100644
 --- a/src/compile.rs
 +++ b/src/compile.rs
 @@ -65,6 +65,26 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
@@ -77,13 +77,18 @@ index deb540d..16ff393 100644
      ) {
          for (module, translation, functions) in translations {
              for (def_func_index, func_body_data) in functions {
-@@ -506,9 +536,14 @@ impl<'a> CompileInputs<'a> {
+@@ -505,10 +535,18 @@ impl<'a> CompileInputs<'a> {
+                     let func_body = func_body_data.body.clone();
                      let data = func_body.get_binary_reader();
                      let offset = data.original_position();
-                     let start_srcloc = FilePos::new(u32::try_from(offset).unwrap());
+-                    let start_srcloc = FilePos::new(u32::try_from(offset).unwrap());
 -                    let function = compiler
 -                        .compile_function(translation, key, func_body_data, types, &symbol)
 -                        .with_context(|| format!("failed to compile: {symbol}"))?;
++                    // submilli: a foreign source says where its function starts.
++                    let start_srcloc = foreign
++                        .and_then(|source| compiler.foreign_start_srcloc(source, def_func_index))
++                        .map_or_else(|| FilePos::new(u32::try_from(offset).unwrap()), FilePos::new);
 +                    // submilli: a foreign source replaces the Wasm body.
 +                    let function = match foreign {
 +                        Some(source) => compiler
@@ -156,6 +161,82 @@ index 6ccc8dd..0c23471 100644
      /// Same as [`CodeBuilder::compile_module`] except that it compiles a
      /// [`Component`] instead of a module.
      #[cfg(feature = "component-model")]
+diff --git a/src/config.rs b/src/config.rs
+index 53b6280..8eb3830 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -184,6 +184,8 @@ pub struct Config {
+     pub(crate) disabled_features: WasmFeatures,
+     pub(crate) wasm_backtrace_details_env_used: bool,
+     pub(crate) wasm_backtrace_max_frames: Option<NonZeroUsize>,
++    /// submilli: see [`Config::wasm_backtrace_frame_stack`].
++    pub(crate) wasm_backtrace_frame_stack: usize,
+     pub(crate) native_unwind_info: Option<bool>,
+     pub(crate) async_stack_size: usize,
+     pub(crate) async_stack_zeroing: bool,
+@@ -295,6 +297,7 @@ impl Config {
+             max_wasm_stack: 512 * 1024,
+             wasm_backtrace_details_env_used: false,
+             wasm_backtrace_max_frames: Some(DEFAULT_WASM_BACKTRACE_MAX_FRAMES),
++            wasm_backtrace_frame_stack: 0,
+             native_unwind_info: None,
+             enabled_features: WasmFeatures::empty(),
+             disabled_features: WasmFeatures::empty(),
+@@ -598,6 +601,19 @@ impl Config {
+         self
+     }
+ 
++    /// submilli: how many bytes of each frame's stack a backtrace keeps, from the
++    /// frame's stack pointer up to its frame pointer ([`FrameInfo::stack`]).
++    ///
++    /// A frame's stack pointer is known when the frame is not the youngest of
++    /// its activation, and for the frame that trapped on a host whose trap
++    /// handler reads it (arm64 Linux and macOS). The default, 0, keeps nothing.
++    ///
++    /// [`FrameInfo::stack`]: crate::FrameInfo::stack
++    pub fn wasm_backtrace_frame_stack(&mut self, bytes: usize) -> &mut Self {
++        self.wasm_backtrace_frame_stack = bytes;
++        self
++    }
++
+     /// Configures whether to generate native unwind information
+     /// (e.g. `.eh_frame` on Linux).
+     ///
+@@ -2187,6 +2203,19 @@ impl Config {
+         self
+     }
+ 
++    /// submilli: the largest funcref table, in elements, whose initial
++    /// contents are computed when a module is compiled instead of being
++    /// written by its startup function. Applies with
++    /// [`Config::table_lazy_init`].
++    ///
++    /// ## Default
++    ///
++    /// `1 << 20`.
++    pub fn precomputed_table_limit(&mut self, elements: u64) -> &mut Self {
++        self.tunables.precomputed_table_limit = Some(elements);
++        self
++    }
++
+     /// Configure the version information used in serialized and deserialized [`crate::Module`]s.
+     /// This effects the behavior of [`crate::Module::serialize()`], as well as
+     /// [`crate::Module::deserialize()`] and related functions.
+diff --git a/src/engine/serialization.rs b/src/engine/serialization.rs
+index b335db1..90a861b 100644
+--- a/src/engine/serialization.rs
++++ b/src/engine/serialization.rs
+@@ -319,6 +319,10 @@ impl Metadata<'_> {
+             // This doesn't affect compilation, it's just a runtime setting.
+             memory_reservation_for_growth: _,
+ 
++            // This only decides how table contents are computed: a module
++            // compiled under any value is correct under any other.
++            precomputed_table_limit: _,
++
+             // This does technically affect compilation but modules with/without
+             // trap information can be loaded into engines with the opposite
+             // setting just fine (it's just a section in the compiled file and
 diff --git a/src/runtime.rs b/src/runtime.rs
 index 883f10a..76c1d86 100644
 --- a/src/runtime.rs
@@ -394,6 +475,51 @@ index ab41825..88b9701 100644
  }
  
  /// A memory creator. Can be used to provide a memory creator
+diff --git a/src/runtime/module.rs b/src/runtime/module.rs
+index ea39b5e..772ed5d 100644
+--- a/src/runtime/module.rs
++++ b/src/runtime/module.rs
+@@ -1112,6 +1112,7 @@ impl Module {
+         self.env_module().defined_func_indices().map(move |idx| {
+             let key = FuncKey::DefinedWasmFunction(module_index, idx);
+             let loc = module.func_loc(key);
++            let module_offset = module.func_start_srcloc(key).file_offset().map(|o| o as usize);
+             let idx = module.module().func_index(idx);
+             ModuleFunction {
+                 module: module_index,
+@@ -1119,10 +1120,21 @@ impl Module {
+                 name: module.func_name(idx).map(|n| n.to_string()),
+                 offset: loc.start as usize,
+                 len: loc.length as usize,
++                module_offset,
+             }
+         })
+     }
+ 
++    /// submilli: what a frame whose program counter is at `text_offset` in
++    /// [`Module::text`] would be: the function, its source location and
++    /// symbols. `None` if no function of the module is there.
++    ///
++    /// The offset is that of the instruction itself, not of a return address
++    /// after it.
++    pub fn frame_info(&self, text_offset: usize) -> Option<crate::FrameInfo> {
++        crate::FrameInfo::new(self.clone(), text_offset)
++    }
++
+     pub(crate) fn id(&self) -> CompiledModuleId {
+         self.inner.module.unique_id()
+     }
+@@ -1231,6 +1243,10 @@ pub struct ModuleFunction {
+     pub offset: usize,
+     /// The byte length of this function in the text section.
+     pub len: usize,
++    /// submilli: the offset in the original module that the function starts
++    /// at, as a frame's [`FrameInfo::module_offset`](crate::FrameInfo::module_offset)
++    /// counts it.
++    pub module_offset: Option<usize>,
+ }
+ 
+ impl Drop for ModuleInner {
 diff --git a/src/runtime/store.rs b/src/runtime/store.rs
 index 1904167..b0a2144 100644
 --- a/src/runtime/store.rs
@@ -748,6 +874,125 @@ index 71c8883..662566e 100644
  }
  
  #[derive(Clone)]
+diff --git a/src/runtime/trap.rs b/src/runtime/trap.rs
+index e7d79cb..47240be 100644
+--- a/src/runtime/trap.rs
++++ b/src/runtime/trap.rs
+@@ -303,7 +303,7 @@ impl WasmBacktrace {
+ 
+     fn from_captured(
+         store: &StoreOpaque,
+-        runtime_trace: crate::runtime::vm::Backtrace,
++        mut runtime_trace: crate::runtime::vm::Backtrace,
+         trap_pc: Option<usize>,
+         max_frames: Option<NonZeroUsize>,
+     ) -> Self {
+@@ -328,7 +328,8 @@ impl WasmBacktrace {
+         let wasm_backtrace_details_env_used =
+             store.engine().config().wasm_backtrace_details_env_used;
+ 
+-        for frame in runtime_trace.frames() {
++        let mut stacks = runtime_trace.take_stacks();
++        for (index, frame) in runtime_trace.frames().enumerate() {
+             if wasm_trace.len() >= max_frames.get() {
+                 break;
+             }
+@@ -375,7 +376,8 @@ impl WasmBacktrace {
+             // let Some(..)` instead of the `unwrap` you might otherwise expect
+             // and we ignore frames from modules that were not registered in
+             // this store's module registry.
+-            if let Some((info, module)) = store.modules().lookup_frame_info(pc_to_lookup) {
++            if let Some((mut info, module)) = store.modules().lookup_frame_info(pc_to_lookup) {
++                info.stack = stacks.get_mut(index).and_then(Option::take);
+                 if wasm_trace.push(info).is_err() {
+                     // Better to return a partial backtrace than none.
+                     break;
+@@ -491,6 +493,61 @@ pub struct FrameInfo {
+     func_start: FilePos,
+     instr: Option<FilePos>,
+     symbols: Vec<FrameSymbol>,
++    /// submilli: see [`FrameInfo::stack`].
++    stack: Option<FrameStack>,
++}
++
++/// submilli: what a backtrace keeps of a frame's stack
++/// ([`Config::wasm_backtrace_frame_stack`](crate::Config::wasm_backtrace_frame_stack)).
++#[derive(Clone, Debug)]
++pub struct FrameStack {
++    sp: usize,
++    fp: usize,
++    words: Box<[usize]>,
++    link: Option<usize>,
++}
++
++impl FrameStack {
++    /// Copies the stack from `sp` up to `fp`, at most `bytes` of it.
++    ///
++    /// # Safety
++    ///
++    /// `sp` to `fp` is the stack of a frame that is live.
++    pub(crate) unsafe fn copy(sp: usize, fp: usize, link: Option<usize>, bytes: usize) -> Option<Self> {
++        let word = core::mem::size_of::<usize>();
++        if sp % word != 0 || fp < sp {
++            return None;
++        }
++        let len = (fp - sp).min(bytes) / word;
++        let mut words = TryVec::with_capacity(len).ok()?;
++        for index in 0..len {
++            // SAFETY: inside the live frame, as the caller says, and aligned.
++            let value = unsafe { core::ptr::read((sp + index * word) as *const usize) };
++            words.push(value).ok()?;
++        }
++        Some(FrameStack { sp, fp, words: words.into_boxed_slice().ok()?, link })
++    }
++
++    /// The frame's stack pointer: the address of the first of [`Self::words`].
++    pub fn sp(&self) -> usize {
++        self.sp
++    }
++
++    /// The frame's frame pointer.
++    pub fn fp(&self) -> usize {
++        self.fp
++    }
++
++    /// The words of the frame's stack from its stack pointer up: all of them
++    /// up to the frame pointer, or as many as the configuration keeps.
++    pub fn words(&self) -> &[usize] {
++        &self.words
++    }
++
++    /// The link register when the frame trapped, on a host that has one.
++    pub fn link(&self) -> Option<usize> {
++        self.link
++    }
+ }
+ 
+ impl FrameInfo {
+@@ -564,6 +621,7 @@ impl FrameInfo {
+             instr,
+             func_start,
+             symbols,
++            stack: None,
+         })
+     }
+ 
+@@ -629,7 +687,14 @@ impl FrameInfo {
+     /// configuration option.
+     pub fn func_offset(&self) -> Option<usize> {
+         let instr_offset = self.instr?.file_offset()?;
+-        Some((instr_offset - self.func_start.file_offset()?) as usize)
++        // submilli: a foreign function's code can be from before its start.
++        Some(instr_offset.checked_sub(self.func_start.file_offset()?)? as usize)
++    }
++
++    /// submilli: what the backtrace kept of this frame's stack, if anything
++    /// ([`Config::wasm_backtrace_frame_stack`](crate::Config::wasm_backtrace_frame_stack)).
++    pub fn stack(&self) -> Option<&FrameStack> {
++        self.stack.as_ref()
+     }
+ 
+     /// Returns the debug symbols found, if any, for this function frame.
 diff --git a/src/runtime/vm/instance.rs b/src/runtime/vm/instance.rs
 index 5be8d45..7001526 100644
 --- a/src/runtime/vm/instance.rs
@@ -993,11 +1238,273 @@ index e9d470a..3deb956 100644
 +        match *self {}
 +    }
  }
+diff --git a/src/runtime/vm/sys/unix/machports.rs b/src/runtime/vm/sys/unix/machports.rs
+index df0092a..22e3938 100644
+--- a/src/runtime/vm/sys/unix/machports.rs
++++ b/src/runtime/vm/sys/unix/machports.rs
+@@ -43,7 +43,7 @@
+ )]
+ 
+ use crate::runtime::module::lookup_code;
+-use crate::runtime::vm::traphandlers::{TrapRegisters, tls};
++use crate::runtime::vm::traphandlers::{TrapRegisters, TrapStack, tls};
+ use mach2::exc::*;
+ use mach2::exception_types::*;
+ use mach2::kern_return::*;
+@@ -371,6 +371,11 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+             );
+ 
+             let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap| {
++                // submilli: the stack pointer and LR at the trap, for the
++                // backtrace (`Config::wasm_backtrace_frame_stack`).
++                state.__x[5] = state.__sp;
++                state.__x[6] = state.__lr;
++
+                 // Clobber LR with the faulting PC, so unwinding resumes at the
+                 // faulting instruction. The previous value of LR has been saved
+                 // by the callee (in Cranelift generated code), so no need to
+@@ -458,16 +463,29 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+ /// a native backtrace once we've switched back to the thread itself. After
+ /// the backtrace is captured we can do the usual resumption back to the source
+ /// of the wasm code.
+-unsafe extern "C" fn unwind(pc: usize, fp: usize, fault1: usize, fault2: usize, trap: u8) -> ! {
++unsafe extern "C" fn unwind(
++    pc: usize,
++    fp: usize,
++    fault1: usize,
++    fault2: usize,
++    trap: u8,
++    #[cfg(target_arch = "aarch64")] sp: usize,
++    #[cfg(target_arch = "aarch64")] link: usize,
++) -> ! {
+     let handler = tls::with(|state| {
+         let state = state.unwrap();
+         let regs = TrapRegisters { pc, fp };
++        // submilli: what the backtrace keeps of the stack, on arm64.
++        #[cfg(target_arch = "aarch64")]
++        let stack = Some(TrapStack { sp, link: Some(link) });
++        #[cfg(not(target_arch = "aarch64"))]
++        let stack: Option<TrapStack> = None;
+         let faulting_addr = match fault1 {
+             0 => None,
+             _ => Some(fault2),
+         };
+         let trap = CompiledTrap::from_u8(trap).unwrap();
+-        state.set_jit_trap(regs, faulting_addr, trap);
++        state.set_jit_trap_on_stack(regs, stack, faulting_addr, trap);
+         state.entry_trap_handler()
+     });
+     unsafe {
+diff --git a/src/runtime/vm/sys/unix/signals.rs b/src/runtime/vm/sys/unix/signals.rs
+index 4f80189..28c4e9c 100644
+--- a/src/runtime/vm/sys/unix/signals.rs
++++ b/src/runtime/vm/sys/unix/signals.rs
+@@ -1,7 +1,7 @@
+ //! Trap handling on Unix based on POSIX signals.
+ 
+ use crate::prelude::*;
+-use crate::runtime::vm::traphandlers::{TrapRegisters, TrapTest, tls};
++use crate::runtime::vm::traphandlers::{TrapRegisters, TrapStack, TrapTest, tls};
+ use std::cell::RefCell;
+ use std::io;
+ use std::mem;
+@@ -83,7 +83,9 @@ fn foreach_handler(mut f: impl FnMut(*mut libc::sigaction, i32)) {
+ 
+     // Sometimes we need to handle SIGBUS too:
+     // - On Darwin, guard page accesses are raised as SIGBUS.
+-    if cfg!(target_vendor = "apple") || cfg!(target_os = "freebsd") {
++    // - On Linux, an embedder's linear memory may map a file, and an access past the end of
++    //   the file is raised as SIGBUS.
++    if cfg!(target_vendor = "apple") || cfg!(target_os = "freebsd") || cfg!(target_os = "linux") {
+         f(&raw mut PREV_SIGBUS, libc::SIGBUS);
+     }
+ 
+@@ -160,7 +162,8 @@ unsafe extern "C" fn trap_handler(
+             _ => None,
+         };
+         let regs = unsafe { get_trap_registers(context, signum) };
+-        let test = info.test_if_trap(regs, faulting_addr, |handler| {
++        let stack = unsafe { get_trap_stack(context) };
++        let test = info.test_if_trap_on_stack(regs, stack, faulting_addr, |handler| {
+             handler(signum, siginfo, context)
+         });
+ 
+@@ -343,6 +346,36 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+     }
+ }
+ 
++/// submilli: the stack pointer and link register at a trap, on arm64.
++#[allow(
++    clippy::cast_possible_truncation,
++    reason = "too fiddly to handle and wouldn't help much anyway"
++)]
++unsafe fn get_trap_stack(cx: *mut libc::c_void) -> Option<TrapStack> {
++    cfg_select! {
++        all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64") => {
++            let cx = unsafe { &*(cx as *const libc::ucontext_t) };
++            Some(TrapStack {
++                sp: cx.uc_mcontext.sp as usize,
++                link: Some(cx.uc_mcontext.regs[30] as usize),
++            })
++        }
++        all(target_vendor = "apple", target_arch = "aarch64") => {
++            unsafe {
++                let cx = &*(cx as *const libc::ucontext_t);
++                Some(TrapStack {
++                    sp: (*cx.uc_mcontext).__ss.__sp as usize,
++                    link: Some((*cx.uc_mcontext).__ss.__lr as usize),
++                })
++            }
++        }
++        _ => {
++            let _ = cx;
++            None
++        }
++    }
++}
++
+ /// Updates the siginfo context stored in `cx` to resume to `handler` up on
+ /// resumption while returning from the signal handler.
+ unsafe fn store_handler_in_ucontext(cx: *mut libc::c_void, handler: &Handler) {
 diff --git a/src/runtime/vm/traphandlers.rs b/src/runtime/vm/traphandlers.rs
-index 7ea34b1..91a293a 100644
+index 7ea34b1..af0207b 100644
 --- a/src/runtime/vm/traphandlers.rs
 +++ b/src/runtime/vm/traphandlers.rs
-@@ -1119,9 +1119,9 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
+@@ -51,6 +51,14 @@ pub(crate) struct TrapRegisters {
+     pub fp: usize,
+ }
+ 
++/// submilli: the stack pointer and the link register at a trap, where the
++/// trap handler reads them (`Config::wasm_backtrace_frame_stack`).
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct TrapStack {
++    pub sp: usize,
++    pub link: Option<usize>,
++}
++
+ /// Return value from `test_if_trap`.
+ pub(crate) enum TrapTest {
+     /// Not a wasm trap, need to delegate to whatever process handler is next.
+@@ -515,6 +523,8 @@ mod call_thread_state {
+         #[cfg(all(has_native_signals))]
+         pub(super) signal_handler: Option<*const SignalHandler>,
+         pub(super) capture_backtrace: bool,
++        /// submilli: `Config::wasm_backtrace_frame_stack`.
++        pub(super) frame_stack: usize,
+         #[cfg(feature = "coredump")]
+         pub(super) capture_coredump: bool,
+ 
+@@ -554,6 +564,7 @@ mod call_thread_state {
+                 #[cfg(all(has_native_signals))]
+                 signal_handler: store.signal_handler(),
+                 capture_backtrace: store.engine().config().wasm_backtrace_max_frames.is_some(),
++                frame_stack: store.engine().config().wasm_backtrace_frame_stack,
+                 #[cfg(feature = "coredump")]
+                 capture_coredump: store.engine().config().coredump_on_trap,
+                 vm_store_context: Cell::new(store.vm_store_context_ptr()),
+@@ -889,7 +900,8 @@ impl CallThreadState {
+                 // If doesn't yet already have a backtrace, and one's not been
+                 // captured yet, then assign one now.
+                 if !has_backtrace {
+-                    trap.backtrace = self.capture_backtrace(store.vm_store_context_mut(), None);
++                    trap.backtrace =
++                        self.capture_backtrace(store.vm_store_context_mut(), None, None);
+                     trap.coredumpstack = self.capture_coredump(store.vm_store_context_mut(), None);
+                 }
+             }
+@@ -937,12 +949,22 @@ impl CallThreadState {
+         &self,
+         limits: *const VMStoreContext,
+         trap_pc_and_fp: Option<(usize, usize)>,
++        trap_stack: Option<TrapStack>,
+     ) -> Option<Backtrace> {
+         if !self.capture_backtrace {
+             return None;
+         }
+ 
+-        Some(unsafe { Backtrace::new_with_trap_state(limits, self.unwinder, self, trap_pc_and_fp) })
++        Some(unsafe {
++            Backtrace::new_with_trap_state(
++                limits,
++                self.unwinder,
++                self,
++                trap_pc_and_fp,
++                trap_stack,
++                self.frame_stack,
++            )
++        })
+     }
+ 
+     pub(crate) fn iter<'a>(&'a self) -> impl Iterator<Item = &'a Self> + 'a {
+@@ -973,11 +995,24 @@ impl CallThreadState {
+     ///   this signal, nothing else to do.
+     /// * `TrapTest::Trap` - this is a wasm trap an the stack needs to be
+     ///   unwound now.
++    #[allow(dead_code, reason = "submilli: for the handlers that read no trap stack")]
+     pub(crate) fn test_if_trap(
+         &self,
+         regs: TrapRegisters,
+         faulting_addr: Option<usize>,
+         call_handler: impl FnOnce(&SignalHandler) -> bool,
++    ) -> TrapTest {
++        self.test_if_trap_on_stack(regs, None, faulting_addr, call_handler)
++    }
++
++    /// submilli: [`Self::test_if_trap`], with the stack pointer and link
++    /// register at the trap when the handler has them.
++    pub(crate) fn test_if_trap_on_stack(
++        &self,
++        regs: TrapRegisters,
++        stack: Option<TrapStack>,
++        faulting_addr: Option<usize>,
++        call_handler: impl FnOnce(&SignalHandler) -> bool,
+     ) -> TrapTest {
+         // First up see if any instance registered has a custom trap handler,
+         // in which case run them all. If anything handles the trap then we
+@@ -1005,14 +1040,27 @@ impl CallThreadState {
+ 
+         // If all that passed then this is indeed a wasm trap, so return the
+         // `Handler` setup in the original wasm frame.
+-        self.set_jit_trap(regs, faulting_addr, trap);
++        self.set_jit_trap_on_stack(regs, stack, faulting_addr, trap);
+         let entry_handler = self.entry_trap_handler();
+         TrapTest::Trap(entry_handler)
+     }
+ 
++    #[allow(dead_code, reason = "submilli: for the handlers that read no trap stack")]
+     pub(crate) fn set_jit_trap(
++        &self,
++        regs: TrapRegisters,
++        faulting_addr: Option<usize>,
++        trap: wasmtime_environ::CompiledTrap,
++    ) {
++        self.set_jit_trap_on_stack(regs, None, faulting_addr, trap);
++    }
++
++    /// submilli: [`Self::set_jit_trap`], with the stack pointer and link
++    /// register at the trap when the handler has them.
++    pub(crate) fn set_jit_trap_on_stack(
+         &self,
+         TrapRegisters { pc, fp, .. }: TrapRegisters,
++        stack: Option<TrapStack>,
+         faulting_addr: Option<usize>,
+         trap: wasmtime_environ::CompiledTrap,
+     ) {
+@@ -1022,8 +1070,11 @@ impl CallThreadState {
+             trap,
+         });
+         if let UnwindReason::Trap(Ok(trap)) = &mut unwind {
+-            trap.backtrace =
+-                self.capture_backtrace(self.vm_store_context.get().as_ptr(), Some((pc, fp)));
++            trap.backtrace = self.capture_backtrace(
++                self.vm_store_context.get().as_ptr(),
++                Some((pc, fp)),
++                stack,
++            );
+             trap.coredumpstack =
+                 self.capture_coredump(self.vm_store_context.get().as_ptr(), Some((pc, fp)));
+         }
+@@ -1119,9 +1170,9 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
  /// thread's current list pointed to by TLS is youngest-to-oldest links, while a
  /// suspended fiber stores oldest-to-youngest links.
  pub(crate) mod tls {
@@ -1009,7 +1516,7 @@ index 7ea34b1..91a293a 100644
      use crate::store::StoreOpaque;
  
      use super::CallThreadState;
-@@ -1200,7 +1200,26 @@ pub(crate) mod tls {
+@@ -1200,7 +1251,26 @@ pub(crate) mod tls {
      }
  
      pub use raw::initialize as tls_eager_initialize;
@@ -1037,7 +1544,7 @@ index 7ea34b1..91a293a 100644
      use wasmtime_unwinder::Unwind;
  
      /// Opaque state used to persist the state of the `CallThreadState`
-@@ -1308,7 +1327,7 @@ pub(crate) mod tls {
+@@ -1308,7 +1378,7 @@ pub(crate) mod tls {
              assert!(!range.contains(&p));
          }
  
@@ -1046,57 +1553,117 @@ index 7ea34b1..91a293a 100644
          pub(crate) fn trace_gc_roots(
              &mut self,
              modules: &ModuleRegistry,
-diff --git a/src/config.rs b/src/config.rs
-index 53b62803cbd7c6ce29eb1f16a0e1dc53b97d291a..90fb38d9dec16625afd2c668e018f13133fa0ec9 100644
---- a/src/config.rs
-+++ b/src/config.rs
-@@ -2187,6 +2187,19 @@ impl Config {
-         self
+diff --git a/src/runtime/vm/traphandlers/backtrace.rs b/src/runtime/vm/traphandlers/backtrace.rs
+index d2d530e..316a8af 100644
+--- a/src/runtime/vm/traphandlers/backtrace.rs
++++ b/src/runtime/vm/traphandlers/backtrace.rs
+@@ -26,8 +26,9 @@ use crate::runtime::store::StoreOpaque;
+ use crate::runtime::vm::stack_switching::VMStackChain;
+ use crate::runtime::vm::{
+     Unwind, VMStoreContext,
+-    traphandlers::{CallThreadState, tls},
++    traphandlers::{CallThreadState, TrapStack, tls},
+ };
++use crate::FrameStack;
+ #[cfg(all(feature = "gc", feature = "stack-switching"))]
+ use crate::vm::{VMContRef, stack_switching::VMStackState};
+ use core::ops::ControlFlow;
+@@ -36,8 +37,11 @@ use wasmtime_unwinder::Frame;
+ use wasmtime_unwinder::FrameCursor;
+ 
+ /// A WebAssembly stack trace.
++///
++/// submilli: with `Config::wasm_backtrace_frame_stack`, also the stack of each
++/// frame, by the frame's place in the trace.
+ #[derive(Debug)]
+-pub struct Backtrace(TryVec<Frame>);
++pub struct Backtrace(TryVec<Frame>, TryVec<Option<FrameStack>>);
+ 
+ /// One activation: information sufficient to trace an activation on a
+ /// frame as long as that frame remains alive.
+@@ -66,7 +70,7 @@ impl Activation {
+ impl Backtrace {
+     /// Returns an empty backtrace
+     pub fn empty() -> Backtrace {
+-        Backtrace(TryVec::new())
++        Backtrace(TryVec::new(), TryVec::new())
      }
  
-+    /// submilli: the largest funcref table, in elements, whose initial
-+    /// contents are computed when a module is compiled instead of being
-+    /// written by its startup function. Applies with
-+    /// [`Config::table_lazy_init`].
-+    ///
-+    /// ## Default
-+    ///
-+    /// `1 << 20`.
-+    pub fn precomputed_table_limit(&mut self, elements: u64) -> &mut Self {
-+        self.tunables.precomputed_table_limit = Some(elements);
-+        self
+     /// Capture the current Wasm stack in a backtrace.
+@@ -75,9 +79,16 @@ impl Backtrace {
+         let unwind = store.unwinder();
+         tls::with(|state| match state {
+             Some(state) => unsafe {
+-                Self::new_with_trap_state(vm_store_context, unwind, state, None)
++                Self::new_with_trap_state(
++                    vm_store_context,
++                    unwind,
++                    state,
++                    None,
++                    None,
++                    state.frame_stack,
++                )
+             },
+-            None => Backtrace(TryVec::new()),
++            None => Backtrace::empty(),
+         })
+     }
+ 
+@@ -91,24 +102,51 @@ impl Backtrace {
+         unwind: &dyn Unwind,
+         state: &CallThreadState,
+         trap_pc_and_fp: Option<(usize, usize)>,
++        trap_stack: Option<TrapStack>,
++        frame_stack: usize,
+     ) -> Backtrace {
+         let mut frames = TryVec::new();
++        let mut stacks = TryVec::new();
++        // submilli: the stack pointer of the next frame, which only the frame
++        // that trapped knows from the handler, and every other frame from the
++        // frame pointer of the one it called.
++        let mut next_sp = trap_stack.map(|stack| stack.sp);
++        let mut trap_link = trap_stack.and_then(|stack| stack.link);
+         let f = |activation: Activation| unsafe {
+-            wasmtime_unwinder::visit_frames(
++            let result = wasmtime_unwinder::visit_frames(
+                 unwind,
+                 activation.exit_pc,
+                 activation.exit_fp,
+                 activation.entry_trampoline_fp,
+-                |frame| match frames.push(frame) {
+-                    Ok(()) => ControlFlow::Continue(()),
+-                    Err(_) => ControlFlow::Break(()),
++                |frame| {
++                    if frame_stack != 0 {
++                        let link = trap_link.take();
++                        let stack = next_sp.and_then(|sp| FrameStack::copy(sp, frame.fp(), link, frame_stack));
++                        if stacks.push(stack).is_err() {
++                            return ControlFlow::Break(());
++                        }
++                        next_sp = frame.fp().checked_add(unwind.next_older_sp_from_fp_offset());
++                    }
++                    match frames.push(frame) {
++                        Ok(()) => ControlFlow::Continue(()),
++                        Err(_) => ControlFlow::Break(()),
++                    }
+                 },
+-            )
++            );
++            // The youngest frame of the next activation called the host.
++            next_sp = None;
++            trap_link = None;
++            result
+         };
+         unsafe {
+             Self::trace_with_trap_state(vm_store_context, state, trap_pc_and_fp, f);
+         }
+-        Backtrace(frames)
++        Backtrace(frames, stacks)
 +    }
 +
-     /// Configure the version information used in serialized and deserialized [`crate::Module`]s.
-     /// This effects the behavior of [`crate::Module::serialize()`], as well as
-     /// [`crate::Module::deserialize()`] and related functions.
-diff --git a/src/engine/serialization.rs b/src/engine/serialization.rs
-index b335db1cca8c9000ecccd3c8e1244449be714aae..90a861bbbd5d39578eda2f11847406bf7caebaef 100644
---- a/src/engine/serialization.rs
-+++ b/src/engine/serialization.rs
-@@ -319,6 +319,10 @@ impl Metadata<'_> {
-             // This doesn't affect compilation, it's just a runtime setting.
-             memory_reservation_for_growth: _,
- 
-+            // This only decides how table contents are computed: a module
-+            // compiled under any value is correct under any other.
-+            precomputed_table_limit: _,
-+
-             // This does technically affect compilation but modules with/without
-             // trap information can be loaded into engines with the opposite
-             // setting just fine (it's just a section in the compiled file and
-diff --git a/src/runtime/vm/sys/unix/signals.rs b/src/runtime/vm/sys/unix/signals.rs
-index 4f80189..5a6985d 100644
---- a/src/runtime/vm/sys/unix/signals.rs
-+++ b/src/runtime/vm/sys/unix/signals.rs
-@@ -83,7 +83,9 @@ fn foreach_handler(mut f: impl FnMut(*mut libc::sigaction, i32)) {
- 
-     // Sometimes we need to handle SIGBUS too:
-     // - On Darwin, guard page accesses are raised as SIGBUS.
--    if cfg!(target_vendor = "apple") || cfg!(target_os = "freebsd") {
-+    // - On Linux, an embedder's linear memory may map a file, and an access past the end of
-+    //   the file is raised as SIGBUS.
-+    if cfg!(target_vendor = "apple") || cfg!(target_os = "freebsd") || cfg!(target_os = "linux") {
-         f(&raw mut PREV_SIGBUS, libc::SIGBUS);
++    /// submilli: takes the stacks of the frames out of the trace.
++    pub(crate) fn take_stacks(&mut self) -> TryVec<Option<FrameStack>> {
++        core::mem::take(&mut self.1)
      }
  
+     /// Walk the current Wasm stack, calling `f` for each frame we walk.

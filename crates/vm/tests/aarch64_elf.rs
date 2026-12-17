@@ -297,11 +297,9 @@ fn a_wild_store_is_a_segfault_with_aarch64_frames() {
     assert_eq!(crash.fault_address, Some(0x3000_0000));
     // `store`, `middle`, `main`, libc's start code, then the module's entry loop. The binary is
     // stripped, so its functions are named by their address.
-    let names: Vec<&str> = crash.frames.iter().filter_map(|f| f.func_name.as_deref()).collect();
-    let (entry, guest) = names.split_last().unwrap_or_else(|| panic!("no frames"));
-    assert_eq!(*entry, "__a64_enter", "{names:?}");
-    assert!(guest.len() >= 4, "expected the whole call chain, got {names:?}");
-    assert!(guest.iter().all(|name| name.starts_with("sub_")), "{names:?}");
+    let frames: Vec<(&str, u64)> =
+        crash.frames.iter().map(|f| (f.func_name.as_deref().unwrap_or("?"), f.func_offset.unwrap_or(u64::MAX))).collect();
+    assert_eq!(frames, [("sub_1010418", 8), ("sub_10103f0", 20), ("sub_10103c0", 36), ("sub_1010660", 44), ("__a64_enter", 0)]);
 }
 
 #[test]

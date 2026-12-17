@@ -1,3 +1,19 @@
+diff --git a/src/address_map.rs b/src/address_map.rs
+index 4c02ff4..0251c18 100644
+--- a/src/address_map.rs
++++ b/src/address_map.rs
+@@ -215,8 +215,10 @@ impl Iterator for BlockEntries<'_> {
+             // ... and subsequent positions are sleb deltas from the previous
+             // non-none position.
+             Some(prev) => {
++                // submilli: the encoder writes the delta of any two
++                // positions, which need not fit in 32 bits.
+                 let delta = read_sleb(&mut self.block)?;
+-                prev.checked_add_signed(i32::try_from(delta).ok()?)?
++                u32::try_from(i64::from(prev).checked_add(delta)?).ok()?
+             }
+         };
+         self.prev_pos = Some(pos);
 diff --git a/src/builtin.rs b/src/builtin.rs
 index fa1db40..95d2980 100644
 --- a/src/builtin.rs
@@ -20,11 +36,39 @@ index fa1db40..95d2980 100644
              // Returns the current size of the passive `elem` segment.
              passive_elem_segment_len(vmctx: vmctx, elem: u32) -> size;
              // Returns the base address of the passive `elem` segment.
+diff --git a/src/compile/address_map.rs b/src/compile/address_map.rs
+index 0c382c9..756463f 100644
+--- a/src/compile/address_map.rs
++++ b/src/compile/address_map.rs
+@@ -266,6 +266,23 @@ mod tests {
+         assert_eq!(lookup_file_pos(&section, 0x1000), Some(FilePos::new(90)));
+     }
+ 
++    /// submilli: two positions of a block farther apart than 2^31.
++    #[test]
++    fn far_positions() {
++        let section = encode(&[(
++            0..0x100,
++            &[
++                map(0, FilePos::new(u32::MAX - 8)),
++                map(4, FilePos::new(0x10)),
++                map(8, FilePos::new(u32::MAX - 16)),
++            ],
++        )]);
++        assert_eq!(lookup_file_pos(&section, 0), Some(FilePos::new(u32::MAX - 8)));
++        assert_eq!(lookup_file_pos(&section, 4), Some(FilePos::new(0x10)));
++        assert_eq!(lookup_file_pos(&section, 8), Some(FilePos::new(u32::MAX - 16)));
++        assert_eq!(iterate_address_map(&section).unwrap().count(), 3);
++    }
++
+     #[test]
+     fn many_blocks() {
+         // Enough entries to span multiple blocks, mixing forward and backward
 diff --git a/src/compile/mod.rs b/src/compile/mod.rs
-index dbfd044..3384377 100644
+index dbfd044..3ddc9b2 100644
 --- a/src/compile/mod.rs
 +++ b/src/compile/mod.rs
-@@ -256,6 +256,28 @@ pub trait Compiler: Send + Sync {
+@@ -256,6 +256,40 @@ pub trait Compiler: Send + Sync {
          symbol: &str,
      ) -> Result<CompiledFunctionBody, CompileError>;
  
@@ -50,11 +94,23 @@ index dbfd044..3384377 100644
 +        )))
 +    }
 +
++    /// submilli: where in the original source the function `index` built from
++    /// `source` starts, for a frame's offset in its function, if the source
++    /// says (by default, the function's Wasm body).
++    fn foreign_start_srcloc(
++        &self,
++        source: &(dyn Any + Send + Sync),
++        index: DefinedFuncIndex,
++    ) -> Option<u32> {
++        let _ = (source, index);
++        None
++    }
++
      /// Compile a trampoline for an array-call host function caller calling the
      /// `index`th Wasm function.
      ///
 diff --git a/src/compile/module_environ.rs b/src/compile/module_environ.rs
-index 165013a2d95de9c98e8ef2966dab5d9b106af935..4af8cc62cdc2a02faae551e38bb5a1eac9de617c 100644
+index 165013a..4af8cc6 100644
 --- a/src/compile/module_environ.rs
 +++ b/src/compile/module_environ.rs
 @@ -1504,7 +1504,7 @@ impl ModuleTranslation<'_> {
@@ -101,7 +157,7 @@ index 165013a2d95de9c98e8ef2966dab5d9b106af935..4af8cc62cdc2a02faae551e38bb5a1ea
              }
  
 diff --git a/src/tunables.rs b/src/tunables.rs
-index 8e0c6f03ab88cee04ee00a7978a04ac70f29b7c6..6fc39e1f5eb7f5e918ca6494cb94834df7cba16c 100644
+index 8e0c6f0..6fc39e1 100644
 --- a/src/tunables.rs
 +++ b/src/tunables.rs
 @@ -113,6 +113,15 @@ define_tunables! {

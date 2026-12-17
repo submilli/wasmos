@@ -162,13 +162,19 @@ impl ForeignFunctionSource for GuestCode {
             None => self.unreached(index, cx),
             Some(role) => {
                 let first = index.as_u32().saturating_sub(Funcs::ordinal(role));
-                crate::machine::body(self.native(cx)?, role, first, cx).map(Some)
+                let srcloc = |pc: u64| self.layout.srcloc_bias.map(|_| self.layout.srcloc(pc)).filter(|&loc| loc != u32::MAX);
+                crate::machine::body(self.native(cx)?, role, first, &srcloc, cx).map(Some)
             }
         }
     }
 
     fn srcloc_range(&self, index: DefinedFuncIndex) -> Option<(u32, u32)> {
         self.layout.srcloc_bias?;
+        // The native code has locations of every function of the program.
+        if self.native_role(index) == Some(Role::Callee(Callee::Code)) {
+            let (start, end) = self.program.image.text_span();
+            return Some((self.layout.srcloc(start), self.layout.srcloc(end))).filter(|&(start, end)| start <= end && end != u32::MAX);
+        }
         let guest = index.index().checked_sub(SYNTHETIC_FUNCS as usize);
         match guest.and_then(|guest| self.program.functions.get(guest)) {
             Some(func) => Some((self.layout.srcloc(func.start), self.layout.srcloc(func.end))),

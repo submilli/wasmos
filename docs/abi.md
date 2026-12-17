@@ -1414,7 +1414,7 @@ Differences from Linux:
 
 ### 18.7 Backtraces
 
-As [16.7](#167-backtraces): one frame per function of the executable, named from the ELF symbol table (`sub_<address>` in a stripped file), with the source file and line of the instruction if the file has DWARF. With native code ([18.13](#1813-native-code-on-an-arm64-host)) the executable's frames are one.
+As [16.7](#167-backtraces): one frame per function of the executable, named from the ELF symbol table (`sub_<address>` in a stripped file), with the source file and line of the instruction if the file has DWARF. With native code ([18.13](#1813-native-code-on-an-arm64-host)) the frames are the same.
 
 ### 18.8 Threads
 
@@ -1483,7 +1483,6 @@ An AArch64 program, dynamically or statically linked, may write AArch64 instruct
 
 On an arm64 host the kernel can run an executable's code as the processor's own instructions instead of compiling it again ([`arch.md` 8.17](arch.md#817-aarch64-code-reused-on-arm64-hosts)). It does so for a statically linked executable, unless its environment has `WASMOS_A64_NATIVE=0`. Everything in this section 18 holds either way: the same instructions are accepted, with the same results, and system calls, signals, threads, `fork` and generated code are as described. What differs:
 
-- **Backtraces.** A crash report has one frame for the executable's code, `__a64_native1`, where [18.7](#187-backtraces) has a frame for each of its functions. The signal, its code and the fault address are the same.
 - **The stack pointer** has to be an address of the process: above the null page and inside the address space. An instruction that sets it to anything else raises `SIGSEGV` there, with the value as `si_addr`, where Linux faults at the first access through it. One that moves it out by adding or subtracting constants raises the signal by the end of the straight-line code it is in. A system call or a handler's return that leaves it outside ends the process with `SIGILL`, and so does a thread or a handler that starts with it outside.
 - **Exclusive loads and stores** are the host processor's. A store may fail where the kernel's own would not, because the processor lost its reservation, as it may on any arm64 machine; a program that tries again sees nothing of it.
 

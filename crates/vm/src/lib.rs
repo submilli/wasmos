@@ -41,6 +41,7 @@ pub(crate) mod linker;
 pub(crate) mod linker_backtrace;
 pub mod loader;
 pub(crate) mod memory;
+pub(crate) mod native_frames;
 pub mod metrics;
 pub mod module_cache;
 pub mod observability;

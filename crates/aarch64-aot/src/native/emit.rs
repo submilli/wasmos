@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 
-use super::buffer::{Code, Label};
+use super::buffer::{Code, Helper, Label};
 use super::polls;
 use super::plan::{Loan, Regs};
 use super::weigh::{needs_frame, total, weigh, Weight};
@@ -62,20 +62,15 @@ pub(super) struct Func {
     pub exit: Label,
     /// Runs compiled code at `t0` and returns what it returns.
     pub leave: Label,
-    pub fault: Label,
-    pub trap: Label,
     /// Its loops that have registers in places of their own.
     pub regions: Vec<Region>,
     /// The one whose code is being built, if it is one's.
     pub region: Option<usize>,
-    /// With the region each is built for.
-    pub stubs: VecDeque<(Option<usize>, Stub)>,
+    /// With the region each is built for, and the guest instruction.
+    pub stubs: VecDeque<(Option<usize>, Option<u64>, Stub)>,
     /// Whether a conditional branch reaches anywhere in the function, and a bit test.
     pub near: bool,
     pub very_near: bool,
-    /// Whether anything jumped to `fault` or `trap`.
-    pub faults: bool,
-    pub traps: bool,
     pub windows: Windows,
     /// Whether the block being built has an access to memory of this code's own in one.
     pub spoiled: bool,
@@ -258,6 +253,7 @@ impl<'a> Emit<'a> {
         }
         let none = emit.code.label();
         emit.enter(None);
+        emit.code.at(None);
         emit.f = Func::new(&mut emit.code, 0, 0, 0, false, none);
         (emit.f.near, emit.f.very_near) = (true, true);
         emit.shared();
@@ -312,6 +308,7 @@ impl<'a> Emit<'a> {
         self.f.near = bytes < 1 << 20;
         self.f.very_near = bytes < 1 << 15;
         self.f.windows = Windows::of(blocks);
+        self.code.at(Some(func.start));
         self.code.bind(entry);
         if framed {
             let full = self.code.label();
@@ -333,16 +330,15 @@ impl<'a> Emit<'a> {
             self.held = None;
             self.drift = 0;
             let following = blocks.get(n.saturating_add(1)).map(|next| next.start);
-            let mark = (self.code.mark(), self.f.stubs.len(), self.f.faults, self.f.traps);
+            let mark = (self.code.mark(), self.f.stubs.len());
             let left = self.left.get(index).is_some_and(|left| left.contains(&block.start));
             if left || self.block(block, following).is_err() {
                 self.code.rollback(mark.0);
                 self.f.stubs.truncate(mark.1);
-                self.f.faults = mark.2;
-                self.f.traps = mark.3;
                 skipped = skipped.saturating_add(1);
                 self.f.skipped.push(block.start);
                 self.enter(region);
+                self.code.at(Some(block.start));
                 self.mov(self.regs.t0, block.start);
                 self.give_back();
                 self.code.b(self.f.leave);
@@ -360,6 +356,7 @@ impl<'a> Emit<'a> {
 
     fn built(&mut self, block: &Block, following: Option<u64>) -> Result<(), Skip> {
         self.at = block.start;
+        self.code.at(Some(block.start));
         if polls::polls(block, (self.f.start, self.f.end), &self.polled) {
             // It reads the engine's epoch.
             if self.spoils(false) {
@@ -381,11 +378,9 @@ impl<'a> Emit<'a> {
         match (block.term, last) {
             (Term::Fall { next }, _) => self.fall(next, following),
             (Term::Trap, Some((pc, inst))) => {
-                self.f.traps = true;
+                self.code.at(Some(*pc));
                 self.mov(self.regs.t0, if inst.op == Op::Brk { u64::from(inst.word) } else { 0 });
-                self.mov(self.regs.t1, *pc);
-                self.give_back();
-                self.code.b(self.f.trap);
+                self.raise(Helper::Trap, *pc);
                 Ok(())
             }
             (term, Some((pc, inst))) => self.terminator(*pc, inst, term, following),
@@ -404,15 +399,11 @@ impl Func {
             entry,
             exit: code.label(),
             leave: code.label(),
-            fault: code.label(),
-            trap: code.label(),
             regions: Vec::new(),
             region: None,
             stubs: VecDeque::new(),
             near: false,
             very_near: false,
-            faults: false,
-            traps: false,
             windows: Windows::default(),
             spoiled: false,
             skipped: Vec::new(),

@@ -117,12 +117,13 @@ pub(crate) fn symbolize_wasm_backtrace(
     let mut out = Vec::new();
     let mut truncated = raw_frames.len() >= ENGINE_BACKTRACE_MAX_FRAMES;
 
-    for frame in raw_frames {
+    for shown in crate::native_frames::shown(raw_frames) {
+        let frame = &*shown.info;
         let (module_id, module_path) =
             resolve_module_id_and_path(modules, frame.module(), fallback_exe);
-        let func_index = frame.func_index();
+        let func_index = shown.func_index();
         let module_offset = frame.module_offset().and_then(|o| u64::try_from(o).ok());
-        let func_offset = frame.func_offset().and_then(|o| u64::try_from(o).ok());
+        let func_offset = shown.func_offset().and_then(|o| u64::try_from(o).ok());
         let (pc_offset, is_func_index) = match module_offset.and_then(|o| u32::try_from(o).ok()) {
             Some(off) => (off, false),
             None => (func_index, true),
@@ -133,7 +134,7 @@ pub(crate) fn symbolize_wasm_backtrace(
                 truncated = true;
                 break;
             }
-            let raw_name = frame.func_name().map(str::to_string);
+            let raw_name = shown.func_name().map(str::to_string);
             let func_name = raw_name.as_deref().map(demangle_symbol);
             let pc = WasmFramePc {
                 module_id,
@@ -169,7 +170,7 @@ pub(crate) fn symbolize_wasm_backtrace(
                 let is_outermost = sym_idx.saturating_add(1) == sym_count;
                 let raw_name = sym.name().map(str::to_string).or_else(|| {
                     is_outermost
-                        .then(|| frame.func_name().map(str::to_string))
+                        .then(|| shown.func_name().map(str::to_string))
                         .flatten()
                 });
                 let func_name = raw_name.as_deref().map(demangle_symbol);

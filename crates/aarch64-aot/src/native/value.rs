@@ -114,7 +114,6 @@ impl Emit<'_> {
         self.code.emit(asm::lsr(t1, t1, self.host.address_bits as u8));
         self.jump_if_not_zero(t1, at);
         self.later(Stub::Left { at, pc: self.at });
-        self.f.faults = true;
     }
 
     /// The host register to compute a guest register's new value in.
@@ -152,7 +151,6 @@ impl Emit<'_> {
         self.code.emit(asm::lsr(other, other, self.host.address_bits as u8));
         self.jump_if_not_zero(other, at);
         self.later(Stub::Fault { at, pc: self.at, guest: scratch, offset: 0 });
-        self.f.faults = true;
         self.code.emit(asm::sub_imm(host, scratch, NULL_PAGES, true));
         self.code.emit(asm::and_imm(host, host, self.host.space()).unwrap_or(asm::UDF));
         self.code.emit(asm::add_reg(host, mem, host));

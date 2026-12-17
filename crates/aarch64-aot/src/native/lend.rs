@@ -63,8 +63,9 @@ impl Emit<'_> {
         }
     }
 
-    /// Code for after the function's blocks, built for the region this is.
+    /// Code for after the function's blocks, built for the region this is and from the
+    /// guest instruction this is.
     pub(super) fn later(&mut self, stub: Stub) {
-        self.f.stubs.push_back((self.f.region, stub));
+        self.f.stubs.push_back((self.f.region, self.code.pc(), stub));
     }
 }

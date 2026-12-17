@@ -74,7 +74,7 @@ index 3abf843..037442e 100644
          && heap.memory.minimum_byte_size().unwrap_or(u64::MAX) <= memory_reservation
          && !heap.memory.memory_may_move(&memory_tunables)
 diff --git a/src/compiler.rs b/src/compiler.rs
-index 980a498..f2a80c5 100644
+index 980a498..1cbb2f3 100644
 --- a/src/compiler.rs
 +++ b/src/compiler.rs
 @@ -62,6 +62,10 @@ struct CompilerContext {
@@ -96,7 +96,7 @@ index 980a498..f2a80c5 100644
          }
      }
  }
-@@ -609,6 +614,158 @@ impl wasmtime_environ::Compiler for Compiler {
+@@ -609,6 +614,167 @@ impl wasmtime_environ::Compiler for Compiler {
          })
      }
  
@@ -106,6 +106,15 @@ index 980a498..f2a80c5 100644
 +    /// Everything around the body is what `compile_function` sets up: the
 +    /// Wasm-call signature for the function's declared type, the function
 +    /// name, the `FuncEnvironment`, and the stack-limit and epoch prologue.
++    fn foreign_start_srcloc(
++        &self,
++        source: &(dyn Any + Send + Sync),
++        index: DefinedFuncIndex,
++    ) -> Option<u32> {
++        let crate::foreign::ForeignCode(source) = source.downcast_ref::<crate::foreign::ForeignCode>()?;
++        source.srcloc_range(index).map(|(start, _)| start)
++    }
++
 +    fn compile_foreign_function(
 +        &self,
 +        translation: &ModuleTranslation<'_>,
@@ -255,7 +264,7 @@ index 980a498..f2a80c5 100644
      fn compile_trampoline(
          &self,
          translation: Option<&ModuleTranslation<'_>>,
-@@ -1074,7 +1231,10 @@ impl InliningCompiler for Compiler {
+@@ -1074,7 +1240,10 @@ impl InliningCompiler for Compiler {
          symbol: &str,
      ) -> Result<()> {
          log::trace!("finish compiling {symbol:?}");
@@ -267,7 +276,7 @@ index 980a498..f2a80c5 100644
          debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
          let cx = func_body
              .code
-@@ -1704,13 +1864,15 @@ impl FunctionCompiler<'_> {
+@@ -1704,13 +1873,15 @@ impl FunctionCompiler<'_> {
  
          if let Some((body, tunables)) = body_and_tunables {
              let data = body.get_binary_reader();

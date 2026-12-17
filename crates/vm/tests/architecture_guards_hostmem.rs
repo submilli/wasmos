@@ -224,15 +224,18 @@ fn bulk_memory_operations_are_fault_safe_and_active_data_is_refused() {
     };
 
     // Host calls: both builtins can fail, and both ask the memory before they touch it. The
-    // third vendored crate changes only for that, for the foreign-code hook's trait method, and
-    // for the size up to which a table is computed at compile time (`docs/arch.md` §15).
+    // third vendored crate changes only for that, for the foreign-code hook's trait methods,
+    // for the size up to which a table is computed at compile time, and for the address map's
+    // decoding of a large position delta (`docs/arch.md` §15).
     let environ_patch = read_text(&root.join("patches/wasmtime-environ-49.0.6-submilli.patch"));
     let environ_files: Vec<&str> =
         environ_patch.lines().filter_map(|l| l.strip_prefix("diff --git a/")).collect();
     assert_eq!(
         environ_files,
         [
+            "src/address_map.rs b/src/address_map.rs",
             "src/builtin.rs b/src/builtin.rs",
+            "src/compile/address_map.rs b/src/compile/address_map.rs",
             "src/compile/mod.rs b/src/compile/mod.rs",
             "src/compile/module_environ.rs b/src/compile/module_environ.rs",
             "src/tunables.rs b/src/tunables.rs",

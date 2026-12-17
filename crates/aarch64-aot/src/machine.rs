@@ -21,8 +21,15 @@ fn unsupported(what: &str) -> WasmError {
 }
 
 /// The body of the native function with `role`, which is not one compiled from IR;
-/// `first` is the first of them.
-pub(crate) fn body(native: &Native, role: Role, first: u32, cx: &ForeignMachineCx<'_>) -> WasmResult<ForeignMachineCode> {
+/// `first` is the first of them. `srcloc` is the source location of a guest instruction
+/// (`Layout::srcloc`), if it has one.
+pub(crate) fn body(
+    native: &Native,
+    role: Role,
+    first: u32,
+    srcloc: &dyn Fn(u64) -> Option<u32>,
+    cx: &ForeignMachineCx<'_>,
+) -> WasmResult<ForeignMachineCode> {
     let too_large = || unsupported("the context is too large");
     let made;
     let (blob, alignment) = match role {
@@ -42,7 +49,7 @@ pub(crate) fn body(native: &Native, role: Role, first: u32, cx: &ForeignMachineC
             (&made, None)
         }
     };
-    machine_code(blob, alignment, first, cx)
+    machine_code(blob, alignment, first, srcloc, cx)
 }
 
 /// The body of a guest function that compiled code runs nothing of (`Native::runs_compiled`):
@@ -52,19 +59,25 @@ pub(crate) fn body(native: &Native, role: Role, first: u32, cx: &ForeignMachineC
 pub(crate) fn resume_stub(resume: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<ForeignMachineCode> {
     let mut names = PrimaryMap::new();
     let target = names.push(cx.func_name(resume));
-    let buffer = finish(&thunk::tail_stub(), &mut |_| target)?;
+    let buffer = finish(&thunk::tail_stub(), &|_| None, &mut |_| target)?;
     Ok(ForeignMachineCode { buffer, names, alignment: None })
 }
 
 /// `blob` as a function body; `first` is the first of the native code's functions, which
 /// are what it may call.
-fn machine_code(blob: &Blob, alignment: Option<u32>, first: u32, cx: &ForeignMachineCx<'_>) -> WasmResult<ForeignMachineCode> {
+fn machine_code(
+    blob: &Blob,
+    alignment: Option<u32>,
+    first: u32,
+    srcloc: &dyn Fn(u64) -> Option<u32>,
+    cx: &ForeignMachineCx<'_>,
+) -> WasmResult<ForeignMachineCode> {
     let mut names = PrimaryMap::new();
     let mut name = |callee: Callee| {
         let index = first.saturating_add(Funcs::ordinal(Role::Callee(callee)));
         names.push(cx.func_name(DefinedFuncIndex::from_u32(index)))
     };
-    let buffer = finish(blob, &mut name)?;
+    let buffer = finish(blob, srcloc, &mut name)?;
     Ok(ForeignMachineCode { buffer, names, alignment })
 }
 
@@ -114,11 +127,17 @@ fn vm(cx: &ForeignMachineCx<'_>) -> WasmResult<Vm> {
 
 type Buffer = cranelift_codegen::MachBufferFinalized<cranelift_codegen::Final>;
 
-/// `blob` as the engine takes a function body.
+/// `blob` as the engine takes a function body. Each word built from a guest instruction
+/// has the instruction's source location, as compiled code's do: that is how a crash report
+/// knows the instruction from the host address (`docs/arch.md` §8.17).
 #[cfg(target_arch = "aarch64")]
-fn finish(blob: &Blob, name: &mut dyn FnMut(Callee) -> ir::UserExternalNameRef) -> WasmResult<Buffer> {
+fn finish(
+    blob: &Blob,
+    srcloc: &dyn Fn(u64) -> Option<u32>,
+    name: &mut dyn FnMut(Callee) -> ir::UserExternalNameRef,
+) -> WasmResult<Buffer> {
     use cranelift_codegen::binemit::Reloc;
-    use cranelift_codegen::ir::TrapCode;
+    use cranelift_codegen::ir::{RelSourceLoc, TrapCode};
     use cranelift_codegen::isa::aarch64::inst::Inst;
     use cranelift_codegen::{MachBuffer, VCodeConstants};
     use wasmtime_internal_cranelift::TRAP_UNREACHABLE;
@@ -127,8 +146,27 @@ fn finish(blob: &Blob, name: &mut dyn FnMut(Callee) -> ir::UserExternalNameRef) 
 
     let mut buffer = MachBuffer::<Inst>::new();
     let (mut traps, mut calls) = (blob.traps.iter().peekable(), blob.calls.iter().peekable());
+    let mut pcs = blob.pcs.iter().peekable();
     let mut named: Vec<(Callee, ir::UserExternalNameRef)> = Vec::new();
+    // Every instruction is in a run of one location, the code's own in a run of none: an
+    // address of them is never taken for the guest instruction before it.
+    let end = blob.code.saturating_mul(4);
+    let mut run = false;
     for (&word, at) in blob.words.iter().zip((0_u32..).step_by(4)) {
+        let starts = match pcs.next_if(|&&(offset, _)| offset == at) {
+            Some(&(_, pc)) => Some(pc),
+            None => (at == 0).then_some(None),
+        };
+        if let Some(pc) = starts.filter(|_| at < end) {
+            if run {
+                buffer.end_srcloc();
+            }
+            buffer.start_srcloc(pc.and_then(srcloc).map_or_else(RelSourceLoc::default, RelSourceLoc::new));
+            run = true;
+        } else if run && at == end {
+            buffer.end_srcloc();
+            run = false;
+        }
         if let Some(&(_, trap)) = traps.next_if(|&&(offset, _)| offset == at) {
             buffer.add_trap(match trap {
                 Trap::Memory => TrapCode::HEAP_OUT_OF_BOUNDS,
@@ -147,15 +185,19 @@ fn finish(blob: &Blob, name: &mut dyn FnMut(Callee) -> ir::UserExternalNameRef) 
         }
         buffer.put4(word);
     }
-    if traps.next().is_some() || calls.next().is_some() {
+    if run {
+        buffer.end_srcloc();
+    }
+    if traps.next().is_some() || calls.next().is_some() || pcs.next().is_some() {
         return Err(unsupported("a record is out of order"));
     }
     let buffer = buffer.finish(&VCodeConstants::with_capacity(0), &mut Default::default());
-    Ok(buffer.apply_base_srcloc(ir::SourceLoc::default()))
+    // The locations are the module's own, from no base.
+    Ok(buffer.apply_base_srcloc(ir::SourceLoc::new(0)))
 }
 
 /// The engine builds a function body only with the instruction type of its own target.
 #[cfg(not(target_arch = "aarch64"))]
-fn finish(_: &Blob, _: &mut dyn FnMut(Callee) -> ir::UserExternalNameRef) -> WasmResult<Buffer> {
+fn finish(_: &Blob, _: &dyn Fn(u64) -> Option<u32>, _: &mut dyn FnMut(Callee) -> ir::UserExternalNameRef) -> WasmResult<Buffer> {
     Err(unsupported("the host is not arm64"))
 }

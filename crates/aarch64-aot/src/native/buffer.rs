@@ -75,6 +75,8 @@ pub struct Mark {
     fixups: usize,
     traps: usize,
     calls: usize,
+    pcs: usize,
+    pc: Option<(u32, Option<u64>)>,
 }
 
 /// A branch that does not reach its target, or a place that was never given.
@@ -89,6 +91,8 @@ pub struct Code {
     fixups: Vec<Fixup>,
     traps: Vec<(u32, Trap)>,
     calls: Vec<(u32, Callee)>,
+    /// From each of these words on, the guest instruction the code is built from (`Code::at`).
+    pcs: Vec<(u32, Option<u64>)>,
     /// Where what is not instructions starts.
     data: Option<u32>,
 }
@@ -102,6 +106,10 @@ pub struct Blob {
     pub traps: Vec<(u32, Trap)>,
     /// `bl` and `b` instructions whose target is another function of the module.
     pub calls: Vec<(u32, Callee)>,
+    /// From each of these offsets on, the address of the guest instruction the code is
+    /// built from, or `None` for code of its own. In order; the first is at 0, unless the
+    /// code says nothing of it.
+    pub pcs: Vec<(u32, Option<u64>)>,
 }
 
 impl Code {
@@ -189,8 +197,39 @@ impl Code {
         self.traps.push((self.here(), trap));
     }
 
+    /// The words emitted from here on are built from the guest instruction at `pc`, or with
+    /// `None`, are the code's own: what a crash report says a host address is.
+    pub fn at(&mut self, pc: Option<u64>) {
+        let here = self.here();
+        match self.pcs.last().copied() {
+            Some((_, last)) if last == pc => {}
+            None if pc.is_none() => {}
+            // Nothing was emitted for the one before: this one takes its place.
+            Some((from, _)) if from == here => {
+                self.pcs.pop();
+                // With none before, the code is its own.
+                if self.pcs.last().and_then(|&(_, before)| before) != pc {
+                    self.pcs.push((here, pc));
+                }
+            }
+            _ => self.pcs.push((here, pc)),
+        }
+    }
+
+    /// What the words emitted next are built from (`at`).
+    pub fn pc(&self) -> Option<u64> {
+        self.pcs.last().and_then(|&(_, pc)| pc)
+    }
+
     pub fn mark(&self) -> Mark {
-        Mark { words: self.words.len(), fixups: self.fixups.len(), traps: self.traps.len(), calls: self.calls.len() }
+        Mark {
+            words: self.words.len(),
+            fixups: self.fixups.len(),
+            traps: self.traps.len(),
+            calls: self.calls.len(),
+            pcs: self.pcs.len(),
+            pc: self.pcs.last().copied(),
+        }
     }
 
     /// Drops everything emitted since `mark`. Labels made since then stay, unbound unless
@@ -200,6 +239,10 @@ impl Code {
         self.fixups.truncate(mark.fixups);
         self.traps.truncate(mark.traps);
         self.calls.truncate(mark.calls);
+        self.pcs.truncate(mark.pcs);
+        if let (Some(last), Some(was)) = (self.pcs.last_mut(), mark.pc) {
+            *last = was;
+        }
         let end = mark.words as u32;
         for place in &mut self.bound {
             if *place != u32::MAX && *place > end {
@@ -246,11 +289,69 @@ impl Code {
             }
         }
         let code = self.data.unwrap_or(self.words.len() as u32);
-        Ok(Blob { words: self.words, code, traps: bytes(self.traps), calls: bytes(self.calls) })
+        Ok(Blob { words: self.words, code, traps: bytes(self.traps), calls: bytes(self.calls), pcs: bytes(self.pcs) })
     }
 }
 
 /// Word indices as byte offsets.
 fn bytes<T>(list: Vec<(u32, T)>) -> Vec<(u32, T)> {
     list.into_iter().map(|(at, what)| (at.wrapping_mul(4), what)).collect()
+}
+
+#[cfg(test)]
+mod pcs_tests {
+    use super::Code;
+
+    fn pcs(build: impl FnOnce(&mut Code)) -> Vec<(u32, Option<u64>)> {
+        let mut code = Code::default();
+        build(&mut code);
+        code.finish().map(|blob| blob.pcs).unwrap_or_default()
+    }
+
+    #[test]
+    fn each_run_of_words_has_the_instruction_it_was_built_from() {
+        let got = pcs(|code| {
+            code.at(Some(0x100));
+            code.emit(0);
+            code.emit(0);
+            code.at(Some(0x100));
+            code.emit(0);
+            code.at(None);
+            code.emit(0);
+            code.at(Some(0x104));
+            code.emit(0);
+        });
+        assert_eq!(got, [(0, Some(0x100)), (12, None), (16, Some(0x104))]);
+    }
+
+    #[test]
+    fn a_location_with_no_words_is_replaced_by_the_next() {
+        let got = pcs(|code| {
+            code.emit(0);
+            code.at(Some(0x100));
+            code.at(Some(0x104));
+            code.emit(0);
+            code.at(Some(0x108));
+            code.at(Some(0x104));
+            code.emit(0);
+            code.at(None);
+            code.emit(0);
+        });
+        assert_eq!(got, [(4, Some(0x104)), (12, None)]);
+    }
+
+    #[test]
+    fn a_rollback_takes_back_the_locations_too() {
+        let got = pcs(|code| {
+            code.at(Some(0x100));
+            code.emit(0);
+            let mark = code.mark();
+            code.at(Some(0x104));
+            code.emit(0);
+            code.rollback(mark);
+            code.emit(0);
+        });
+        assert_eq!(got, [(0, Some(0x100))]);
+        assert_eq!(Code::default().pc(), None);
+    }
 }

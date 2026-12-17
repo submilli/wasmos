@@ -10,28 +10,14 @@ use crate::program::Block;
 impl Emit<'_> {
     /// What goes after a function's blocks: its stubs and the ways out of it.
     pub(super) fn cold(&mut self, blocks: &[Block]) {
-        while let Some((region, stub)) = self.f.stubs.pop_front() {
+        while let Some((region, pc, stub)) = self.f.stubs.pop_front() {
             self.enter(region);
+            self.code.at(pc);
             self.stub(stub);
         }
         self.enter(None);
+        self.code.at(None);
         let (t0, t1) = (self.regs.t0, self.regs.t1);
-        if self.f.faults {
-            // `t0` is the address; `t1` the instruction's.
-            self.code.bind(self.f.fault);
-            self.code.emit(asm::stur(t0, 29, slot::offset(slot::ADDR)));
-            self.code.emit(asm::mov_reg(t0, t1));
-            self.helper(Helper::Fault);
-            self.code.b(self.f.exit);
-        }
-        if self.f.traps {
-            // `t0` is the `brk` word (or 0 for an illegal instruction); `t1` is `pc`.
-            self.code.bind(self.f.trap);
-            self.code.emit(asm::stur(t0, 29, slot::offset(slot::ADDR)));
-            self.code.emit(asm::mov_reg(t0, t1));
-            self.helper(Helper::Trap);
-            self.code.b(self.f.exit);
-        }
         self.code.bind(self.f.leave);
         self.helper(Helper::Fallback);
         self.code.bind(self.f.exit);
@@ -48,18 +34,40 @@ impl Emit<'_> {
             let region = self.region_of(block.start);
             if let (Some(_), Some(outer), Some(inner)) = (region, self.outer_label(block.start), self.block_label(block.start)) {
                 self.enter(region);
+                self.code.at(Some(block.start));
                 self.code.bind(outer);
                 self.borrow();
                 self.code.b(inner);
             }
         }
         self.enter(None);
+        self.code.at(None);
+    }
+
+    /// A fault (`Helper::Fault`), `brk` or an illegal instruction (`Helper::Trap`) at the
+    /// guest instruction at `pc`, with the address (the `brk` word, or 0) in `t0`: asks the
+    /// helper, and leaves the function for what it gives back. The call is made here, where
+    /// the instruction is, so that its return address on the host stack says which one it
+    /// was (`frames`).
+    pub(super) fn raise(&mut self, helper: Helper, pc: u64) {
+        let t0 = self.regs.t0;
+        self.code.emit(asm::stur(t0, 29, slot::offset(slot::ADDR)));
+        self.mov(t0, pc);
+        self.give_back();
+        self.call_thunk(helper);
+        self.code.b(self.f.exit);
     }
 
     /// Calls a function of the module. In a function without a frame the link register
     /// holds the way back, and is kept.
     pub(super) fn helper(&mut self, helper: Helper) {
         self.give_back();
+        self.call_thunk(helper);
+        self.borrow();
+    }
+
+    /// The call of `helper`'s thunk, with the registers given back.
+    fn call_thunk(&mut self, helper: Helper) {
         if self.f.framed {
             self.code.call(Callee::Thunk(helper));
         } else {
@@ -67,7 +75,6 @@ impl Emit<'_> {
             self.code.call(Callee::Thunk(helper));
             self.code.emit(asm::ldp(asm::Index::Post, 30, self.regs.t1, asm::SP, 16));
         }
-        self.borrow();
     }
 
     /// Puts the record of a function with a frame on the host stack, and goes to `overflow`
@@ -132,9 +139,7 @@ impl Emit<'_> {
                 } else {
                     self.add_const(t0, guest, offset.unsigned_abs(), t1);
                 }
-                self.mov(t1, pc);
-                self.give_back();
-                self.code.b(self.f.fault);
+                self.raise(Helper::Fault, pc);
             }
             Stub::Goto { at, target } => {
                 self.code.bind(at);
@@ -164,9 +169,7 @@ impl Emit<'_> {
             Stub::Left { at, pc } => {
                 self.code.bind(at);
                 self.code.emit(asm::sub_reg(t0, self.regs.stack(), self.regs.mem));
-                self.mov(t1, pc);
-                self.give_back();
-                self.code.b(self.f.fault);
+                self.raise(Helper::Fault, pc);
             }
             Stub::CallMid { at, back } => {
                 self.code.bind(at);

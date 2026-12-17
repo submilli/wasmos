@@ -22,6 +22,7 @@ fn read(words: &[u32], traps: &[(usize, Trap)], table: &[u32]) -> Result<(), (u3
         code: words.len() as u32,
         traps: traps.iter().map(|&(at, trap)| (at as u32 * 4, trap)).collect(),
         calls: Vec::new(),
+        pcs: Vec::new(),
     };
     verify(&blob, OWNED, HOST).map_err(|refused| (refused.at, refused.why))
 }

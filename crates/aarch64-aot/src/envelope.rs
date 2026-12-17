@@ -497,7 +497,9 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
         func_names.append(index, &format!("{}$any", func.name));
     }
     for (func, ordinal) in native.iter().flat_map(|funcs| funcs.first..).zip(0..Funcs::COUNT) {
-        func_names.append(func, &format!("__a64_native{ordinal}"));
+        if let Some(role) = Funcs::role(ordinal as usize) {
+            func_names.append(func, &role.name());
+        }
     }
     let mut names = NameSection::new();
     names.functions(&func_names);

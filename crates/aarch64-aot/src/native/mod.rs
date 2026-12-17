@@ -13,6 +13,7 @@ mod branch;
 mod buffer;
 mod cold;
 mod emit;
+pub mod frames;
 mod funcs;
 mod inst;
 mod lend;

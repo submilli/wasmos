@@ -222,6 +222,9 @@ impl Host {
         cfg.epoch_interruption(true);
         cfg.wasm_backtrace_details(WasmBacktraceDetails::Enable);
         cfg.wasm_backtrace_max_frames(NonZeroUsize::new(ENGINE_BACKTRACE_MAX_FRAMES));
+        // Enough of each frame's host stack for a record per frame of a report: where the
+        // guest's calls are in native code (`native_frames`).
+        cfg.wasm_backtrace_frame_stack(ENGINE_BACKTRACE_MAX_FRAMES.saturating_mul(16));
         cfg.max_wasm_stack(max_wasm_stack_for_fiber(fiber_stack_size));
         cfg.async_stack_size(fiber_stack_size);
         cfg.memory_reservation(task_size_bytes);

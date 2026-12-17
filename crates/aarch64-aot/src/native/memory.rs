@@ -45,7 +45,6 @@ impl Emit<'_> {
             self.code.emit(asm::lsr(t1, t1, bits as u8));
             self.jump_if_not_zero(t1, at);
             self.later(Stub::Fault { at, pc, guest, offset });
-            self.f.faults = true;
         }
         // The memory starts at a multiple of anything `align` is.
         let within = self.host.space() & !align.saturating_sub(1);
