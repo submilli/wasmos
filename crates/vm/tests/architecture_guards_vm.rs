@@ -181,19 +181,25 @@ fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
         "src/runtime/func.rs",
         "src/runtime/func/typed.rs",
         "src/runtime/memory.rs",
+        // A frame's host stack in a backtrace, for native AArch64 code's frames (§15).
+        "src/runtime/module.rs",
         "src/runtime/store.rs",
         "src/runtime/store/async_.rs",
         "src/runtime/store/data.rs",
         "src/runtime/store/gc.rs",
         "src/runtime/trampoline/memory.rs",
+        "src/runtime/trap.rs",
         "src/runtime/vm/instance.rs",
         "src/runtime/vm/libcalls.rs",
         "src/runtime/vm/memory.rs",
         "src/runtime/vm/memory/shared_memory.rs",
         "src/runtime/vm/memory/shared_memory_disabled.rs",
+        // The stack pointer and link register of a trap, on macOS and Linux (§15).
+        "src/runtime/vm/sys/unix/machports.rs",
         // `SIGBUS` is a trap on Linux too: a page past the end of a mapped host file (§15).
         "src/runtime/vm/sys/unix/signals.rs",
         "src/runtime/vm/traphandlers.rs",
+        "src/runtime/vm/traphandlers/backtrace.rs",
     ];
     assert_eq!(
         patched_files, expected_wt_files,
