@@ -67,8 +67,7 @@ pub fn sys_memfd_create(ctx: &mut SyscallCtx<'_>, name_ptr: u64, flags: u32) -> 
         let cloexec = (flags & MFD_CLOEXEC) != 0;
         let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::vfs_inode(ino, dentry), O_RDWR)?;
         ctx.kernel
-            .active_proc_mut()?
-            .fds
+            .active_fds_mut()?
             .insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))
     })();
@@ -78,7 +77,7 @@ pub fn sys_memfd_create(ctx: &mut SyscallCtx<'_>, name_ptr: u64, flags: u32) -> 
 /// `fcntl(fd, F_GET_SEALS)`.
 pub fn fcntl_get_seals(ctx: &SyscallCtx<'_>, fd: i32) -> SyscallOutcome {
     let res = (|| -> Result<i64, Errno> {
-        let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
+        let ofd_id = ctx.kernel.active_fds()?.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
         let ofd = ctx.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
         if (ofd.status_flags & O_PATH) != 0 {
             return Err(Errno::Ebadf);
@@ -99,7 +98,7 @@ pub fn fcntl_get_seals(ctx: &SyscallCtx<'_>, fd: i32) -> SyscallOutcome {
 /// `fcntl(fd, F_ADD_SEALS, arg)`.
 pub fn fcntl_add_seals(ctx: &mut SyscallCtx<'_>, fd: i32, arg: u64) -> SyscallOutcome {
     let res = (|| -> Result<i64, Errno> {
-        let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
+        let ofd_id = ctx.kernel.active_fds()?.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
         let (ino, status_flags) = {
             let ofd = ctx.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
             if (ofd.status_flags & O_PATH) != 0 {

@@ -155,7 +155,7 @@ fn open_peer(ctx: &mut SyscallCtx<'_>, idx: u32, arg: u64) -> Result<i64, Errno>
         ctx.kernel.pty_open_acquires_ctty(&kind, ctx.pid);
     }
     let cloexec = (flags & O_CLOEXEC) != 0;
-    ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
+    ctx.kernel.active_fds_mut()?.insert(fd, FdEntry { ofd_id, cloexec });
     Ok(i64::from(fd))
 }
 

@@ -27,10 +27,10 @@ impl KernelState {
         }
     }
 
-    /// Records what the active process's new descriptor `fd` of a bind-mounted object holds:
+    /// Records what the active thread's new descriptor `fd` of a bind-mounted object holds:
     /// the object's host inode and the host file or directory itself.
     pub fn note_open_host(&mut self, fd: i32, ino: u64, node: Option<HostNode>) {
-        let ofd_id = self.active_proc().ok().and_then(|p| p.fds.get(&fd)).map(|e| e.ofd_id);
+        let ofd_id = self.active_fds().ok().and_then(|fds| fds.get(&fd)).map(|e| e.ofd_id);
         if let Some(ofd) = ofd_id.and_then(|id| self.open_files.get_mut(&id)) {
             ofd.ino = ino;
             ofd.host = node;

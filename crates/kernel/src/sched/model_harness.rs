@@ -262,7 +262,7 @@ impl ReusableRig {
                 fork_info: crate::fork_policy::ProcessForkInfo::default_instrumented(""),
                 mem_id: u64::try_from(pid).unwrap_or(1),
                 mm: crate::mm::AddressSpace::new_flat(0x4_0000, wasmos_abi::DEFAULT_TASK_SIZE),
-                fds: BTreeMap::new(),
+                dying_fd_tables: Vec::new(),
                 rlimits: crate::rlimit::Rlimits::DEFAULT,
                 cwd: String::new(), umask: 0o022,
                 sig_actions: SignalActions::default(), sig_pending: SigPending::default(),

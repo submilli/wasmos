@@ -14,7 +14,7 @@ use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
     arg_i32, arg_i64, arg_u64, clone3, copy, fs, inotify, io, memfd, mm, net, poll, prctl,
-    process, signal, signal_ext, small_pages, sync, sysinfo, time_sys, timerfd, timers,
+    process, signal, signal_ext, small_pages, sync, sysinfo, time_sys, timerfd, timers, unshare,
 };
 use crate::state::ForkRequest;
 
@@ -134,6 +134,7 @@ const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::EXIT_GROUP, |c, a| process::sys_exit_group(c, arg_i32(a, 0))),
     (nr::WAITID, |c, a| signal_ext::sys_waitid(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2), arg_i32(a, 3), arg_u64(a, 4))),
     (nr::SET_TID_ADDRESS, |c, a| process::sys_set_tid_address(c, arg_u64(a, 0))),
+    (nr::UNSHARE, |c, a| unshare::sys_unshare(c, arg_u64(a, 0))),
     (nr::FUTEX, |c, a| sync::sys_futex(c, arg_u64(a, 0), arg_i32(a, 1), arg_i32(a, 2), arg_u64(a, 3), arg_u64(a, 4), arg_i32(a, 5))),
     (nr::SET_ROBUST_LIST, |c, a| sync::sys_set_robust_list(c, arg_u64(a, 0), arg_u64(a, 1))),
     (nr::GET_ROBUST_LIST, |c, a| sync::sys_get_robust_list(c, arg_i32(a, 0), arg_u64(a, 1), arg_u64(a, 2))),

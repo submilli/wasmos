@@ -113,7 +113,7 @@ pub(super) fn build_initial_spawn_draft(
                 fd_limit: parent.fd_limit(),
                 ctty: None,
             },
-            parent.fds.clone(),
+            ctx.kernel.thread_fds(ctx.tid).cloned().ok_or(Errno::Esrch)?,
             parent.cwd.clone(),
         )
     };

@@ -42,7 +42,7 @@ pub struct OverlayTmpFs {
     pub(super) clock: Arc<dyn Clock>,
     pub(super) inodes: BTreeMap<Ino, Inode>,
     pub(super) dentries: BTreeMap<DentryId, Dentry>,
-    pub(super) locked_by_pid: BTreeMap<i32, BTreeSet<Ino>>,
+    pub(super) locked_by_owner: BTreeMap<u64, BTreeSet<Ino>>,
     pub(super) dropped_fifos: Vec<u32>,
     /// What the inodes and directory entries the guest made are charged (`overlay_make.rs`).
     pub(super) meta_charge: BudgetGuard,
@@ -60,7 +60,7 @@ impl OverlayTmpFs {
             clock: Arc::new(FakeClock::default()),
             inodes: BTreeMap::new(),
             dentries: BTreeMap::new(),
-            locked_by_pid: BTreeMap::new(),
+            locked_by_owner: BTreeMap::new(),
             dropped_fifos: Vec::new(),
             next_ino: FIRST_DYNAMIC_INO,
             next_dentry: ROOT_DENTRY.saturating_add(1),

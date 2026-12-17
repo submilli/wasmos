@@ -278,11 +278,11 @@ impl OverlayTmpFs {
         if dead {
             if let Some(removed) = self.inodes.remove(&ino) {
                 self.release_meta(removed.charged);
-                for pid in removed.locks.holder_pids() {
-                    if let Some(set) = self.locked_by_pid.get_mut(&pid) {
+                for owner in removed.locks.holder_owners() {
+                    if let Some(set) = self.locked_by_owner.get_mut(&owner) {
                         set.remove(&ino);
                         if set.is_empty() {
-                            self.locked_by_pid.remove(&pid);
+                            self.locked_by_owner.remove(&owner);
                         }
                     }
                 }

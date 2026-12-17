@@ -584,7 +584,7 @@ static void test_raw_clone(void) {
         refused += raw_thread(CLONE_VM | CLONE_THREAD, top, raw_child, &r2, 0, 0) == -EINVAL;
     }
     sayn("clone calls refused with EINVAL", refused);
-    // Linux gives such a thread a descriptor table of its own; the kernel has one per process.
+    // Without `CLONE_FILES` the thread gets a descriptor table of its own, as on Linux.
     sayn("a thread has to share descriptors", raw_thread(GO_FLAGS & ~CLONE_FILES, top, raw_child, &r2, 0, 0) == -EINVAL);
 }
 

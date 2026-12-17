@@ -223,6 +223,7 @@ pub(crate) fn offload_process_exit_teardown(
             .get(&pid)
             .map_or_else(Vec::new, |p| p.threads.clone());
         for tid in tids {
+            k.defer_thread_fd_table(pid, tid);
             let _ = k.mark_thread_dead(tid);
             k.sig2.forget_thread(tid);
         }

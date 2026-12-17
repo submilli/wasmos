@@ -34,14 +34,13 @@ fn step_as(
 fn share_fd(h: &mut SyscallHarness, dst_pid: i32, fd: i32) {
     let entry = h
         .kernel
-        .processes
-        .get(&1)
-        .and_then(|p| p.fds.get(&fd))
+        .proc_fds(1)
+        .and_then(|fds| fds.get(&fd))
         .copied();
     if let Some(e) = entry {
         assert_eq!(h.kernel.retain_ofd(e.ofd_id), Ok(()));
-        if let Some(p) = h.kernel.processes.get_mut(&dst_pid) {
-            p.fds.insert(fd, e);
+        if let Some(fds) = h.kernel.proc_fds_mut(dst_pid) {
+            fds.insert(fd, e);
         }
     }
 }
@@ -457,15 +456,15 @@ fn per_object_wait_queues_wake_only_target_waiter_across_pipes_sockets_wait4_fut
         crate::vfs::VfsLockKey::External((1_u64, 202_u64)),
     );
     assert_eq!(
-        h.kernel.vfs.set_lock(ino_a, 1, F_WRLCK, 0, u64::MAX),
+        h.kernel.vfs.set_lock(ino_a, 1, 1, F_WRLCK, 0, u64::MAX),
         Ok(false)
     );
     assert_eq!(
-        h.kernel.vfs.set_lock(ino_b, 1, F_WRLCK, 0, u64::MAX),
+        h.kernel.vfs.set_lock(ino_b, 1, 1, F_WRLCK, 0, u64::MAX),
         Ok(false)
     );
     assert_eq!(
-        h.kernel.vfs.set_lock(ino_a, 8, F_WRLCK, 0, u64::MAX),
+        h.kernel.vfs.set_lock(ino_a, 8, 8, F_WRLCK, 0, u64::MAX),
         Err(Errno::Eagain)
     );
     let wq_la = h.kernel.vfs.lock_wait_queue(ino_a);

@@ -217,7 +217,9 @@ pub(crate) fn build_os(
         next_mem_id: 2,
         next_pipe_id: 1,
         next_ofd_id: 1,
+        next_fd_table_id: 1,
         open_files: BTreeMap::new(),
+        fd_tables: BTreeMap::new(),
         processes: BTreeMap::new(),
         threads: BTreeMap::new(),
         futex_queues: FutexTable::new(),
@@ -279,7 +281,9 @@ pub(crate) fn register_main(
         let pids_max = kernel.pids_max;
         let started = kernel.clock.monotonic_elapsed();
         let ppid = if kernel.has_builtin_init() { INIT_PID } else { 0 };
+        let fd_table = kernel.alloc_fd_table(root_fds);
         let mut thread = ThreadEntry::new(pid, pid, kb_addr);
+        thread.fd_table = fd_table;
         thread.charge = Some(main.thread_charge);
         kernel.threads.insert(pid, thread);
         kernel.processes.insert(
@@ -300,7 +304,7 @@ pub(crate) fn register_main(
                 fork_info: main_fork_info,
                 mem_id: 1,
                 mm: main_mm,
-                fds: root_fds,
+                dying_fd_tables: Vec::new(),
                 rlimits: Rlimits::DEFAULT.with(RLIMIT_NPROC, (pids_max, pids_max)),
                 cwd: main.cwd,
                 umask: 0o022,

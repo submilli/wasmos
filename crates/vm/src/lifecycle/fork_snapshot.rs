@@ -157,7 +157,7 @@ pub(super) fn snapshot_parent_for_fork(
         copy_vmas: fork_mm.copy_vmas,
         zero_vmas: fork_mm.zero_vmas,
         shared_objects: fork_mm.shared_objects,
-        fds: p.fds.clone(),
+        fds: k.thread_fds(calling_tid).cloned().unwrap_or_default(),
         rlimits: p.rlimits,
         pgid: p.pgid,
         sid: p.sid,

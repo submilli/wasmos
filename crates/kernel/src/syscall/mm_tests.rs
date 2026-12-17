@@ -172,14 +172,14 @@ fn map_shared_msync_mprotect_ro_and_exit_flush_writeback_to_vfs() {
     let kind = OpenFileKind::vfs_inode(ino, dentry);
     let ofd_id = h.kernel.alloc_ofd(kind.clone(), O_RDWR).unwrap_or_default();
     let ro_ofd_id = h.kernel.alloc_ofd(kind, O_RDONLY).unwrap_or_default();
-    let (file_fd, ro_fd) = if let Ok(p) = h.kernel.active_proc_mut() {
-        let fd = alloc_lowest_fd(&p.fds, 3).unwrap_or(3);
-        p.fds.insert(fd, FdEntry { ofd_id, cloexec: false });
-        let rfd = alloc_lowest_fd(&p.fds, 4).unwrap_or(4);
-        p.fds.insert(rfd, FdEntry { ofd_id: ro_ofd_id, cloexec: false });
+    let (file_fd, ro_fd) = if let Ok(fds) = h.kernel.active_fds_mut() {
+        let fd = alloc_lowest_fd(fds, 3).unwrap_or(3);
+        fds.insert(fd, FdEntry { ofd_id, cloexec: false });
+        let rfd = alloc_lowest_fd(fds, 4).unwrap_or(4);
+        fds.insert(rfd, FdEntry { ofd_id: ro_ofd_id, cloexec: false });
         (fd, rfd)
     } else {
-        panic!("missing active proc");
+        panic!("missing active fds");
     };
 
     // Unaligned file offset rejected with EINVAL.
@@ -241,13 +241,13 @@ fn shared_file_writeback_does_not_depend_on_the_guests_protection() {
     };
     let kind = OpenFileKind::vfs_inode(ino, dentry);
     let ofd_id = h.kernel.alloc_ofd(kind, O_RDWR).unwrap_or_default();
-    let fd = match h.kernel.active_proc_mut() {
-        Ok(p) => {
-            let fd = alloc_lowest_fd(&p.fds, 3).unwrap_or(3);
-            p.fds.insert(fd, FdEntry { ofd_id, cloexec: false });
+    let fd = match h.kernel.active_fds_mut() {
+        Ok(fds) => {
+            let fd = alloc_lowest_fd(fds, 3).unwrap_or(3);
+            fds.insert(fd, FdEntry { ofd_id, cloexec: false });
             fd
         }
-        Err(e) => panic!("missing active proc: {e:?}"),
+        Err(e) => panic!("missing active fds: {e:?}"),
     };
     let file = |h: &SyscallHarness| {
         let view = h.kernel.build_proc_view();

@@ -44,7 +44,9 @@ pub(crate) fn test_kernel_state() -> KernelState {
         next_mem_id: 2,
         next_pipe_id: 1,
         next_ofd_id: 1,
+        next_fd_table_id: 1,
         open_files: BTreeMap::new(),
+        fd_tables: BTreeMap::new(),
         processes: BTreeMap::new(),
         threads: BTreeMap::new(),
         futex_queues: FutexTable::new(),
@@ -70,7 +72,15 @@ pub(crate) fn insert_test_proc_and_thread(
     tid: i32,
     kb_addr: u64,
 ) {
-    k.threads.insert(tid, ThreadEntry::new(tid, pid, kb_addr));
+    let fd_table = k
+        .processes
+        .get(&pid)
+        .and_then(|p| p.threads.iter().find_map(|&t| k.thread_fd_table(t)))
+        .and_then(|id| k.share_fd_table(id).ok())
+        .unwrap_or_else(|| k.alloc_fd_table(BTreeMap::new()));
+    let mut thread = ThreadEntry::new(tid, pid, kb_addr);
+    thread.fd_table = fd_table;
+    k.threads.insert(tid, thread);
     k.processes
         .entry(pid)
         .and_modify(|p| p.threads.push(tid))
@@ -89,7 +99,7 @@ pub(crate) fn insert_test_proc_and_thread(
             fork_info: crate::fork_policy::ProcessForkInfo::default_instrumented("/bin/sh"),
             mem_id: u64::try_from(pid).unwrap_or(1),
             mm: crate::mm::AddressSpace::new_flat(0x4_0000, wasmos_abi::DEFAULT_TASK_SIZE),
-            fds: BTreeMap::new(),
+            dying_fd_tables: Vec::new(),
             rlimits: crate::rlimit::Rlimits::DEFAULT,
             cwd: "/".to_string(),
             umask: 0o022,

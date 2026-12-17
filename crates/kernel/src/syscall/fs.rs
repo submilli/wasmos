@@ -38,7 +38,7 @@ pub use self::attr::{
     sys_fallocate, sys_fchmod, sys_fchmodat, sys_fchown, sys_fchownat, sys_ftruncate, sys_truncate,
 };
 pub use self::fifo::sys_mknodat;
-pub(super) use self::open::{parse_proc_self_fd, report_open};
+pub(super) use self::open::{lookup_proc_fd_ofd, parse_proc_self_fd, report_open};
 pub use self::open::sys_openat;
 pub use self::openat2::sys_openat2;
 pub use self::rename::{sys_renameat, sys_renameat2};

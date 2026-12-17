@@ -43,14 +43,14 @@ fn sys_dup_inner(
         }
         let (ofd_id, newfd) = {
             let p = ctx.kernel.active_proc()?;
-            let ofd_id = p.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
+            let ofd_id = ctx.kernel.active_fds()?.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
             if einval_past_rlimit && min_fd >= p.fd_limit() {
                 return Err(Errno::Einval);
             }
             (ofd_id, ctx.kernel.alloc_proc_fd(min_fd)?)
         };
         ctx.kernel.retain_ofd(ofd_id)?;
-        ctx.kernel.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
+        ctx.kernel.active_fds_mut()?.insert(newfd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(newfd))
     })();
     res.into()
@@ -65,18 +65,18 @@ pub fn sys_dup3(ctx: &mut SyscallCtx<'_>, oldfd: i32, newfd: i32, flags: i32) ->
         if oldfd == newfd || (flags & !O_CLOEXEC) != 0 {
             return Err(Errno::Einval);
         }
-        let pid = ctx.kernel.current_pid;
-        if ctx.kernel.fs_async.is_proc_fd_reserved(pid, newfd) {
+        let table_id = ctx.kernel.active_fd_table_id()?;
+        if ctx.kernel.fs_async.is_table_fd_reserved(table_id, newfd) {
             return Err(Errno::Ebusy);
         }
-        let ofd_id = ctx.kernel.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
+        let ofd_id = ctx.kernel.active_fds()?.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
         ctx.kernel.retain_ofd(ofd_id)?;
-        if let Some(prev) = ctx.kernel.active_proc_mut()?.fds.remove(&newfd) {
-            ctx.kernel.release_locks_on_fd_close(pid, prev.ofd_id);
+        if let Some(prev) = ctx.kernel.active_fds_mut()?.remove(&newfd) {
+            ctx.kernel.release_locks_on_fd_close(table_id.0, prev.ofd_id);
             ctx.kernel.release_ofd(prev.ofd_id);
         }
         let cloexec = (flags & O_CLOEXEC) != 0;
-        ctx.kernel.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
+        ctx.kernel.active_fds_mut()?.insert(newfd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(newfd))
     })();
     res.into()
@@ -89,27 +89,27 @@ pub fn sys_fcntl(ctx: &mut SyscallCtx<'_>, fd: i32, cmd: i32, arg: u64) -> Sysca
         F_DUPFD_CLOEXEC => sys_dup_inner(ctx, fd, arg_i32, true, true),
         F_GETFD => ctx
             .kernel
-            .active_proc()
-            .and_then(|p| p.fds.get(&fd).ok_or(Errno::Ebadf))
+            .active_fds()
+            .and_then(|fds| fds.get(&fd).ok_or(Errno::Ebadf))
             .map(|entry| i64::from(entry.cloexec))
             .into(),
         F_SETFD => ctx
             .kernel
-            .active_proc_mut()
-            .and_then(|p| p.fds.get_mut(&fd).ok_or(Errno::Ebadf))
+            .active_fds_mut()
+            .and_then(|fds| fds.get_mut(&fd).ok_or(Errno::Ebadf))
             .map(|entry| {
                 entry.cloexec = (arg_i32 & FD_CLOEXEC) != 0;
                 0
             })
             .into(),
         F_GETFL => (|| -> Result<i64, Errno> {
-            let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
+            let ofd_id = ctx.kernel.active_fds()?.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
             let flags = ctx.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?.status_flags;
             Ok(i64::from(flags))
         })()
         .into(),
         F_SETFL => (|| -> Result<i64, Errno> {
-            let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
+            let ofd_id = ctx.kernel.active_fds()?.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
             let ofd = ctx.kernel.open_files.get_mut(&ofd_id).ok_or(Errno::Ebadf)?;
             // The other flags stay as `open` set them, as on Linux, less those that only
             // matter while opening.
@@ -128,9 +128,9 @@ pub fn sys_fcntl(ctx: &mut SyscallCtx<'_>, fd: i32, cmd: i32, arg: u64) -> Sysca
 
 pub fn sys_close(ctx: &mut SyscallCtx<'_>, fd: i32) -> SyscallOutcome {
     let res = (|| -> Result<i64, Errno> {
-        let pid = ctx.kernel.current_pid;
-        let entry = ctx.kernel.active_proc_mut()?.fds.remove(&fd).ok_or(Errno::Ebadf)?;
-        ctx.kernel.release_locks_on_fd_close(pid, entry.ofd_id);
+        let table_id = ctx.kernel.active_fd_table_id()?;
+        let entry = ctx.kernel.active_fds_mut()?.remove(&fd).ok_or(Errno::Ebadf)?;
+        ctx.kernel.release_locks_on_fd_close(table_id.0, entry.ofd_id);
         ctx.kernel.release_ofd(entry.ofd_id);
         Ok(0)
     })();
@@ -149,27 +149,26 @@ pub fn sys_close_range(
         }
         let upper = if last < 0 { i32::MAX } else { last };
         if (flags & CLOSE_RANGE_CLOEXEC) != 0 {
-            for (&fd, entry) in &mut ctx.kernel.active_proc_mut()?.fds {
+            for (&fd, entry) in ctx.kernel.active_fds_mut()? {
                 if fd >= first && fd <= upper {
                     entry.cloexec = true;
                 }
             }
             return Ok(0);
         }
+        let table_id = ctx.kernel.active_fd_table_id()?;
         let to_close: Vec<(i32, u64)> = ctx
             .kernel
-            .active_proc()?
-            .fds
+            .active_fds()?
             .iter()
             .filter(|(&fd, _)| fd >= first && fd <= upper)
             .map(|(&fd, e)| (fd, e.ofd_id))
             .collect();
-        let pid = ctx.kernel.current_pid;
         for (fd, ofd_id) in to_close {
-            if let Ok(p) = ctx.kernel.active_proc_mut() {
-                p.fds.remove(&fd);
+            if let Ok(fds) = ctx.kernel.active_fds_mut() {
+                fds.remove(&fd);
             }
-            ctx.kernel.release_locks_on_fd_close(pid, ofd_id);
+            ctx.kernel.release_locks_on_fd_close(table_id.0, ofd_id);
             ctx.kernel.release_ofd(ofd_id);
         }
         Ok(0)
@@ -200,9 +199,9 @@ pub fn sys_pipe2(ctx: &mut SyscallCtx<'_>, fds_ptr: u64, flags: i32) -> SyscallO
             .kernel
             .alloc_ofd(OpenFileKind::PipeWrite(pipe_id), O_WRONLY | nonblock)
             .inspect_err(|_| ctx.kernel.release_ofd(r_ofd))?;
-        let p = ctx.kernel.active_proc_mut()?;
-        p.fds.insert(rfd, FdEntry { ofd_id: r_ofd, cloexec });
-        p.fds.insert(wfd, FdEntry { ofd_id: w_ofd, cloexec });
+        let fds = ctx.kernel.active_fds_mut()?;
+        fds.insert(rfd, FdEntry { ofd_id: r_ofd, cloexec });
+        fds.insert(wfd, FdEntry { ofd_id: w_ofd, cloexec });
 
         let mut pair = [0_u8; 8];
         if let Some(s) = pair.get_mut(..4) {
@@ -357,7 +356,7 @@ pub fn sys_ioctl(ctx: &mut SyscallCtx<'_>, fd: i32, req: u64, arg_ptr: u64) -> S
     let req = req & 0xffff_ffff;
     let res = (|| -> Result<i64, Errno> {
         let (ofd_id, kind) = {
-            let ofd_id = ctx.kernel.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
+            let ofd_id = ctx.kernel.active_fds()?.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
             let ofd = ctx.kernel.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
             (ofd_id, ofd.kind.clone())
         };
@@ -428,8 +427,10 @@ mod tests {
 
         h.kernel.tty.enabled = true;
         let tty_ofd = h.kernel.alloc_ofd(OpenFileKind::Tty, 0).unwrap_or_default();
+        if let Ok(fds) = h.kernel.active_fds_mut() {
+            fds.insert(10, FdEntry { ofd_id: tty_ofd, cloexec: false });
+        }
         if let Ok(p) = h.kernel.active_proc_mut() {
-            p.fds.insert(10, FdEntry { ofd_id: tty_ofd, cloexec: false });
             let _ = p.sig_actions.set(SIGWINCH, KSigAction { handler: 4, ..KSigAction::default() });
         }
         assert_eq!(h.call(|c| sys_ioctl(c, 10, TCGETS, term_ptr)), SyscallOutcome::ok(0));
@@ -447,8 +448,8 @@ mod tests {
             panic!("create_socket failed");
         };
         let sock_ofd = h.kernel.alloc_ofd(OpenFileKind::Socket(sid), 0).unwrap_or_default();
-        if let Ok(p) = h.kernel.active_proc_mut() {
-            p.fds.insert(11, FdEntry { ofd_id: sock_ofd, cloexec: false });
+        if let Ok(fds) = h.kernel.active_fds_mut() {
+            fds.insert(11, FdEntry { ofd_id: sock_ofd, cloexec: false });
         }
         let conf_ptr = h.alloc(16);
         let recs_ptr = h.alloc(128);

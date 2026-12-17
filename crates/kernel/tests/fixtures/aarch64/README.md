@@ -51,12 +51,11 @@ the kernel had reported `SS_DISABLE`. The kernel and `signals.c` were changed to
 behaviour (`docs/abi.md` section 10.4). `goruntime skip` and `retry` print what the tests
 expect, and `tables wild` prints `about to jump` and is killed by `SIGSEGV`.
 
-Three lines differ for a reason, and the script maps Linux's line to the expected one:
+Two lines differ for a reason, and the script maps Linux's line to the expected one:
 
 | Program | Linux | Expected | Why |
 | --- | --- | --- | --- |
 | `process` | `clone3 with a pidfd: Bad address` | `... Function not implemented` | The kernel has no pidfds and refuses `CLONE_PIDFD`. Linux takes the flag and fails to store the descriptor at the null address the program passes. |
-| `threads` | `a thread has to share descriptors 0` | `... 1` | Linux gives a thread made without `CLONE_FILES` a descriptor table of its own. The kernel has one per process and refuses such a thread with `EINVAL`. |
 | `threads` | `a fork before a new thread ran: the child exited with 100` | `... 0` | A matter of scheduling. On Linux the new thread has run before the third thread forks (100 says so, and that the case did not arise). Under the kernel it has not, which is the case the line is for. |
 
 `threads` also needs one CPU for `two busy threads take turns`: on more, the two threads run at

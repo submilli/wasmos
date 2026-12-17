@@ -67,6 +67,9 @@ pub struct FdInfo {
     pub extra: String,
 }
 
+/// Open descriptor links (`/proc/.../fd/<n>`) paired with `/proc/.../fdinfo/<n>`.
+pub type ProcTaskFds = (Vec<(i32, String)>, Vec<FdInfo>);
+
 /// Snapshot of one process for `/proc` synthesis.
 #[derive(Clone, Debug)]
 pub struct ProcEntrySnapshot {
@@ -87,6 +90,8 @@ pub struct ProcEntrySnapshot {
     pub fds: Vec<(i32, String)>,
     /// `/proc/<pid>/fdinfo/<n>` of each open descriptor, in descriptor order.
     pub fdinfo: Vec<FdInfo>,
+    /// Per-thread `(fds, fdinfo)` for threads whose descriptor table differs from `fds`.
+    pub task_fds: BTreeMap<i32, ProcTaskFds>,
     /// `/proc/<pid>/dyncall` (`docs/abi.md` §12.7).
     pub dyncall: DyncallCounts,
     pub utime_ticks: u64,
@@ -110,6 +115,22 @@ impl ProcEntrySnapshot {
     #[must_use]
     pub fn fd_link(&self, fd: i32) -> Option<&str> {
         self.fds.iter().find(|(f, _)| *f == fd).map(|(_, t)| t.as_str())
+    }
+
+    /// `(fds, fdinfo)` of thread `tid`: its own table when unshared, else the process's.
+    #[must_use]
+    pub fn fds_of_task(&self, tid: i32) -> (&[(i32, String)], &[FdInfo]) {
+        match self.task_fds.get(&tid) {
+            Some((fds, info)) => (fds, info),
+            None => (&self.fds, &self.fdinfo),
+        }
+    }
+
+    /// Target of `/proc/<pid>/task/<tid>/fd/<fd>`, if `fd` is open in `tid`'s table.
+    #[must_use]
+    pub fn task_fd_link(&self, tid: i32, fd: i32) -> Option<&str> {
+        let (fds, _) = self.fds_of_task(tid);
+        fds.iter().find(|(f, _)| *f == fd).map(|(_, t)| t.as_str())
     }
 }
 
@@ -377,6 +398,18 @@ impl ProcFs {
                 let fd = comps.next()?.parse::<i32>().ok()?;
                 let target = p
                     .fd_link(fd)
+                    .filter(|t| t.starts_with('/') && !t.ends_with(" (deleted)"))?;
+                comps.next().is_none().then(|| target.to_string())
+            }
+            "task" => {
+                let tid = comps.next()?.parse::<i32>().ok()?;
+                p.tasks.iter().any(|(t, _)| *t == tid).then_some(())?;
+                if comps.next()? != "fd" {
+                    return None;
+                }
+                let fd = comps.next()?.parse::<i32>().ok()?;
+                let target = p
+                    .task_fd_link(tid, fd)
                     .filter(|t| t.starts_with('/') && !t.ends_with(" (deleted)"))?;
                 comps.next().is_none().then(|| target.to_string())
             }

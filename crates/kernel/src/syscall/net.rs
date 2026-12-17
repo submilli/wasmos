@@ -20,10 +20,10 @@ use crate::mem::GuestMem;
 use crate::net::{ConnectStep, GuestSockAddr};
 use crate::state::KernelState;
 
-/// Resolves `fd` in the active process to `(sock_id, is_nonblocking)`.
+/// Resolves `fd` in the active thread to `(sock_id, is_nonblocking)`.
 pub fn lookup_socket_fd(kernel: &KernelState, fd: i32) -> Result<(u64, bool), Errno> {
-    let p = kernel.active_proc()?;
-    let entry = p.fds.get(&fd).ok_or(Errno::Ebadf)?;
+    let fds = kernel.active_fds()?;
+    let entry = fds.get(&fd).ok_or(Errno::Ebadf)?;
     let ofd = kernel.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
     match ofd.kind {
         OpenFileKind::Socket(sock_id) => Ok((sock_id, (ofd.status_flags & O_NONBLOCK) != 0)),
@@ -61,7 +61,7 @@ fn install_socket_fd(
     let status = if nonblock { O_RDWR | O_NONBLOCK } else { O_RDWR };
     let ofd_id = kernel.alloc_ofd(OpenFileKind::Socket(sock_id), status)?;
     match kernel.alloc_proc_fd(0).and_then(|fd| {
-        kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
+        kernel.active_fds_mut()?.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(fd)
     }) {
         Ok(fd) => Ok((fd, ofd_id)),
@@ -107,8 +107,8 @@ pub fn sys_socketpair(
         let (fd_b, ofd_b) = match install_socket_fd(ctx.kernel, id_b, nonblock, cloexec) {
             Ok(v) => v,
             Err(e) => {
-                if let Ok(p) = ctx.kernel.active_proc_mut() {
-                    p.fds.remove(&fd_a);
+                if let Ok(fds) = ctx.kernel.active_fds_mut() {
+                    fds.remove(&fd_a);
                 }
                 ctx.kernel.release_ofd(ofd_a);
                 return Err(e);
@@ -118,9 +118,9 @@ pub fn sys_socketpair(
         if let Some(s) = pair.get_mut(0..4) { s.copy_from_slice(&fd_a.to_le_bytes()); }
         if let Some(s) = pair.get_mut(4..8) { s.copy_from_slice(&fd_b.to_le_bytes()); }
         if let Err(e) = ctx.mem.copy_out(sv_ptr, &pair) {
-            if let Ok(p) = ctx.kernel.active_proc_mut() {
-                p.fds.remove(&fd_a);
-                p.fds.remove(&fd_b);
+            if let Ok(fds) = ctx.kernel.active_fds_mut() {
+                fds.remove(&fd_a);
+                fds.remove(&fd_b);
             }
             ctx.kernel.release_ofd(ofd_a);
             ctx.kernel.release_ofd(ofd_b);
@@ -404,7 +404,7 @@ mod tests {
         assert_eq!(h.mem.read_bytes(rx_data, 3), Ok(b"hi!".to_vec()));
         let Ok(received_fd) = h.mem.read_i32(rx_cmsg.saturating_add(16)) else { panic!("missing cmsg fd") };
         assert!(received_fd >= 5);
-        assert!(h.kernel.active_proc().is_ok_and(|p| p.fds.get(&received_fd).is_some_and(|e| e.cloexec)));
+        assert!(h.kernel.active_fds().is_ok_and(|fds| fds.get(&received_fd).is_some_and(|e| e.cloexec)));
 
         let batch_data = h.alloc(16);
         let batch_iov1 = h.alloc(16);

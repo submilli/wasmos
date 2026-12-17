@@ -16,6 +16,7 @@ use super::host_fs::{HostFileMapping, HostFileRef, HostNode};
 pub use super::resolve_scope::PathSeg;
 use crate::budget::BudgetGuard;
 use crate::event::{NetWakeQueue, WaitQueue};
+use crate::fd::FdTableId;
 
 /// Lightweight one-shot completion barrier for an in-flight off-thread host filesystem task,
 /// allowing process teardown to await already-dispatched `munmap`/`execve` writebacks off-lock.
@@ -202,10 +203,10 @@ pub struct FsAsyncQueue {
     munmap_states: BTreeMap<i32, MunmapState>,
     /// Per-`tid` owning `pid` for an in-flight `sys_msync` bind writeback chunk.
     msync_pids: BTreeMap<i32, i32>,
-    /// Pre-reserved `(pid, fd)` slot held by `tid` across async `sys_openat`.
-    reserved_fds: BTreeMap<i32, (i32, i32)>,
-    /// Active `(pid, fd)` reservations so sibling FD allocations and `dup3` skip in-flight slots.
-    reserved_proc_fds: BTreeSet<(i32, i32)>,
+    /// Pre-reserved `(table, fd)` slot held by `tid` across async `sys_openat`.
+    reserved_fds: BTreeMap<i32, (FdTableId, i32)>,
+    /// Active `(table, fd)` reservations so sibling FD allocations and `dup3` skip in-flight slots.
+    reserved_table_fds: BTreeSet<(FdTableId, i32)>,
     /// Snapshotted `Flock` struct preserved across async `SEEK_END` `stat` in `fcntl`.
     flock_snaps: BTreeMap<i32, Flock>,
 }
@@ -223,7 +224,7 @@ impl FsAsyncQueue {
             munmap_states: BTreeMap::new(),
             msync_pids: BTreeMap::new(),
             reserved_fds: BTreeMap::new(),
-            reserved_proc_fds: BTreeSet::new(),
+            reserved_table_fds: BTreeSet::new(),
             flock_snaps: BTreeMap::new(),
         }
     }
@@ -430,22 +431,22 @@ impl FsAsyncQueue {
         self.reserved_fds.get(&tid).map(|&(_, fd)| fd)
     }
 
-    pub fn set_reserved_fd(&mut self, tid: i32, pid: i32, fd: i32) {
-        if let Some(prev) = self.reserved_fds.insert(tid, (pid, fd)) {
-            self.reserved_proc_fds.remove(&prev);
+    pub fn set_reserved_fd(&mut self, tid: i32, table: FdTableId, fd: i32) {
+        if let Some(prev) = self.reserved_fds.insert(tid, (table, fd)) {
+            self.reserved_table_fds.remove(&prev);
         }
-        self.reserved_proc_fds.insert((pid, fd));
+        self.reserved_table_fds.insert((table, fd));
     }
 
     pub fn take_reserved_fd(&mut self, tid: i32) -> Option<i32> {
-        let (pid, fd) = self.reserved_fds.remove(&tid)?;
-        self.reserved_proc_fds.remove(&(pid, fd));
+        let (table, fd) = self.reserved_fds.remove(&tid)?;
+        self.reserved_table_fds.remove(&(table, fd));
         Some(fd)
     }
 
     #[must_use]
-    pub fn is_proc_fd_reserved(&self, pid: i32, fd: i32) -> bool {
-        self.reserved_proc_fds.contains(&(pid, fd))
+    pub fn is_table_fd_reserved(&self, table: FdTableId, fd: i32) -> bool {
+        self.reserved_table_fds.contains(&(table, fd))
     }
 
     #[must_use]
@@ -476,8 +477,8 @@ impl FsAsyncQueue {
         self.utimes.remove(&tid);
         self.flock_snaps.remove(&tid);
         if !keep_reserved_fd {
-            if let Some(pf) = self.reserved_fds.remove(&tid) {
-                self.reserved_proc_fds.remove(&pf);
+            if let Some(tf) = self.reserved_fds.remove(&tid) {
+                self.reserved_table_fds.remove(&tf);
             }
         }
         let claims = if keep_mmap_flush {

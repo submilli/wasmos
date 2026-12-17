@@ -159,14 +159,10 @@ fn resolve_exec_image_step(
                 })
             },
             |c, norm, view| {
-                if let Some(target_fd) = super::fs::parse_proc_self_fd(&norm, view.current_pid) {
-                    let ofd_id = c
-                        .kernel
-                        .active_proc()?
-                        .fds
-                        .get(&target_fd)
-                        .ok_or(Errno::Ebadf)?
-                        .ofd_id;
+                if let Some(ofd_res) =
+                    super::fs::lookup_proc_fd_ofd(c.kernel, &norm, view.current_pid, view.current_tid)
+                {
+                    let ofd_id = ofd_res?;
                     let target = c
                         .kernel
                         .open_files

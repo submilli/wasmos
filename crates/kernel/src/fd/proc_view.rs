@@ -26,6 +26,24 @@ impl KernelState {
             let comm = p.comm();
             let (u_ns, s_ns) = self.process_cpu_time_ns(pid).unwrap_or((0, 0));
             let to_ticks = |ns: u64| ns.checked_div(crate::cputime::NS_PER_CLOCK_TICK).unwrap_or(0);
+            let empty = BTreeMap::new();
+            let proc_fds = self.proc_fds(pid).unwrap_or(&empty);
+            let proc_table = self
+                .thread_fd_table(pid)
+                .or_else(|| p.threads.iter().copied().find_map(|t| self.thread_fd_table(t)));
+            let mut task_fds = BTreeMap::new();
+            for &tid in &p.threads {
+                if self.thread_fd_table(tid) != proc_table {
+                    let tfds = self.thread_fds(tid).unwrap_or(&empty);
+                    task_fds.insert(
+                        tid,
+                        (
+                            super::ops::proc_fd_links(&self.vfs, &self.open_files, tfds),
+                            tfds.iter().map(|(&fd, e)| self.fd_info(fd, *e)).collect(),
+                        ),
+                    );
+                }
+            }
             procs.insert(
                 pid,
                 ProcEntrySnapshot {
@@ -44,8 +62,9 @@ impl KernelState {
                     num_threads: p.threads.len().max(1),
                     tasks: p.threads.iter().map(|&tid| (tid, self.task_state(p, tid))).collect(),
                     children: self.children_of(pid),
-                    fds: super::ops::proc_fd_links(&self.vfs, &self.open_files, &p.fds),
-                    fdinfo: p.fds.iter().map(|(&fd, e)| self.fd_info(fd, *e)).collect(),
+                    fds: super::ops::proc_fd_links(&self.vfs, &self.open_files, proc_fds),
+                    fdinfo: proc_fds.iter().map(|(&fd, e)| self.fd_info(fd, *e)).collect(),
+                    task_fds,
                     dyncall: p.dyncall_counts,
                     utime_ticks: to_ticks(u_ns),
                     stime_ticks: to_ticks(s_ns),
@@ -178,6 +197,7 @@ fn zombie_snapshot(pid: i32, z: &ZombieChild) -> ProcEntrySnapshot {
         num_threads: 1,
         fds: Vec::new(),
         fdinfo: Vec::new(),
+        task_fds: BTreeMap::new(),
         dyncall: crate::dyncall_counts::DyncallCounts::default(),
         utime_ticks: to_ticks(z.usage.cpu_user_ns),
         stime_ticks: to_ticks(z.usage.cpu_sys_ns),

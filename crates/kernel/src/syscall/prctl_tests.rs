@@ -43,7 +43,9 @@ fn get_child_subreaper_to_a_bad_pointer_is_efault() {
 #[test]
 fn the_mark_belongs_to_the_process_not_the_thread() {
     let mut h = SyscallHarness::new();
-    h.kernel.threads.insert(2, ThreadEntry::new(2, 1, 0x3_0000));
+    let mut t2 = ThreadEntry::new(2, 1, 0x3_0000);
+    t2.fd_table = h.kernel.share_thread_fd_table(1).unwrap_or_default();
+    h.kernel.threads.insert(2, t2);
     if let Some(p) = h.kernel.processes.get_mut(&1) {
         p.threads.push(2);
     }

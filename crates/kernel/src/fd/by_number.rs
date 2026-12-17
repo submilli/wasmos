@@ -19,16 +19,16 @@ pub fn poll_ofd_events(kernel: &KernelState, ofd_id: u64) -> u32 {
         .map_or(POLLNVAL, |ofd| ofd.kind.poll_events(kernel))
 }
 
-/// Computes `pollfd.revents` for `fd` on the active process without arming background notifiers.
+/// Computes `pollfd.revents` for `fd` on the active thread without arming background notifiers.
 #[allow(dead_code)]
 pub fn poll_fd_revents(kernel: &KernelState, fd: i32, events: i16) -> i16 {
     if fd < 0 {
         return 0;
     }
-    let Ok(p) = kernel.active_proc() else {
+    let Ok(fds) = kernel.active_fds() else {
         return i16::try_from(POLLNVAL).unwrap_or(0);
     };
-    let Some(entry) = p.fds.get(&fd) else {
+    let Some(entry) = fds.get(&fd) else {
         return i16::try_from(POLLNVAL).unwrap_or(0);
     };
     let req_u32 = u32::from(u16::from_ne_bytes(events.to_ne_bytes()));
@@ -49,12 +49,11 @@ pub fn fstat_ofd(kernel: &KernelState, ofd_id: u64) -> Result<KStat, Errno> {
     kind.fstat(kernel)
 }
 
-/// Synthesizes or queries [`KStat`] metadata for descriptor `fd` of the active process.
+/// Synthesizes or queries [`KStat`] metadata for descriptor `fd` of the active thread.
 #[allow(dead_code)]
 pub fn fstat_fd(kernel: &KernelState, fd: i32) -> Result<KStat, Errno> {
     let ofd_id = kernel
-        .active_proc()?
-        .fds
+        .active_fds()?
         .get(&fd)
         .ok_or(Errno::Ebadf)?
         .ofd_id;

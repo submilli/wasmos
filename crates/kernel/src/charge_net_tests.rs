@@ -49,7 +49,7 @@ fn loopback(port: u16) -> Vec<u8> {
 }
 
 fn sock_id(h: &SyscallHarness, fd: i32) -> u64 {
-    let ofd = h.kernel.active_proc().ok().and_then(|p| p.fds.get(&fd).map(|e| e.ofd_id));
+    let ofd = h.kernel.active_fds().ok().and_then(|fds| fds.get(&fd).map(|e| e.ofd_id));
     match ofd.and_then(|id| h.kernel.open_files.get(&id)).map(|o| &o.kind) {
         Some(OpenFileKind::Socket(id)) => *id,
         _ => panic!("descriptor {fd} is not a socket"),

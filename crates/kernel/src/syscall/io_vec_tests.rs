@@ -33,8 +33,8 @@ fn open_vfs_fd(h: &mut SyscallHarness, fd: i32, path: &str, flags: i32) {
         OpenFileKind::vfs_path(path.to_string())
     };
     let ofd = h.kernel.alloc_ofd(kind, flags).unwrap_or_default();
-    if let Ok(p) = h.kernel.active_proc_mut() {
-        p.fds.insert(fd, FdEntry { ofd_id: ofd, cloexec: false });
+    if let Ok(fds) = h.kernel.active_fds_mut() {
+        fds.insert(fd, FdEntry { ofd_id: ofd, cloexec: false });
     }
 }
 

@@ -7,7 +7,7 @@ use wasmos_abi::linux::{AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, UTIME_NOW, UTIME_OMI
 use wasmos_abi::wire::inotify::IN_ATTRIB;
 use wasmos_abi::wire::{KStat, StatFs, Timespec};
 
-use super::parse_proc_self_fd;
+use super::lookup_proc_fd_ofd;
 use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::inotify::hooks::FsChange;
 use crate::syscall::fs_async::{
@@ -22,6 +22,10 @@ pub fn dispatch_fstat(ctx: &mut SyscallCtx<'_>, fd: i32) -> AsyncFsStep<KStat> {
         Ok(v) => v,
         Err(e) => return AsyncFsStep::Ready(Err(e)),
     };
+    dispatch_fstat_ofd(ctx, ofd_id, kind)
+}
+
+fn dispatch_fstat_ofd(ctx: &mut SyscallCtx<'_>, ofd_id: u64, kind: OpenFileKind) -> AsyncFsStep<KStat> {
     if let OpenFileKind::VfsFile {
         target: VfsFileTarget::Path(path),
         ..
@@ -48,8 +52,10 @@ pub fn dispatch_stat_at(
         |binds, norm| binds.stat_path(&norm).map(HostFsResult::Stat),
         |c, norm, view| {
             if follow {
-                if let Some(target_fd) = parse_proc_self_fd(&norm, view.current_pid) {
-                    return Ok(HostFsResult::Resolved(target_fd.to_string()));
+                if let Some(ofd_res) =
+                    lookup_proc_fd_ofd(c.kernel, &norm, view.current_pid, view.current_tid)
+                {
+                    return ofd_res.map(|id| HostFsResult::Resolved(id.to_string()));
                 }
             }
             c.kernel.vfs.stat(&norm, view).map(HostFsResult::Stat)
@@ -58,8 +64,11 @@ pub fn dispatch_stat_at(
     match step {
         AsyncFsStep::Blocked => AsyncFsStep::Blocked,
         AsyncFsStep::Ready(Ok(HostFsResult::Stat(st))) => AsyncFsStep::Ready(Ok(st)),
-        AsyncFsStep::Ready(Ok(HostFsResult::Resolved(fd_str))) => match fd_str.parse::<i32>() {
-            Ok(target_fd) => dispatch_fstat(ctx, target_fd),
+        AsyncFsStep::Ready(Ok(HostFsResult::Resolved(ofd_str))) => match ofd_str.parse::<u64>() {
+            Ok(ofd_id) => match ctx.kernel.open_files.get(&ofd_id).map(|o| o.kind.clone()) {
+                Some(kind) => dispatch_fstat_ofd(ctx, ofd_id, kind),
+                None => AsyncFsStep::Ready(Err(Errno::Ebadf)),
+            },
             Err(_) => AsyncFsStep::Ready(Err(Errno::Ebadf)),
         },
         AsyncFsStep::Ready(Ok(_)) => AsyncFsStep::Ready(Err(Errno::Eio)),
@@ -185,8 +194,8 @@ pub fn sys_fsync(_ctx: &SyscallCtx<'_>, _fd: i32) -> SyscallOutcome {
 }
 
 fn check_advisory_file_fd(ctx: &SyscallCtx<'_>, fd: i32) -> Result<(), Errno> {
-    let proc = ctx.kernel.active_proc()?;
-    let entry = proc.fds.get(&fd).ok_or(Errno::Ebadf)?;
+    let fds = ctx.kernel.active_fds()?;
+    let entry = fds.get(&fd).ok_or(Errno::Ebadf)?;
     let ofd = ctx.kernel.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
     match ofd.kind {
         OpenFileKind::PipeRead(_) | OpenFileKind::PipeWrite(_) | OpenFileKind::PipeRdWr(_) | OpenFileKind::Socket(_) => {

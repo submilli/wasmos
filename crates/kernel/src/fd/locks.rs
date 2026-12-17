@@ -79,18 +79,20 @@ pub(crate) fn resolve_ofd_lock_key(kernel: &KernelState, ofd_id: u64) -> Option<
 }
 
 impl KernelState {
-    /// Releases all POSIX advisory locks held by `pid` on the inode of `ofd_id` and wakes waiters.
-    pub fn release_locks_on_fd_close(&mut self, pid: i32, ofd_id: u64) {
+    /// Releases all POSIX advisory locks held by descriptor table `owner` (`FdTableId::0`,
+    /// Linux `fl_owner_t`) on the inode of `ofd_id` and wakes waiters.
+    pub fn release_locks_on_fd_close(&mut self, owner: u64, ofd_id: u64) {
         if let Some((key, _)) = resolve_ofd_lock_key(self, ofd_id) {
-            if let Some(wq) = self.vfs.release_locks_for_key(key, pid) {
+            if let Some(wq) = self.vfs.release_locks_for_key(key, owner) {
                 let _ = self.notify_wq(&wq, POLLIN);
             }
         }
     }
 
-    /// Releases all POSIX advisory locks held by `pid` (on process exit) and wakes waiters.
-    pub fn release_all_locks_for_pid(&mut self, pid: i32) {
-        let queues = self.vfs.release_all_locks_for_pid(pid);
+    /// Releases all POSIX advisory locks held by descriptor table `owner` when the table is
+    /// destroyed and wakes waiters.
+    pub fn release_all_locks_for_owner(&mut self, owner: u64) {
+        let queues = self.vfs.release_all_locks_for_owner(owner);
         for wq in queues {
             let _ = self.notify_wq(&wq, POLLIN);
         }
@@ -105,6 +107,9 @@ pub fn fcntl_record_lock(
     arg_ptr: u64,
 ) -> SyscallOutcome {
     let pid = ctx.kernel.current_pid;
+    let Ok(owner) = ctx.kernel.active_fd_table_id().map(|id| id.0) else {
+        return SyscallOutcome::err(Errno::Esrch);
+    };
     if let SyscallBlockState::LockWait {
         key,
         kind,
@@ -112,7 +117,7 @@ pub fn fcntl_record_lock(
         end,
     } = ctx.block_state()
     {
-        let out = apply_record_lock(ctx, key, pid, cmd, kind, start, end);
+        let out = apply_record_lock(ctx, key, owner, pid, cmd, kind, start, end);
         if out != SyscallOutcome::Block {
             ctx.kernel.clear_fs_async_tid(ctx.tid);
         }
@@ -205,7 +210,7 @@ pub fn fcntl_record_lock(
         };
 
     if cmd == F_GETLK {
-        if let Some(c) = ctx.kernel.vfs.get_lock_conflict(key, pid, fl.l_type, start, end) {
+        if let Some(c) = ctx.kernel.vfs.get_lock_conflict(key, owner, fl.l_type, start, end) {
             fl.l_type = c.kind;
             fl.l_whence = SEEK_SET;
             fl.l_start = i64::try_from(c.start).unwrap_or(i64::MAX);
@@ -222,23 +227,25 @@ pub fn fcntl_record_lock(
         return ctx.write_struct(arg_ptr, &fl).map(|()| 0).into();
     }
 
-    let out = apply_record_lock(ctx, key, pid, cmd, fl.l_type, start, end);
+    let out = apply_record_lock(ctx, key, owner, pid, cmd, fl.l_type, start, end);
     if out != SyscallOutcome::Block {
         ctx.kernel.clear_fs_async_tid(ctx.tid);
     }
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_record_lock(
     ctx: &mut SyscallCtx<'_>,
     key: VfsLockKey,
+    owner: u64,
     pid: i32,
     cmd: i32,
     kind: i16,
     start: u64,
     end: u64,
 ) -> SyscallOutcome {
-    match ctx.kernel.vfs.set_lock(key, pid, kind, start, end) {
+    match ctx.kernel.vfs.set_lock(key, owner, pid, kind, start, end) {
         Ok(woke) => {
             if woke {
                 if let Some(wq) = ctx.kernel.vfs.take_lock_wake_queue(key) {
@@ -281,32 +288,32 @@ mod tests {
         };
         let key = VfsLockKey::Inode(ino);
 
-        // PID 1 takes a write lock on [10, 30).
-        assert_eq!(vfs.set_lock(key, 1, F_WRLCK, 10, 30), Ok(false));
-        // PID 2 sees a conflict on [20, 40) and fails F_SETLK with EAGAIN.
+        // Owner 1 (PID 1) takes a write lock on [10, 30).
+        assert_eq!(vfs.set_lock(key, 1, 1, F_WRLCK, 10, 30), Ok(false));
+        // Owner 2 (PID 2) sees a conflict on [20, 40) and fails F_SETLK with EAGAIN.
         let c = vfs.get_lock_conflict(key, 2, F_RDLCK, 20, 40);
-        assert_eq!(c, Some(FileLockEntry { pid: 1, kind: F_WRLCK, start: 10, end: 30 }));
-        assert_eq!(vfs.set_lock(key, 2, F_RDLCK, 20, 40), Err(Errno::Eagain));
+        assert_eq!(c, Some(FileLockEntry { owner: 1, pid: 1, kind: F_WRLCK, start: 10, end: 30 }));
+        assert_eq!(vfs.set_lock(key, 2, 2, F_RDLCK, 20, 40), Err(Errno::Eagain));
 
-        // PID 1 punches a hole [15, 25) by unlocking -> splits into [10, 15) and [25, 30).
-        assert_eq!(vfs.set_lock(key, 1, F_UNLCK, 15, 25), Ok(true));
+        // Owner 1 punches a hole [15, 25) by unlocking -> splits into [10, 15) and [25, 30).
+        assert_eq!(vfs.set_lock(key, 1, 1, F_UNLCK, 15, 25), Ok(true));
         assert_eq!(vfs.get_lock_conflict(key, 2, F_WRLCK, 15, 25), None);
-        assert_eq!(vfs.set_lock(key, 2, F_WRLCK, 15, 25), Ok(false));
+        assert_eq!(vfs.set_lock(key, 2, 2, F_WRLCK, 15, 25), Ok(false));
 
-        // PID 1 downgrades [25, 30) to read lock -> PID 2 can also share a read lock there.
-        assert_eq!(vfs.set_lock(key, 1, F_RDLCK, 25, 30), Ok(true));
-        assert_eq!(vfs.set_lock(key, 2, F_RDLCK, 25, 40), Ok(false));
+        // Owner 1 downgrades [25, 30) to read lock -> Owner 2 can also share a read lock there.
+        assert_eq!(vfs.set_lock(key, 1, 1, F_RDLCK, 25, 30), Ok(true));
+        assert_eq!(vfs.set_lock(key, 2, 2, F_RDLCK, 25, 40), Ok(false));
 
-        // Closing any fd of PID 1 on `key` releases all PID 1 locks on `key`, leaving PID 2's intact.
+        // Closing any fd of Owner 1 on `key` releases all Owner 1 locks on `key`, leaving Owner 2's intact.
         let _ = vfs.release_locks_for_key(key, 1);
         assert_eq!(vfs.get_lock_conflict(key, 3, F_WRLCK, 10, 15), None);
         assert_eq!(
             vfs.get_lock_conflict(key, 3, F_RDLCK, 15, 25),
-            Some(FileLockEntry { pid: 2, kind: F_WRLCK, start: 15, end: 25 })
+            Some(FileLockEntry { owner: 2, pid: 2, kind: F_WRLCK, start: 15, end: 25 })
         );
 
-        // Releasing PID 2 on exit clears all remaining locks.
-        let _ = vfs.release_all_locks_for_pid(2);
+        // Releasing Owner 2 on exit clears all remaining locks.
+        let _ = vfs.release_all_locks_for_owner(2);
         assert_eq!(vfs.get_lock_conflict(key, 3, F_WRLCK, 0, u64::MAX), None);
     }
 

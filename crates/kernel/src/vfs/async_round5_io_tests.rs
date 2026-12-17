@@ -401,11 +401,11 @@ async fn fcntl_setlkw_seek_end_clears_pinned_ofd_and_flock_snap_before_lock_wait
         panic!("open lock.txt");
     };
     let fd_i = i32::try_from(fd).unwrap_or(-1);
-    let ofd_id = h.kernel.active_proc().ok().and_then(|p| p.fds.get(&fd_i)).map_or(0, |e| e.ofd_id);
+    let ofd_id = h.kernel.active_fds().ok().and_then(|fds| fds.get(&fd_i)).map_or(0, |e| e.ofd_id);
     let Some((key, _)) = crate::fd::locks::resolve_ofd_lock_key(&h.kernel, ofd_id) else {
         panic!("resolve_ofd_lock_key");
     };
-    assert_eq!(h.kernel.vfs.set_lock(key, 99, F_WRLCK, 0, u64::MAX), Ok(false));
+    assert_eq!(h.kernel.vfs.set_lock(key, 99, 99, F_WRLCK, 0, u64::MAX), Ok(false));
 
     let fl_ptr = h.alloc(64);
     let fl = Flock { l_type: F_WRLCK, l_whence: SEEK_END, l_start: -4, l_len: 4, l_pid: 0 };

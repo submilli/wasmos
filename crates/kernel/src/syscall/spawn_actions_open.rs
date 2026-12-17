@@ -137,7 +137,9 @@ pub(super) fn step_spawn_open(
     let accmode = flags & O_ACCMODE;
     let wants_write = accmode == O_WRONLY || accmode == O_RDWR;
     let (trunc, must_dir) = ((flags & O_TRUNC) != 0, (flags & O_DIRECTORY) != 0);
-    if let Some(target_fd) = crate::syscall::fs::parse_proc_self_fd(&norm, view.current_pid) {
+    if let Some(target_fd) =
+        crate::syscall::fs::parse_proc_self_fd(&norm, view.current_pid, view.current_tid)
+    {
         let Some(ofd_id) = draft.fds.get(&target_fd).map(|e| e.ofd_id) else {
             return SpawnActionStep::Ready(Err(Errno::Ebadf));
         };

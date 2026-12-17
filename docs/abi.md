@@ -250,6 +250,7 @@ These have no syscall number and cannot be reached through `syscall(nr, …)` or
 | `renameat2` (276) | `RENAME_NOREPLACE` and `RENAME_EXCHANGE` are Linux's (`docs/arch.md` §12.5). `RENAME_WHITEOUT` is `EINVAL`, as on a Linux filesystem without whiteouts, rather than the `EPERM` an unprivileged caller gets. On a host bind mount whose host cannot do the flag in one operation (anything but Linux `renameat2` or Apple `renameatx_np`) both flags are `EINVAL`, as on a Linux filesystem without them. |
 | `read` (63) of `/proc/<pid>/fdinfo/<fd>`, `/proc/<pid>/mountinfo` | Linux's format (`docs/arch.md` §12.5): `pos`, `flags` in octal with a leading 0, `mnt_id`, `ino`, `eventfd-count` for an eventfd, and an `inotify wd:… ino:… sdev:… mask:… ignored_mask:0` line per watch for an inotify instance (`sdev` is the mount ID; no file handle); no other type-specific lines. `flags` are the description's status flags plus `O_CLOEXEC`, without the `O_LARGEFILE` a 64-bit Linux adds. `mnt_id` is the mount's ID in `mountinfo`, which lists `/`, `/proc`, `/dev`, `/sys`, `/sys/fs/cgroup`, `/dev/pts` and each host bind mount (type `hostfs`). |
 | `inotify_init1` (26), `inotify_add_watch` (27), `inotify_rm_watch` (28) | Linux's (`docs/arch.md` §12.5), with events from what guests do through the kernel only: changes host processes make behind a bind mount produce none. Limits count the whole OS. |
+| `unshare` (97) | `0` and `CLONE_FILES` are Linux's; any other flag is `EINVAL`. |
 | `prctl` (167) | `PR_SET_CHILD_SUBREAPER` and `PR_GET_CHILD_SUBREAPER` are Linux's (`docs/arch.md` §12.4). `PR_SET_DYNCODE_ARCH` and `PR_GET_DYNCODE_ARCH` are wasmos options ([12.9](#129-aarch64-code)). Every other option returns 0 and does nothing. |
 | `riscv_hwprobe` (258), `riscv_flush_icache` (259) | present, with riscv64's numbers ([12.5](#125-what-rv64-code-sees)). **v2.** |
 
@@ -311,7 +312,7 @@ SYS_thread_clone(flags, sp, ptid, boot, ctid) -> tid, or a negative errno
 
 | Parameter | Meaning |
 |---|---|
-| `flags` | Linux `clone` flags. `CLONE_VM` and `CLONE_THREAD` must be set. The kernel honours `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID`. |
+| `flags` | Linux `clone` flags. `CLONE_VM`, `CLONE_FS`, `CLONE_SIGHAND` and `CLONE_THREAD` must be set. With `CLONE_FILES` the new thread shares its creator's descriptor table; without it the thread gets a copy of its own. The kernel honours `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID`. |
 | `sp` | the new thread's initial `__stack_pointer`, 16-byte aligned, non-zero |
 | `ptid`, `ctid` | as in Linux `clone` |
 | `boot` | a non-zero value passed unchanged to the new thread |
@@ -1085,7 +1086,7 @@ Differences a program can observe, beyond those of [section 5.4](#54-differences
 |---|---|
 | `clone` with `CLONE_VM \| CLONE_VFORK` and without `CLONE_THREAD` | creates a process as `fork` does, and the child starts on the stack the call names. The child's memory is a copy: its stores are not seen by the parent, and the parent is not held until the child calls `execve` or `_exit`. musl's `posix_spawn`, `system` and `popen` are built on this call and report the child's failure through a pipe, so they behave as on Linux. |
 | `clone3` | as for a WebAssembly program ([5.4](#54-differences-from-linux)). A call that names a stack for the child fails with `ENOSYS`, so a C library that tries `clone3` first for its `vfork`-style call repeats it with `clone`. |
-| `clone` with `CLONE_THREAD` | makes a thread ([16.8](#168-threads)). The flags must include `CLONE_VM`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND`, or the call fails with `EINVAL`. Linux requires only `CLONE_VM` and `CLONE_SIGHAND`, and gives a thread without `CLONE_FS` or `CLONE_FILES` a working directory or descriptor table of its own; the kernel has one of each per process. A null stack is the creator's stack pointer, as on Linux. |
+| `clone` with `CLONE_THREAD` | makes a thread ([16.8](#168-threads)). The flags must include `CLONE_VM`, `CLONE_FS` and `CLONE_SIGHAND`, or the call fails with `EINVAL`. Linux requires only `CLONE_VM` and `CLONE_SIGHAND`, and gives a thread without `CLONE_FS` a working directory of its own; the kernel has one per process. Without `CLONE_FILES` the thread gets a descriptor table of its own, as on Linux. A null stack is the creator's stack pointer, as on Linux. |
 | `rt_sigaction` | takes riscv64's `struct sigaction` (handler, flags, 8-byte mask; no restorer), which the module converts to and from the kernel's ([10.5](#105-structures-and-constants)). A pointer that is not readable or writable ends the process with `SIGSEGV` where Linux returns `EFAULT`. |
 | `rt_sigreturn` | takes no argument, as on Linux: the frame is the one at `sp` ([16.6](#166-signals)). |
 | `openat`, `openat2`, `fcntl` | take riscv64's open flags and return them from `F_GETFL`; the kernel translates the four that this ABI numbers differently ([12.4](#124-system-calls-from-rv64-code)). The `flags:` of `/proc/<pid>/fdinfo/<fd>` are this ABI's. |

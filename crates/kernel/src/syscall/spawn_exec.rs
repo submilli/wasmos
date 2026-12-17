@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(req.image.argv, vec!["/bin/interp", "-x", "/script.sh"]);
         assert!(!req.fds.contains_key(&4));
         assert!(req.fds.contains_key(&1));
-        assert!(!h.kernel.processes.get(&1).is_some_and(|p| p.fds.contains_key(&4)));
+        assert!(!h.kernel.proc_fds(1).is_some_and(|fds| fds.contains_key(&4)));
         h.kernel.release_fd_table(std::mem::take(&mut req.fds));
     }
 }

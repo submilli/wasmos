@@ -27,6 +27,7 @@ fn spawn_sibling_thread(h: &mut SyscallHarness, tid: i32) {
     let kb = h.alloc(64);
     let _ = h.mem.write_u32(kb.saturating_add(kernel_block::STATE_OFFSET), kernel_block::STATE_RUNNING);
     let mut entry = ThreadEntry::new(tid, h.pid, kb);
+    entry.fd_table = h.kernel.share_thread_fd_table(h.pid).unwrap_or_default();
     entry.state = ThreadState::Runnable;
     h.kernel.threads.insert(tid, entry);
     if let Some(p) = h.kernel.processes.get_mut(&h.pid) {

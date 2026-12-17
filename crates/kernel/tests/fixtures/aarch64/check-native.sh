@@ -40,7 +40,6 @@ done
 # Lines where Linux and a translated program differ for a reason README.md gives: the
 # program, Linux's line and the line the test expects.
 KNOWN='process|clone3 with a pidfd: Bad address, tid-stored=0|clone3 with a pidfd: Function not implemented, tid-stored=0
-threads|a thread has to share descriptors 0|a thread has to share descriptors 1
 threads|a fork before a new thread ran: the child exited with 100|a fork before a new thread ran: the child exited with 0'
 
 failed=0

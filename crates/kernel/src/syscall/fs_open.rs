@@ -18,36 +18,79 @@ use crate::syscall::fs_async::{AsyncFsStep, dispatch_path_at_resolve};
 use crate::syscall::seam::{SyscallCtx, SyscallOutcome};
 use crate::vfs::{HostFsResult, OverlayOpen, ResolvedTarget, SysFs};
 
-pub(crate) fn parse_proc_self_fd(norm: &str, current_pid: i32) -> Option<i32> {
+pub(crate) fn parse_proc_self_fd(norm: &str, current_pid: i32, current_tid: i32) -> Option<i32> {
     let suffix = norm
         .strip_prefix(&format!("/proc/{current_pid}/fd/"))
-        .or_else(|| norm.strip_prefix("/proc/self/fd/"))?;
+        .or_else(|| norm.strip_prefix("/proc/self/fd/"))
+        .or_else(|| norm.strip_prefix(&format!("/proc/{current_pid}/task/{current_tid}/fd/")))
+        .or_else(|| norm.strip_prefix("/proc/thread-self/fd/"))?;
     suffix.parse::<i32>().ok()
 }
 
-fn dup_fd_into_proc(
+pub(crate) fn lookup_proc_fd_ofd(
+    kernel: &KernelState,
+    norm: &str,
+    current_pid: i32,
+    current_tid: i32,
+) -> Option<Result<u64, Errno>> {
+    if let Some(suffix) = norm
+        .strip_prefix(&format!("/proc/{current_pid}/fd/"))
+        .or_else(|| norm.strip_prefix("/proc/self/fd/"))
+    {
+        let fd = suffix.parse::<i32>().ok()?;
+        return Some(
+            kernel
+                .proc_fds(current_pid)
+                .and_then(|fds| fds.get(&fd))
+                .map(|e| e.ofd_id)
+                .ok_or(Errno::Ebadf),
+        );
+    }
+    let (tid, fd_str) = if let Some(s) = norm.strip_prefix("/proc/thread-self/fd/") {
+        (current_tid, s)
+    } else {
+        let rest = norm.strip_prefix(&format!("/proc/{current_pid}/task/"))?;
+        let (tid_str, fd_str) = rest.split_once("/fd/")?;
+        (tid_str.parse::<i32>().ok()?, fd_str)
+    };
+    let fd = fd_str.parse::<i32>().ok()?;
+    if !kernel.threads.get(&tid).is_some_and(|t| t.pid == current_pid) {
+        return Some(Err(Errno::Enoent));
+    }
+    Some(
+        kernel
+            .thread_fds(tid)
+            .and_then(|fds| fds.get(&fd))
+            .map(|e| e.ofd_id)
+            .ok_or(Errno::Ebadf),
+    )
+}
+
+fn dup_ofd_into_thread(
     kernel: &mut KernelState,
     tid: i32,
-    oldfd: i32,
+    ofd_id: u64,
     min_fd: i32,
     cloexec: bool,
 ) -> Result<i64, Errno> {
     if !(0..MAX_FD_TABLE_SIZE).contains(&min_fd) {
         return Err(Errno::Einval);
     }
-    let ofd_id = kernel.active_proc()?.fds.get(&oldfd).ok_or(Errno::Ebadf)?.ofd_id;
     let newfd = match kernel.fs_async.take_reserved_fd(tid).filter(|&f| f >= min_fd) {
         Some(f) => f,
         None => kernel.alloc_proc_fd(min_fd)?,
     };
     kernel.retain_ofd(ofd_id)?;
-    kernel.active_proc_mut()?.fds.insert(newfd, FdEntry { ofd_id, cloexec });
+    kernel
+        .thread_fds_mut(tid)
+        .ok_or(Errno::Esrch)?
+        .insert(newfd, FdEntry { ofd_id, cloexec });
     Ok(i64::from(newfd))
 }
 
-fn reopen_proc_self_fd(
+fn reopen_proc_fd_ofd(
     ctx: &mut SyscallCtx<'_>,
-    target_fd: i32,
+    ofd_id: u64,
     flags: i32,
     cloexec: bool,
 ) -> Result<SyscallOutcome, Errno> {
@@ -66,7 +109,6 @@ fn reopen_proc_self_fd(
     if nofollow {
         return Err(Errno::Eloop);
     }
-    let ofd_id = ctx.kernel.active_proc()?.fds.get(&target_fd).ok_or(Errno::Ebadf)?.ofd_id;
     let inode_target = ctx.kernel.open_files.get(&ofd_id).and_then(|o| match &o.kind {
         OpenFileKind::VfsFile {
             target: VfsFileTarget::Inode { ino, dentry },
@@ -96,7 +138,7 @@ fn reopen_proc_self_fd(
         }
         return Ok(out);
     }
-    dup_fd_into_proc(ctx.kernel, ctx.tid, target_fd, 0, cloexec).map(SyscallOutcome::ok)
+    dup_ofd_into_thread(ctx.kernel, ctx.tid, ofd_id, 0, cloexec).map(SyscallOutcome::ok)
 }
 
 fn finish_open_kind(
@@ -120,7 +162,7 @@ fn finish_open_kind(
         if let Some(pty) = pty {
             ctx.kernel.pty_open_acquires_ctty(&pty, ctx.pid);
         }
-        ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
+        ctx.kernel.active_fds_mut()?.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))
     })()
     .into();
@@ -224,8 +266,8 @@ pub(super) fn open_resolve(
         }
 
         let view = ctx.kernel.build_proc_view();
-        if let Some(target_fd) = parse_proc_self_fd(&norm, view.current_pid) {
-            return reopen_proc_self_fd(ctx, target_fd, flags, cloexec);
+        if let Some(ofd_res) = lookup_proc_fd_ofd(ctx.kernel, &norm, view.current_pid, view.current_tid) {
+            return reopen_proc_fd_ofd(ctx, ofd_res?, flags, cloexec);
         }
         let accmode = flags & O_ACCMODE;
         let wants_write = accmode == O_WRONLY || accmode == O_RDWR;

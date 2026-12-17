@@ -40,7 +40,7 @@ pub enum AsyncFsStep<T> {
 }
 
 /// Resolves `(ofd_id, kind, status_flags)` using `tid`'s pinned OFD when resuming an async op,
-/// or looking up `fd` in `active_proc().fds` on initial entry.
+/// or looking up `fd` in `tid`'s descriptor table on initial entry.
 pub fn lookup_or_pinned_ofd(
     k: &KernelState,
     tid: i32,
@@ -48,7 +48,7 @@ pub fn lookup_or_pinned_ofd(
 ) -> Result<(u64, OpenFileKind, i32), Errno> {
     let ofd_id = match k.fs_async.pinned_ofd(tid) {
         Some(id) => id,
-        None => k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id,
+        None => k.thread_fds(tid).ok_or(Errno::Esrch)?.get(&fd).ok_or(Errno::Ebadf)?.ofd_id,
     };
     let ofd = k.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
     Ok((ofd_id, ofd.kind.clone(), ofd.status_flags))
@@ -62,7 +62,7 @@ pub fn lookup_or_pinned_ofd_with_wq(
 ) -> Result<(u64, OpenFileKind, i32, WaitQueue), Errno> {
     let ofd_id = match k.fs_async.pinned_ofd(tid) {
         Some(id) => id,
-        None => k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id,
+        None => k.thread_fds(tid).ok_or(Errno::Esrch)?.get(&fd).ok_or(Errno::Ebadf)?.ofd_id,
     };
     let ofd = k.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
     Ok((ofd_id, ofd.kind.clone(), ofd.status_flags, ofd.wq.clone()))

@@ -229,7 +229,7 @@ pub fn sys_eventfd2(ctx: &mut SyscallCtx<'_>, initval: i32, flags: i32) -> Sysca
         let fd = ctx.kernel.alloc_proc_fd(0)?;
         let efd_id = ctx.kernel.net.create_eventfd(init_u32, (flags & EFD_SEMAPHORE) != 0);
         let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::EventFd(efd_id), status)?;
-        ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
+        ctx.kernel.active_fds_mut()?.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))
     })();
     res.into()
@@ -244,7 +244,7 @@ pub fn sys_epoll_create1(ctx: &mut SyscallCtx<'_>, flags: i32) -> SyscallOutcome
         let fd = ctx.kernel.alloc_proc_fd(0)?;
         let ep_id = ctx.kernel.net.create_epoll();
         let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::Epoll(ep_id), O_RDWR)?;
-        ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
+        ctx.kernel.active_fds_mut()?.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))
     })();
     res.into()
@@ -262,13 +262,13 @@ pub fn sys_epoll_ctl(
             return Err(Errno::Einval);
         }
         let (ep_id, target_ofd_id, target_wq, target_kind) = {
-            let p = ctx.kernel.active_proc()?;
-            let ep_entry = p.fds.get(&epfd).ok_or(Errno::Ebadf)?;
+            let fds = ctx.kernel.active_fds()?;
+            let ep_entry = fds.get(&epfd).ok_or(Errno::Ebadf)?;
             let ep_ofd = ctx.kernel.open_files.get(&ep_entry.ofd_id).ok_or(Errno::Ebadf)?;
             let OpenFileKind::Epoll(ep_id) = ep_ofd.kind else {
                 return Err(Errno::Einval);
             };
-            let t_entry = p.fds.get(&fd).ok_or(Errno::Ebadf)?;
+            let t_entry = fds.get(&fd).ok_or(Errno::Ebadf)?;
             let t_ofd = ctx.kernel.open_files.get(&t_entry.ofd_id).ok_or(Errno::Ebadf)?;
             if matches!(t_ofd.kind, OpenFileKind::VfsFile { .. }) {
                 return Err(Errno::Eperm);
@@ -344,8 +344,8 @@ pub fn sys_epoll_pwait(
     }
     let max_usize = usize::try_from(maxevents).unwrap_or(0);
     let ep_id = match (|| -> Result<u64, Errno> {
-        let p = ctx.kernel.active_proc()?;
-        let ep_entry = p.fds.get(&epfd).ok_or(Errno::Ebadf)?;
+        let fds = ctx.kernel.active_fds()?;
+        let ep_entry = fds.get(&epfd).ok_or(Errno::Ebadf)?;
         let ep_ofd = ctx.kernel.open_files.get(&ep_entry.ofd_id).ok_or(Errno::Ebadf)?;
         let OpenFileKind::Epoll(ep_id) = ep_ofd.kind else {
             return Err(Errno::Einval);

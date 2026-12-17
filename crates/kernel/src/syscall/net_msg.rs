@@ -106,8 +106,8 @@ fn parse_scm_rights(ctx: &mut SyscallCtx<'_>, ctrl_ptr: u64, ctrllen: u32) -> Re
                 let passed_fd = i32::from_le_bytes(arr);
                 let ofd_res = ctx
                     .kernel
-                    .active_proc()
-                    .and_then(|p| p.fds.get(&passed_fd).map(|e| e.ofd_id).ok_or(Errno::Ebadf));
+                    .active_fds()
+                    .and_then(|fds| fds.get(&passed_fd).map(|e| e.ofd_id).ok_or(Errno::Ebadf));
                 let Ok(ofd_id) = ofd_res else {
                     release_ofds(ctx.kernel, &rights_ofds);
                     return Err(Errno::Ebadf);
@@ -145,8 +145,8 @@ fn write_recv_scm_rights(
         let mut installed = Vec::with_capacity(rights_ofds.len());
         for ofd_id in rights_ofds {
             if let Ok(nfd) = ctx.kernel.alloc_proc_fd(0) {
-                if let Ok(p) = ctx.kernel.active_proc_mut() {
-                    p.fds.insert(nfd, FdEntry { ofd_id, cloexec });
+                if let Ok(fds) = ctx.kernel.active_fds_mut() {
+                    fds.insert(nfd, FdEntry { ofd_id, cloexec });
                     installed.push(nfd);
                     continue;
                 }

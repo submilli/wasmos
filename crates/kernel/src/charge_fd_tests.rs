@@ -67,9 +67,9 @@ pub(super) fn fd_pair(h: &mut SyscallHarness, sys_nr: u32, before: &[u64], after
 
 fn ofd_id(h: &SyscallHarness, fd: i32) -> u64 {
     h.kernel
-        .active_proc()
+        .active_fds()
         .ok()
-        .and_then(|p| p.fds.get(&fd).map(|e| e.ofd_id))
+        .and_then(|fds| fds.get(&fd).map(|e| e.ofd_id))
         .unwrap_or_else(|| panic!("descriptor {fd} is not open"))
 }
 
@@ -316,4 +316,55 @@ fn a_descriptor_in_flight_is_a_charged_reference_until_it_is_received_or_dropped
     assert_eq!(send_fd(&mut h, udp, file), SyscallOutcome::err(Errno::Einval));
     close(&mut h, udp);
     assert_eq!(h.kernel.budget.used(), before);
+}
+
+#[test]
+fn a_thread_with_a_table_of_its_own_is_charged_for_each_copied_descriptor() {
+    use wasmos_abi::linux::CLONE_FILES;
+    use crate::state::ThreadEntry;
+
+    let mut h = SyscallHarness::new();
+    let f1 = open(&mut h, "/tmp/one", O_CREAT | O_RDWR);
+    let f2 = open(&mut h, "/tmp/two", O_CREAT | O_RDWR);
+    assert_eq!(held(&h), 2 * OFD);
+
+    // Sharing the table (`CLONE_FILES`) adds no descriptor reference and charges nothing.
+    let mut t2 = ThreadEntry::new(2, h.pid, SyscallHarness::KB_ADDR);
+    t2.fd_table = h
+        .kernel
+        .share_thread_fd_table(1)
+        .unwrap_or_else(|e| panic!("share: {e:?}"));
+    h.kernel.threads.insert(2, t2);
+    if let Some(p) = h.kernel.processes.get_mut(&h.pid) {
+        p.threads.push(2);
+    }
+    assert_eq!(held(&h), 2 * OFD);
+
+    // Not enough budget for 2 copied charged descriptors (stdio 0..2 are uncharged harness OFDs,
+    // wait: `retain_ofd` grows every `OpenFileDesc::charge` by `FD_BYTES`, so all 5 open
+    // descriptors in the table — 0, 1, 2, f1, f2 — need `5 * FD_BYTES`!).
+    let needed = 5 * FD_BYTES;
+    let before = h.kernel.budget.used();
+    let free = h.kernel.budget.limit().saturating_sub(before);
+    let fill = h.kernel.budget.try_reserve(free.saturating_sub(needed - 1));
+    assert!(fill.is_ok());
+
+    h.tid = 2;
+    assert_eq!(h.step_nr(nr::UNSHARE, &[CLONE_FILES]), SyscallOutcome::err(Errno::Enomem));
+    assert_eq!(h.kernel.clone_thread_fd_table(1), Err(Errno::Enomem));
+    assert_eq!(h.kernel.thread_fd_table(2), h.kernel.thread_fd_table(1), "still shared on ENOMEM");
+    drop(fill);
+    assert_eq!(h.kernel.budget.used(), before);
+
+    // With room, `unshare(CLONE_FILES)` charges `FD_BYTES` per copied descriptor, and thread exit
+    // releases every copied reference.
+    assert_eq!(h.step_nr(nr::UNSHARE, &[CLONE_FILES]), SyscallOutcome::ok(0));
+    assert_eq!(held(&h), 2 * OFD + needed);
+
+    assert!(h.kernel.mark_thread_dead(2).is_some());
+    assert_eq!(held(&h), 2 * OFD);
+    h.tid = 1;
+    close(&mut h, f1);
+    close(&mut h, f2);
+    assert_eq!(held(&h), 0);
 }

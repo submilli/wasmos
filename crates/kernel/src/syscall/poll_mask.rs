@@ -173,7 +173,7 @@ pub(super) fn fd_wait_info(kernel: &KernelState, fd: i32) -> Option<(WaitQueue, 
     if fd < 0 {
         return None;
     }
-    let ofd_id = kernel.active_proc().ok()?.fds.get(&fd)?.ofd_id;
+    let ofd_id = kernel.active_fds().ok()?.get(&fd)?.ofd_id;
     let ofd = kernel.open_files.get(&ofd_id)?;
     let sock_id = match ofd.kind {
         OpenFileKind::Socket(sid) => Some(sid),

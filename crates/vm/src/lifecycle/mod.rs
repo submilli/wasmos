@@ -149,6 +149,13 @@ pub(crate) async fn finish_single_thread(
         })?;
         kernel.exit_thread_futex_state(slice_mem, mem_id, tid, robust_head);
         kernel.sig2.forget_thread(tid);
+        let is_group_exit = kernel
+            .processes
+            .get(&pid)
+            .is_none_or(|p| p.group_exit_status.is_some() || p.threads.iter().all(|&t| t == tid));
+        if is_group_exit {
+            kernel.defer_thread_fd_table(pid, tid);
+        }
         let thread_entry = kernel.mark_thread_dead(tid)?;
         let group_exit = match kernel.processes.get_mut(&pid) {
             Some(p) => {

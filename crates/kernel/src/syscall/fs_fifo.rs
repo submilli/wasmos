@@ -103,7 +103,7 @@ fn finish_fifo_open(
             }
         },
     };
-    if ctx.kernel.active_proc().is_err() {
+    if ctx.kernel.active_fds().is_err() {
         ctx.kernel.release_unowned_kind(&kind);
         return SyscallOutcome::err(Errno::Esrch);
     }
@@ -111,8 +111,8 @@ fn finish_fifo_open(
         Ok(id) => id,
         Err(e) => return SyscallOutcome::err(e),
     };
-    if let Ok(p) = ctx.kernel.active_proc_mut() {
-        p.fds.insert(fd, FdEntry { ofd_id, cloexec });
+    if let Ok(fds) = ctx.kernel.active_fds_mut() {
+        fds.insert(fd, FdEntry { ofd_id, cloexec });
     }
     SyscallOutcome::ok(i64::from(fd))
 }

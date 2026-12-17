@@ -441,6 +441,7 @@ impl KernelState {
         if let Some(p) = self.processes.get_mut(&entry.pid) {
             p.runnable_threads.retain(|&t| t != tid);
         }
+        self.put_fd_table(entry.fd_table);
         Some(entry)
     }
 

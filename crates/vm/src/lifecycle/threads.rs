@@ -402,8 +402,16 @@ pub(crate) async fn spawn_cloned_thread(
 
     let limit_err = {
         let mut k = os.lock_kernel()?;
-        match k.admit_task(pid) {
-            Ok(thread_charge) => {
+        let admitted = k.admit_task(pid).and_then(|thread_charge| {
+            let fd_table = if req.share_files {
+                k.share_thread_fd_table(parent_tid)?
+            } else {
+                k.clone_thread_fd_table(parent_tid)?
+            };
+            Ok((thread_charge, fd_table))
+        });
+        match admitted {
+            Ok((thread_charge, fd_table)) => {
                 let init_kb_addr = init.ctx.kb_addr();
                 let mut thread = build_thread_entry(
                     req.child_tid,
@@ -414,6 +422,7 @@ pub(crate) async fn spawn_cloned_thread(
                     parent_blocked,
                     req.clear_child_tid,
                 );
+                thread.fd_table = fd_table;
                 thread.charge = Some(thread_charge);
                 k.threads.insert(req.child_tid, thread);
                 k.sig2.start_thread(req.child_tid);

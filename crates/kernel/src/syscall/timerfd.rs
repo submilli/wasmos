@@ -22,8 +22,7 @@ use crate::timers::{
 fn lookup_timerfd_id(ctx: &SyscallCtx<'_>, fd: i32) -> Result<u64, Errno> {
     let ofd_id = ctx
         .kernel
-        .active_proc()?
-        .fds
+        .active_fds()?
         .get(&fd)
         .ok_or(Errno::Ebadf)?
         .ofd_id;
@@ -52,8 +51,7 @@ pub fn sys_timerfd_create(ctx: &mut SyscallCtx<'_>, clockid: i32, flags: i32) ->
         let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::TimerFd(tfd_id), status)?;
         let cloexec = (flags & TFD_CLOEXEC) != 0;
         ctx.kernel
-            .active_proc_mut()?
-            .fds
+            .active_fds_mut()?
             .insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))
     })();

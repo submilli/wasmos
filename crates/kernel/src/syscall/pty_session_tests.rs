@@ -36,7 +36,7 @@ fn take_pending(h: &mut SyscallHarness) -> u64 {
 }
 
 fn kind_of(h: &SyscallHarness, fd: i32) -> Option<OpenFileKind> {
-    let ofd = h.kernel.active_proc().ok()?.fds.get(&fd)?.ofd_id;
+    let ofd = h.kernel.active_fds().ok()?.get(&fd)?.ofd_id;
     h.kernel.open_files.get(&ofd).map(|o| o.kind.clone())
 }
 
@@ -190,7 +190,7 @@ fn ptmx_and_slave_descriptors_are_ordinary_open_file_descriptions() {
     let (m, s, _) = openpty(&mut h, O_NONBLOCK);
     // What `fork` and `posix_spawn` do to the table: another reference to each description.
     let (m_ofd, s_ofd) = {
-        let fds = h.kernel.active_proc().map(|p| p.fds.clone()).unwrap_or_default();
+        let fds = h.kernel.active_fds().cloned().unwrap_or_default();
         (fds.get(&m).map(|e| e.ofd_id).unwrap_or(0), fds.get(&s).map(|e| e.ofd_id).unwrap_or(0))
     };
     assert_eq!(h.kernel.retain_ofd(m_ofd), Ok(()));

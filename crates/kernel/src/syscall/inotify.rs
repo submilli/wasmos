@@ -21,7 +21,7 @@ use crate::vfs::HostFsResult;
 
 /// The instance behind descriptor `fd`: `EBADF` for no descriptor, `EINVAL` for another kind.
 fn instance_of(k: &KernelState, fd: i32) -> Result<u64, Errno> {
-    let ofd_id = k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
+    let ofd_id = k.active_fds()?.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
     match k.open_files.get(&ofd_id).map(|o| &o.kind) {
         Some(OpenFileKind::Inotify(id)) => Ok(*id),
         Some(_) => Err(Errno::Einval),
@@ -40,7 +40,7 @@ pub fn sys_inotify_init1(ctx: &mut SyscallCtx<'_>, flags: i32) -> SyscallOutcome
         let status = O_RDONLY | (flags & O_NONBLOCK);
         let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::Inotify(id), status)?;
         let cloexec = flags & IN_CLOEXEC != 0;
-        ctx.kernel.active_proc_mut()?.fds.insert(fd, FdEntry { ofd_id, cloexec });
+        ctx.kernel.active_fds_mut()?.insert(fd, FdEntry { ofd_id, cloexec });
         Ok(i64::from(fd))
     })();
     res.into()

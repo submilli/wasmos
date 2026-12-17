@@ -37,7 +37,7 @@ struct Side {
 
 impl Side {
     fn lookup(k: &KernelState, fd: i32) -> Result<Self, Errno> {
-        let ofd_id = k.active_proc()?.fds.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
+        let ofd_id = k.active_fds()?.get(&fd).ok_or(Errno::Ebadf)?.ofd_id;
         let o = k.open_files.get(&ofd_id).ok_or(Errno::Ebadf)?;
         Ok(Self { ofd_id, kind: o.kind.clone(), flags: o.status_flags, wq: o.wq.clone() })
     }

@@ -198,7 +198,9 @@ fn thread_directed_tgsigqueue_sigpipe_sigtimedwait_signalfd_and_waitid_work() {
     let mut h = SyscallHarness::new();
     // Add sibling thread tid=11 in process 1.
     let kb11 = h.alloc(0x100);
-    h.kernel.threads.insert(11, crate::state::ThreadEntry::new(11, 1, kb11));
+    let mut t11 = crate::state::ThreadEntry::new(11, 1, kb11);
+    t11.fd_table = h.kernel.share_thread_fd_table(1).unwrap_or_default();
+    h.kernel.threads.insert(11, t11);
     if let Some(p) = h.kernel.processes.get_mut(&1) {
         p.threads.push(11);
     }

@@ -159,19 +159,14 @@ pub(crate) async fn exec_replace_process(
     // 3. Commit kernel state atomically, preserving signal mask & pending signals (`arch.md` §7.3).
     let commit_res: Result<Result<Box<ProcessVm>, Option<Box<ProcessVm>>>, KernelBug> = (|| {
         let mut k = os.lock_kernel()?;
-        let (old_tids, cloexec_fds) = {
-            let p = k
-                .processes
-                .get(&pid)
-                .ok_or(KernelBug::Invariant("missing process on execve commit"))?;
-            let cloexec: Vec<(i32, u64)> = p
-                .fds
-                .iter()
-                .filter(|(_, e)| e.cloexec)
-                .map(|(&fd, e)| (fd, e.ofd_id))
-                .collect();
-            (p.threads.clone(), cloexec)
-        };
+        let old_tids = k
+            .processes
+            .get(&pid)
+            .map(|p| p.threads.clone())
+            .ok_or(KernelBug::Invariant("missing process on execve commit"))?;
+        let caller_fd_table = k
+            .share_thread_fd_table(caller_tid)
+            .map_err(|_| KernelBug::Invariant("missing caller fd table on execve commit"))?;
         k.flush_process_active_cpu_slice(pid);
         // The thread that called `execve` goes on as the new image's only one, with its charge.
         let (caller_sig_blocked, caller_sig_pending, caller_cpu_user_ns, caller_cpu_sys_ns, charge) =
@@ -193,13 +188,12 @@ pub(crate) async fn exec_replace_process(
         for &old_tid in &old_tids {
             let _ = k.mark_thread_dead(old_tid);
         }
-        for &(_, ofd_id) in &cloexec_fds {
-            k.release_ofd(ofd_id);
-        }
+        k.close_cloexec_in_table(caller_fd_table);
 
         let new_mem_id = k.alloc_mem_id();
         let mut main_thread =
             build_thread_entry(pid, pid, kb_addr, None, Vec::new(), caller_sig_blocked, 0);
+        main_thread.fd_table = caller_fd_table;
         main_thread.sig_pending = caller_sig_pending;
         main_thread.charge = charge;
         main_thread.cpu.user_ns = caller_cpu_user_ns;
@@ -210,9 +204,6 @@ pub(crate) async fn exec_replace_process(
             .processes
             .get_mut(&pid)
             .ok_or(KernelBug::Invariant("missing process on execve commit"))?;
-        for (fd, _) in cloexec_fds {
-            p.fds.remove(&fd);
-        }
         p.exe_path = req.exe_path;
         p.argv = req.argv;
         p.env = req.env;
@@ -364,8 +355,10 @@ pub(crate) async fn spawn_new_process(
             }
             Ok(thread_charge) => {
                 let displaced = os.sched.insert_parked(child_vm);
+                let fd_table = k.alloc_fd_table(fds);
                 let mut thread =
                     build_thread_entry(child, child, kb_addr, None, Vec::new(), sig_blocked, 0);
+                thread.fd_table = fd_table;
                 thread.charge = Some(thread_charge);
                 k.threads.insert(child, thread);
                 if let Some(alt) = k.sig2.alt_stack_after_exec(parent_tid) {
@@ -397,7 +390,7 @@ pub(crate) async fn spawn_new_process(
                         fork_info: child_fork_info,
                         mem_id,
                         mm: child_mm,
-                        fds,
+                        dying_fd_tables: Vec::new(),
                         rlimits,
                         cwd,
                         umask,

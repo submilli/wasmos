@@ -9,6 +9,7 @@ mod proc_write;
 #[cfg(test)]
 mod proc_write_tests;
 mod retarget;
+mod table;
 
 use std::collections::BTreeMap;
 
@@ -29,6 +30,7 @@ pub use ops::{
     alloc_lowest_fd, alloc_lowest_fd_below,
 };
 pub use pipe::{PIPE_CAPACITY_BYTES, PipeChannel, PipeRingBuf};
+pub use table::{FdTable, FdTableId};
 
 #[allow(unused_imports)]
 pub use by_number::{fstat_fd, fstat_ofd, poll_fd_revents, poll_ofd_events};
@@ -152,10 +154,12 @@ impl KernelState {
 
     pub fn alloc_proc_fd(&self, min_fd: i32) -> Result<i32, Errno> {
         let p = self.active_proc()?;
+        let table_id = self.active_fd_table_id()?;
+        let fds = self.active_fds()?;
         let cap = p.fd_limit().clamp(0, MAX_FD_TABLE_SIZE);
         let mut cand = min_fd.max(0);
         while cand < cap {
-            if !p.fds.contains_key(&cand) && !self.fs_async.is_proc_fd_reserved(p.pid, cand) {
+            if !fds.contains_key(&cand) && !self.fs_async.is_table_fd_reserved(table_id, cand) {
                 return Ok(cand);
             }
             cand = cand.saturating_add(1);
@@ -167,9 +171,9 @@ impl KernelState {
         if let Some(fd) = self.fs_async.reserved_fd(tid) {
             return Ok(fd);
         }
-        let pid = self.active_proc()?.pid;
+        let table_id = self.active_fd_table_id()?;
         let fd = self.alloc_proc_fd(0)?;
-        self.fs_async.set_reserved_fd(tid, pid, fd);
+        self.fs_async.set_reserved_fd(tid, table_id, fd);
         Ok(fd)
     }
 
@@ -441,8 +445,8 @@ mod tests {
             k.pipes.insert(7, chan);
             let r_ofd = k.alloc_ofd(OpenFileKind::PipeRead(7), 0).unwrap_or_default();
             let w_ofd = k.alloc_ofd(OpenFileKind::PipeWrite(7), 1).unwrap_or_default();
-            if let Some(p) = k.processes.get_mut(&1) {
-                p.fds.insert(3, FdEntry { ofd_id: r_ofd, cloexec: false });
+            if let Some(fds) = k.proc_fds_mut(1) {
+                fds.insert(3, FdEntry { ofd_id: r_ofd, cloexec: false });
             }
             assert_eq!(fstat_fd(&k, 3).map(|s| s.mode & S_IFMT), Ok(S_IFIFO));
             assert_eq!(poll_ofd_events(&k, r_ofd), 0);
@@ -459,8 +463,8 @@ mod tests {
             if let Some(pipe) = k.pipes.get_mut(&7) {
                 pipe.writers = 1;
             }
-            if let Some(p) = k.processes.get_mut(&1) {
-                p.fds.remove(&3);
+            if let Some(fds) = k.proc_fds_mut(1) {
+                fds.remove(&3);
             }
             k.release_ofd(r_ofd);
             assert_eq!(poll_ofd_events(&k, w2), POLLERR);

@@ -34,7 +34,8 @@ use crate::vfs::{FsAsyncQueue, Vfs};
 
 #[allow(unused_imports)]
 pub use crate::fd::{
-    FdEntry, OpenFileDesc, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel, PipeRingBuf,
+    FdEntry, FdTable, FdTableId, OpenFileDesc, OpenFileKind, PIPE_CAPACITY_BYTES, PipeChannel,
+    PipeRingBuf,
 };
 #[allow(unused_imports)]
 pub use crate::mm::{
@@ -54,6 +55,7 @@ pub struct ThreadCloneRequest {
     pub child_tid: i32,
     pub sp: u64,
     pub boot_ptr: i64,
+    pub share_files: bool,
     pub clear_child_tid: u64,
     pub rollback_ptid: Option<(u64, i32)>,
     pub rollback_ctid: Option<(u64, i32)>,
@@ -131,6 +133,7 @@ pub struct ExitedProc {
 pub struct ThreadEntry {
     pub tid: i32,
     pub pid: i32,
+    pub fd_table: FdTableId,
     pub state: ThreadState,
     pub woken_while_running: bool,
     pub cpu: ThreadCpuTime,
@@ -176,6 +179,7 @@ impl ThreadEntry {
         Self {
             tid,
             pid,
+            fd_table: FdTableId::NONE,
             state: ThreadState::Runnable,
             woken_while_running: false,
             cpu: ThreadCpuTime::default(),
@@ -246,7 +250,8 @@ pub struct ProcessEntry {
     pub fork_info: ProcessForkInfo,
     pub mem_id: u64,
     pub mm: AddressSpace,
-    pub fds: BTreeMap<i32, FdEntry>,
+    /// Descriptor tables of dying threads kept alive across off-thread `MAP_SHARED` writeback.
+    pub dying_fd_tables: Vec<FdTableId>,
     /// `getrlimit(2)`. A new process takes its parent's, a forked or spawned child included,
     /// and `execve` keeps them, as on Linux.
     pub rlimits: Rlimits,
@@ -295,10 +300,6 @@ impl ProcessEntry {
         i32::try_from(self.rlimits.nofile().0.min(cap)).unwrap_or(crate::fd::MAX_FD_TABLE_SIZE)
     }
 
-    pub fn alloc_fd(&self, min_fd: i32) -> Result<i32, Errno> {
-        crate::fd::alloc_lowest_fd_below(&self.fds, min_fd, self.fd_limit())
-    }
-
     /// Latches the process's group-exit wait status (first-writer-wins, matching Linux
     /// `SIGNAL_GROUP_EXIT`), returning the winning wait status.
     pub fn latch_group_exit(&mut self, wait_status: i32) -> i32 {
@@ -334,7 +335,9 @@ pub struct KernelState {
     pub next_mem_id: u64,
     pub next_pipe_id: u32,
     pub next_ofd_id: u64,
+    pub next_fd_table_id: u64,
     pub open_files: BTreeMap<u64, OpenFileDesc>,
+    pub fd_tables: BTreeMap<FdTableId, FdTable>,
     pub processes: BTreeMap<i32, ProcessEntry>,
     pub threads: BTreeMap<i32, ThreadEntry>,
     pub futex_queues: FutexTable,

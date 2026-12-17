@@ -39,6 +39,7 @@ pub mod sysinfo;
 pub mod time_sys;
 pub mod timerfd;
 pub mod timers;
+pub mod unshare;
 
 #[cfg(test)]
 mod clone_tests;
@@ -91,6 +92,8 @@ mod thread_limits_tests;
 #[cfg(test)]
 mod timers_tests;
 #[cfg(test)]
+mod unshare_tests;
+#[cfg(test)]
 mod vfs_inodes_tests;
 
 pub use self::dispatch::{SyscallHandler, lookup_import_handler, lookup_nr_handler, resolve_syscall};
@@ -128,7 +131,7 @@ pub fn resolve_dirfd_base(kernel: &KernelState, dirfd: i32) -> Result<String, Er
     if dirfd == wasmos_abi::linux::AT_FDCWD {
         return Ok(kernel.active_proc()?.cwd.clone());
     }
-    let fds = &kernel.active_proc()?.fds;
+    let fds = kernel.active_fds()?;
     let entry = fds.get(&dirfd).ok_or(Errno::Ebadf)?;
     let ofd = kernel.open_files.get(&entry.ofd_id).ok_or(Errno::Ebadf)?;
     match &ofd.kind {

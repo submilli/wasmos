@@ -117,7 +117,7 @@ fn ptmx_allocates_locked_pairs_from_one_and_pts_nodes_follow_them() {
 
     // `ttyname` compares the link target's `stat` with the descriptor's `fstat`.
     assert_eq!(fstat(&mut h, s).map(|st| st.ino), st.ok().map(|st| st.ino));
-    let link = h.kernel.active_proc().ok().and_then(|p| p.fds.get(&s).copied()).and_then(|e| h.kernel.open_files.get(&e.ofd_id)).map(|o| o.kind.proc_link(&h.kernel.vfs));
+    let link = h.kernel.active_fds().ok().and_then(|fds| fds.get(&s).copied()).and_then(|e| h.kernel.open_files.get(&e.ofd_id)).map(|o| o.kind.proc_link(&h.kernel.vfs));
     assert_eq!(link.as_deref(), Some("/dev/pts/1"));
     assert_eq!(fstat(&mut h, m).map(|st| (dev_major(st.rdev), dev_minor(st.rdev))), Some((5, 2)));
 
@@ -253,7 +253,7 @@ fn tiocgptpeer_opens_the_slave_and_respects_the_lock() {
     assert_eq!(h.call(|c| sys_ioctl(c, m, TIOCGPTPEER, peer_flags)), SyscallOutcome::err(Errno::Eio));
     assert_eq!(ioctl_set(&mut h, m, TIOCSPTLCK, 0), SyscallOutcome::ok(0));
     let s = ok_fd(h.call(|c| sys_ioctl(c, m, TIOCGPTPEER, peer_flags)));
-    let kind = h.kernel.active_proc().ok().and_then(|p| p.fds.get(&s).copied()).and_then(|e| h.kernel.open_files.get(&e.ofd_id)).map(|o| o.kind.clone());
+    let kind = h.kernel.active_fds().ok().and_then(|fds| fds.get(&s).copied()).and_then(|e| h.kernel.open_files.get(&e.ofd_id)).map(|o| o.kind.clone());
     assert!(matches!(kind, Some(OpenFileKind::PtySlave(1))));
     assert_eq!(h.call(|c| sys_ioctl(c, s, TIOCGPTPEER, peer_flags)), SyscallOutcome::err(Errno::Enotty));
 }

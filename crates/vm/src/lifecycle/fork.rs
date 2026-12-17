@@ -326,6 +326,7 @@ pub(crate) async fn clone_forked_process(
                 if let Some(alt_stack) = snap.alt_stack {
                     k.sig2.alt_stacks.insert(child_pid, alt_stack);
                 }
+                let fd_table = k.alloc_fd_table(snap.fds);
                 let mut c_entry = build_thread_entry(
                     child_pid,
                     child_pid,
@@ -335,6 +336,7 @@ pub(crate) async fn clone_forked_process(
                     snap.sig_blocked,
                     req.clear_child_tid,
                 );
+                c_entry.fd_table = fd_table;
                 c_entry.charge = Some(thread_charge);
                 k.threads.insert(child_pid, c_entry);
                 let (started, oom_score_adj) = (k.clock.monotonic_elapsed(), k.processes.get(&parent_pid).map_or(0, |p| p.oom_score_adj));
@@ -356,7 +358,7 @@ pub(crate) async fn clone_forked_process(
                         fork_info: snap.fork_info,
                         mem_id: child_mem_id,
                         mm: snap.child_mm,
-                        fds: snap.fds,
+                        dying_fd_tables: Vec::new(),
                         rlimits: snap.rlimits,
                         cwd: snap.cwd,
                         umask: snap.umask,

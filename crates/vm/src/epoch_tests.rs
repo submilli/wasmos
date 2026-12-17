@@ -228,7 +228,10 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
             .unwrap_or_else(|e| panic!("init_kernel_block_at: {e:?}"));
         {
             let mut k = os.lock_kernel().unwrap_or_else(|e| panic!("lock: {e:?}"));
-            k.threads.insert(1, ThreadEntry::new(1, 1, kb_addr));
+            let fd_table = k.alloc_fd_table(BTreeMap::new());
+            let mut t1 = ThreadEntry::new(1, 1, kb_addr);
+            t1.fd_table = fd_table;
+            k.threads.insert(1, t1);
             let mut sig_actions = SignalActions::default();
             sig_actions
                 .set(SIGUSR1, KSigAction { handler: 2, flags: 0, restorer: 0, mask: 0 })
@@ -256,7 +259,7 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
                         PAGE_SIZE.saturating_mul(2),
                         wasmos_abi::DEFAULT_TASK_SIZE,
                     ),
-                    fds: BTreeMap::new(),
+                    dying_fd_tables: Vec::new(),
                     rlimits: wasmos_kernel::rlimit::Rlimits::DEFAULT,
                     cwd: "/".to_string(),
                     umask: 0o022,

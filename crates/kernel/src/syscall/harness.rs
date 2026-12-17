@@ -95,7 +95,9 @@ impl SyscallHarness {
             next_mem_id: 2,
             next_pipe_id: 1,
             next_ofd_id: 1,
+            next_fd_table_id: 1,
             open_files: BTreeMap::new(),
+            fd_tables: BTreeMap::new(),
             processes: BTreeMap::new(),
             threads: BTreeMap::new(),
             futex_queues: FutexTable::new(),
@@ -128,7 +130,9 @@ impl SyscallHarness {
             let _ = mm.charge_initial(&budget, false);
         }
 
+        let fd_table = kernel.alloc_fd_table(fds);
         let mut t1 = ThreadEntry::new(1, 1, Self::KB_ADDR);
+        t1.fd_table = fd_table;
         t1.state = ThreadState::Running;
         kernel.threads.insert(1, t1);
         kernel.processes.insert(
@@ -148,7 +152,7 @@ impl SyscallHarness {
                 fork_info: crate::fork_policy::ProcessForkInfo::default_instrumented("/bin/test"),
                 mem_id: 1,
                 mm,
-                fds,
+                dying_fd_tables: Vec::new(),
                 rlimits: crate::rlimit::Rlimits::DEFAULT,
                 cwd: "/".to_string(),
                 umask: 0o022,

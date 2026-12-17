@@ -182,7 +182,8 @@ fn posix_timers_sigev_modes_overruns_abstime_and_lifecycle() {
 
     // Sibling thread 11 in process 1, plus process 2 with thread 20.
     insert_test_proc_and_thread(&mut h.kernel, 2, 20, 0x2_0000);
-    let t11 = crate::state::ThreadEntry::new(11, 1, 0x1_4000);
+    let mut t11 = crate::state::ThreadEntry::new(11, 1, 0x1_4000);
+    t11.fd_table = h.kernel.share_thread_fd_table(1).unwrap_or_default();
     h.kernel.threads.insert(11, t11);
     if let Some(p) = h.kernel.processes.get_mut(&1) {
         p.threads.push(11);
@@ -396,12 +397,11 @@ fn timerfd_oneshot_periodic_abstime_blocking_epoll_and_close() {
     };
     let fd = i32::try_from(fd_raw).unwrap_or(-1);
     assert!(fd >= 3);
-    assert_eq!(h.kernel.processes.get(&1).and_then(|p| p.fds.get(&fd)).map(|e| e.cloexec), Some(true));
+    assert_eq!(h.kernel.proc_fds(1).and_then(|fds| fds.get(&fd)).map(|e| e.cloexec), Some(true));
     assert_ne!(
         h.kernel
-            .processes
-            .get(&1)
-            .and_then(|p| p.fds.get(&fd))
+            .proc_fds(1)
+            .and_then(|fds| fds.get(&fd))
             .and_then(|e| h.kernel.open_files.get(&e.ofd_id))
             .map(|o| o.status_flags & O_NONBLOCK),
         Some(0)

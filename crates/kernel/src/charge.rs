@@ -25,7 +25,7 @@ pub const THREAD_BYTES: u64 = 1024;
 /// the path.
 pub const OPEN_FILE_BYTES: u64 = 512;
 
-/// One reference to an open file description: a descriptor in a process's table, or a
+/// One reference to an open file description: a descriptor in a descriptor table, or a
 /// descriptor in flight in a `SCM_RIGHTS` message.
 pub const FD_BYTES: u64 = 64;
 

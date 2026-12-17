@@ -18,7 +18,7 @@ use crate::syscall::mm::{sys_mmap, sys_munmap};
 use crate::syscall::seam::SyscallOutcome;
 
 fn fd_path(h: &SyscallHarness, fd: i32) -> Option<String> {
-    let ofd = h.kernel.active_proc().ok()?.fds.get(&fd)?.ofd_id;
+    let ofd = h.kernel.active_fds().ok()?.get(&fd)?.ofd_id;
     let desc = h.kernel.open_files.get(&ofd)?;
     matches!(desc.kind, OpenFileKind::VfsFile { .. }).then(|| desc.proc_link(&h.kernel.vfs))
 }

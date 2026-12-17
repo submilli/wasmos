@@ -40,14 +40,14 @@ fn install(h: &mut SyscallHarness, streams: ConsoleStreams, tty: bool) {
     };
     for (fd, kind) in (0..3).zip(kinds) {
         let ofd = k.alloc_ofd(kind, O_RDWR).unwrap_or_default();
-        if let Some(p) = k.processes.get_mut(&1) {
-            p.fds.insert(fd, FdEntry { ofd_id: ofd, cloexec: false });
+        if let Some(fds) = k.proc_fds_mut(1) {
+            fds.insert(fd, FdEntry { ofd_id: ofd, cloexec: false });
         }
     }
 }
 
 fn set_nonblock(h: &mut SyscallHarness, fd: i32) {
-    let ofd = h.kernel.processes.get(&1).and_then(|p| p.fds.get(&fd)).map(|e| e.ofd_id);
+    let ofd = h.kernel.proc_fds(1).and_then(|fds| fds.get(&fd)).map(|e| e.ofd_id);
     if let Some(o) = ofd.and_then(|id| h.kernel.open_files.get_mut(&id)) {
         o.status_flags |= O_NONBLOCK;
     }

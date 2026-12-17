@@ -121,28 +121,34 @@ fn fdinfo(info: &FdInfo) -> ProcNode {
     )
 }
 
-/// `fd/…` and `fdinfo/…`, of a process and of each of its threads alike.
-fn fd_entries(p: &ProcEntrySnapshot, rest: &[&str]) -> Option<Result<ProcNode, Errno>> {
+/// `fd/…` and `fdinfo/…`, of a process (`(&p.fds, &p.fdinfo)`) or of one of its threads.
+fn fd_entries(
+    fds: &[(i32, String)],
+    info: &[FdInfo],
+    rest: &[&str],
+) -> Option<Result<ProcNode, Errno>> {
     let listing = |dtype| {
         let mut entries = vec![de(1, DT_DIR, "."), de(1, DT_DIR, "..")];
-        for &(fd, _) in &p.fds {
+        for &(fd, _) in fds {
             let ino = u64::try_from(fd.max(0)).unwrap_or(0).saturating_add(10);
             entries.push(de(ino, dtype, fd.to_string()));
         }
         Ok(ProcNode::Dir(entries))
     };
     let parse = |fd: &str| fd.parse::<i32>().map_err(|_| Errno::Enoent);
+    let link = |fd: i32| fds.iter().find(|(f, _)| *f == fd).map(|(_, t)| ProcNode::Symlink(t.clone()));
     Some(match rest {
         ["fd"] => listing(DT_LNK),
         ["fdinfo"] => listing(DT_REG),
-        ["fd", fd] => parse(fd).and_then(|fd| p.fd_link(fd).map(|t| ProcNode::Symlink(t.to_string())).ok_or(Errno::Enoent)),
-        ["fdinfo", fd] => parse(fd).and_then(|fd| p.fdinfo.iter().find(|i| i.fd == fd).map(fdinfo).ok_or(Errno::Enoent)),
+        ["fd", fd] => parse(fd).and_then(|fd| link(fd).ok_or(Errno::Enoent)),
+        ["fdinfo", fd] => parse(fd).and_then(|fd| info.iter().find(|i| i.fd == fd).map(fdinfo).ok_or(Errno::Enoent)),
         _ => return None,
     })
 }
 
 fn task(tid: i32, state: char, p: &ProcEntrySnapshot, rest: &[&str]) -> Result<ProcNode, Errno> {
-    if let Some(node) = fd_entries(p, rest) {
+    let (fds, info) = p.fds_of_task(tid);
+    if let Some(node) = fd_entries(fds, info, rest) {
         return node;
     }
     match rest {
@@ -161,7 +167,7 @@ fn task(tid: i32, state: char, p: &ProcEntrySnapshot, rest: &[&str]) -> Result<P
 
 /// The node at `/proc/<pid>/<parts[1..]>` (`parts[0]` is the PID).
 pub(super) fn lookup(pid: i32, p: &ProcEntrySnapshot, parts: &[&str], view: &ProcView) -> Result<ProcNode, Errno> {
-    if let Some(node) = parts.get(1..).and_then(|rest| fd_entries(p, rest)) {
+    if let Some(node) = parts.get(1..).and_then(|rest| fd_entries(&p.fds, &p.fdinfo, rest)) {
         return node;
     }
     match parts {

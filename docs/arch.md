@@ -106,9 +106,9 @@ Alternatives considered and rejected:
 |---|---|---|
 | Host | `Engine`, epoch ticker, module cache, worker pool, OS registry | host process start → exit |
 | OS | kernel state and its lock, memory budget, run queue, vCPU loops, host capabilities | create → shutdown |
-| Process (kernel) | pid, address-space description, fd table, signal dispositions, cwd, thread list | fork or spawn → reaped |
+| Process (kernel) | pid, address-space description, signal dispositions, cwd, thread list | fork or spawn → reaped |
 | Process VM | `Store`, linear memory, module instances, function table, thread fibers, RV64 interpreter state | spawn, fork or exec → exec or exit |
-| Thread (kernel) | tid, signal mask and pending set, wait registration, robust list | clone → exit |
+| Thread (kernel) | tid, fd table (shared under `CLONE_FILES`), signal mask and pending set, wait registration, robust list | clone → exit |
 
 The Store's data is small: a handle to the OS, the pid, the currently running tid, and the Store's resource limiter. No kernel state is stored in a Store.
 

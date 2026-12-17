@@ -107,6 +107,7 @@ async fn pinned_ofd_survives_dup3_to_pipe_or_other_file_retains_budget_and_fault
 
     // Simulate sibling thread (`tid = 2`) replacing `fd1` with `pipe_r` via `DUP3` mid-flight!
     let mut t2 = crate::state::ThreadEntry::new(2, h.pid, SyscallHarness::KB_ADDR);
+    t2.fd_table = h.kernel.share_thread_fd_table(1).unwrap_or_default();
     t2.state = crate::state::ThreadState::Running;
     h.kernel.threads.insert(2, t2);
     if let Some(p) = h.kernel.processes.get_mut(&h.pid) {
@@ -273,9 +274,9 @@ async fn fcntl_setlkw_seek_end_interrupts_on_signal_without_restat_and_execve_sn
     // Pre-insert a conflicting write lock owned by PID 99 on `/mnt/hello.txt`'s inode key.
     let ofd_id = h
         .kernel
-        .active_proc()
+        .active_fds()
         .ok()
-        .and_then(|p| p.fds.get(&fd).map(|e| e.ofd_id))
+        .and_then(|fds| fds.get(&fd).map(|e| e.ofd_id))
         .unwrap_or(0);
     assert!(matches!(
         h.kernel.open_files.get(&ofd_id).map(|o| &o.kind),
@@ -285,7 +286,7 @@ async fn fcntl_setlkw_seek_end_interrupts_on_signal_without_restat_and_execve_sn
         panic!("lock_key");
     };
     assert_eq!(
-        h.kernel.vfs.set_lock(lock_key, 99, F_WRLCK, 0, u64::MAX),
+        h.kernel.vfs.set_lock(lock_key, 99, 99, F_WRLCK, 0, u64::MAX),
         Ok(false)
     );
 

@@ -105,7 +105,7 @@ fn init1_takes_nonblock_and_cloexec_only() {
     let links = crate::fd::ops::proc_fd_links(
         &h.kernel.vfs,
         &h.kernel.open_files,
-        &h.kernel.active_proc().map(|p| p.fds.clone()).unwrap_or_default(),
+        &h.kernel.active_fds().cloned().unwrap_or_default(),
     );
     assert!(links.contains(&(fd, "anon_inode:inotify".to_string())));
 }

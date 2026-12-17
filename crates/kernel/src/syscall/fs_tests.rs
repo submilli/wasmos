@@ -99,7 +99,7 @@ fn symlink_rename_proc_fd_dup_unlink_open_and_statfs() {
 
     assert_eq!(h.call(|c| sys_openat(c, AT_FDCWD, proc_fd_p, O_WRONLY | O_CLOEXEC, 0)), SyscallOutcome::ok(4));
     assert_eq!(
-        h.kernel.active_proc().ok().and_then(|p| p.fds.get(&4)).map(|e| e.cloexec),
+        h.kernel.active_fds().ok().and_then(|fds| fds.get(&4)).map(|e| e.cloexec),
         Some(true)
     );
     assert_eq!(h.call(|c| sys_newfstatat(c, AT_FDCWD, proc_fd_p, stat_buf, 0)), SyscallOutcome::ok(0));
@@ -108,7 +108,7 @@ fn symlink_rename_proc_fd_dup_unlink_open_and_statfs() {
     assert_eq!(h.call(|c| sys_openat(c, AT_FDCWD, moved_p, O_RDONLY, 0)), SyscallOutcome::ok(5));
     assert_eq!(h.call(|c| sys_unlinkat(c, AT_FDCWD, moved_p, 0)), SyscallOutcome::ok(0));
     assert_eq!(h.call(|c| sys_fstat(c, 5, stat_buf)), SyscallOutcome::ok(0));
-    let fds = std::mem::take(&mut h.kernel.active_proc_mut().unwrap_or_else(|_| panic!("no proc")).fds);
+    let fds = std::mem::take(h.kernel.active_fds_mut().unwrap_or_else(|_| panic!("no fds")));
     h.kernel.release_fd_table(fds);
 
     assert_eq!(h.call(|c| sys_statfs(c, sfs_buf)), SyscallOutcome::ok(0));

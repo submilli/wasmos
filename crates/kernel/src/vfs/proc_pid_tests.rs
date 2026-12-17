@@ -22,6 +22,7 @@ fn view() -> ProcView {
         num_threads: tasks.len(),
         fds: Vec::new(),
         fdinfo: Vec::new(),
+        task_fds: BTreeMap::new(),
         dyncall: crate::dyncall_counts::DyncallCounts::default(),
         utime_ticks: 0,
         stime_ticks: 0,

@@ -190,7 +190,7 @@ pub fn sys_thread_clone(
     boot_u64: u64,
     ctid_ptr: u64,
 ) -> SyscallOutcome {
-    let required = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    let required = CLONE_VM | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
     if (flags & required) != required
         || (flags & !(THREAD_CLONE_FLAGS | CSIGNAL)) != 0
         || sp == 0
@@ -234,12 +234,14 @@ pub fn sys_thread_clone(
     } else {
         None
     };
+    let share_files = (flags & CLONE_FILES) != 0;
     let clear_child_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 { ctid_ptr } else { 0 };
     let boot_ptr = i64::from_ne_bytes(boot_u64.to_ne_bytes());
     SyscallOutcome::Control(SyscallControl::CloneThread(ThreadCloneRequest {
         child_tid,
         sp,
         boot_ptr,
+        share_files,
         clear_child_tid,
         rollback_ptid,
         rollback_ctid,

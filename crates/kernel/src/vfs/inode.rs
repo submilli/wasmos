@@ -126,8 +126,12 @@ impl FileContent {
 }
 
 /// A single normalized half-open POSIX advisory record lock `[start, end)` (`end == u64::MAX` => EOF).
+///
+/// `owner` is the descriptor-table identifier (`FdTableId::0`, Linux `fl_owner_t = current->files`),
+/// and `pid` is the owning process ID reported in `struct flock`'s `l_pid`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileLockEntry {
+    pub owner: u64,
     pub pid: i32,
     pub kind: i16,
     pub start: u64,
@@ -136,8 +140,8 @@ pub struct FileLockEntry {
 
 impl FileLockEntry {
     #[must_use]
-    pub fn conflicts_with(&self, pid: i32, kind: i16, start: u64, end: u64) -> bool {
-        self.pid != pid
+    pub fn conflicts_with(&self, owner: u64, kind: i16, start: u64, end: u64) -> bool {
+        self.owner != owner
             && self.start < end
             && start < self.end
             && (self.kind == F_WRLCK || kind == F_WRLCK)
@@ -167,18 +171,18 @@ impl InodeLocks {
     }
 
     #[must_use]
-    pub fn has_pid(&self, pid: i32) -> bool {
-        self.entries.iter().any(|e| e.pid == pid)
+    pub fn has_owner(&self, owner: u64) -> bool {
+        self.entries.iter().any(|e| e.owner == owner)
     }
 
-    pub fn holder_pids(&self) -> impl Iterator<Item = i32> + '_ {
-        self.entries.iter().map(|e| e.pid)
+    pub fn holder_owners(&self) -> impl Iterator<Item = u64> + '_ {
+        self.entries.iter().map(|e| e.owner)
     }
 
     #[must_use]
     pub fn get_conflict(
         &self,
-        pid: i32,
+        owner: u64,
         kind: i16,
         start: u64,
         end: u64,
@@ -186,7 +190,7 @@ impl InodeLocks {
         self.entries
             .iter()
             .copied()
-            .find(|e| e.conflicts_with(pid, kind, start, end))
+            .find(|e| e.conflicts_with(owner, kind, start, end))
     }
 
     pub fn wait_queue(&mut self) -> WaitQueue {
@@ -206,25 +210,26 @@ impl InodeLocks {
         u64::try_from(entries).unwrap_or(u64::MAX).saturating_mul(FILE_LOCK_BYTES)
     }
 
-    /// Applies `F_RDLCK`, `F_WRLCK`, or `F_UNLCK` for `(pid, [start, end))`.
+    /// Applies `F_RDLCK`, `F_WRLCK`, or `F_UNLCK` for `(owner, pid, [start, end))`.
     /// Returns `Ok(true)` when any existing lock was released or downgraded. The list it
     /// leaves is charged to `budget` first: on `ENOLCK` nothing changed.
     pub fn set_lock(
         &mut self,
         budget: &Arc<MemoryBudget>,
+        owner: u64,
         pid: i32,
         kind: i16,
         start: u64,
         end: u64,
     ) -> Result<bool, Errno> {
-        if kind != F_UNLCK && self.get_conflict(pid, kind, start, end).is_some() {
+        if kind != F_UNLCK && self.get_conflict(owner, kind, start, end).is_some() {
             return Err(Errno::Eagain);
         }
         let mut next = Vec::with_capacity(self.entries.len().saturating_add(2));
         let mut released_or_downgraded = false;
 
         for &e in &self.entries {
-            if e.pid != pid || e.end <= start || end <= e.start {
+            if e.owner != owner || e.end <= start || end <= e.start {
                 next.push(e);
                 continue;
             }
@@ -232,21 +237,21 @@ impl InodeLocks {
                 released_or_downgraded = true;
             }
             if e.start < start {
-                next.push(FileLockEntry { pid, kind: e.kind, start: e.start, end: start });
+                next.push(FileLockEntry { owner, pid: e.pid, kind: e.kind, start: e.start, end: start });
             }
             if e.end > end {
-                next.push(FileLockEntry { pid, kind: e.kind, start: end, end: e.end });
+                next.push(FileLockEntry { owner, pid: e.pid, kind: e.kind, start: end, end: e.end });
             }
         }
         if kind != F_UNLCK {
-            next.push(FileLockEntry { pid, kind, start, end });
+            next.push(FileLockEntry { owner, pid, kind, start, end });
         }
 
-        next.sort_by_key(|e| (e.pid, e.start, e.end));
+        next.sort_by_key(|e| (e.owner, e.start, e.end));
         let mut merged: Vec<FileLockEntry> = Vec::with_capacity(next.len());
         for cur in next {
             if let Some(prev) = merged.last_mut() {
-                if prev.pid == cur.pid && prev.kind == cur.kind && prev.end >= cur.start {
+                if prev.owner == cur.owner && prev.kind == cur.kind && prev.end >= cur.start {
                     prev.end = prev.end.max(cur.end);
                     continue;
                 }
@@ -261,10 +266,10 @@ impl InodeLocks {
         Ok(released_or_downgraded)
     }
 
-    /// Releases every lock held by `pid` on this inode (POSIX `close(2)` / `exit(2)` semantics).
-    pub fn release_pid(&mut self, pid: i32) -> bool {
+    /// Releases every lock held by `owner` on this inode (POSIX `close(2)` / descriptor-table exit).
+    pub fn release_owner(&mut self, owner: u64) -> bool {
         let before = self.entries.len();
-        self.entries.retain(|e| e.pid != pid);
+        self.entries.retain(|e| e.owner != owner);
         if let Some(charge) = &mut self.charge {
             charge.shrink(Self::cost(before.saturating_sub(self.entries.len())));
         }

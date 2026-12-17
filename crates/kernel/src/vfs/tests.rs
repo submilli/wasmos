@@ -260,6 +260,7 @@ fn synthetic_dev_and_proc_reads_and_symlinks() {
             num_threads: 2,
             fds: vec![(0, "/dev/pts/0".into()), (1, "pipe:[3]".into()), (5, "/usr/bin/app".into())],
             fdinfo: Vec::new(),
+            task_fds: BTreeMap::new(),
             dyncall: crate::dyncall_counts::DyncallCounts { entries: 3, instructions: 1000, callouts: 2, ecalls: 1, ..Default::default() },
             utime_ticks: 0,
             stime_ticks: 0,

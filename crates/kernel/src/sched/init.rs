@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use wasmos_abi::Errno;
@@ -105,7 +105,7 @@ impl KernelState {
                 fork_info: ProcessForkInfo::default_instrumented(BUILTIN_INIT_PATH),
                 mem_id: 0,
                 mm: AddressSpace::default(),
-                fds: BTreeMap::new(),
+                dying_fd_tables: Vec::new(),
                 rlimits: Rlimits::DEFAULT.with(RLIMIT_NPROC, (self.pids_max, self.pids_max)),
                 cwd: "/".to_string(),
                 umask: 0o022,

@@ -210,15 +210,13 @@ pub fn sys_signalfd4(
             let ofd_id = ctx.kernel.alloc_ofd(OpenFileKind::SignalFd(sfd_id), status)?;
             let cloexec = (flags & SFD_CLOEXEC) != 0;
             ctx.kernel
-                .active_proc_mut()?
-                .fds
+                .active_fds_mut()?
                 .insert(fd, FdEntry { ofd_id, cloexec });
             Ok(i64::from(fd))
         } else {
             let ofd_id = ctx
                 .kernel
-                .active_proc()?
-                .fds
+                .active_fds()?
                 .get(&ufd)
                 .ok_or(Errno::Ebadf)?
                 .ofd_id;
