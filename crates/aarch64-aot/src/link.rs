@@ -12,6 +12,11 @@ pub const MODULE: &str = "a64";
 pub const DIRECTORY: &str = "directory";
 /// `(pc) -> pc`: continues in the module's function that contains `pc`.
 pub const ARRIVE: &str = "arrive";
+/// In a process whose modules have code of their own instructions (`docs/arch.md` §8.17):
+/// the table that holds, for each 64 KiB of the address space, [`CODE`] of the module
+/// whose code is there, and that function of each module.
+pub const CODE_DIRECTORY: &str = "code_directory";
+pub const CODE: &str = "code";
 /// `(pc) -> pc`, of the executable: starts the handler of a signal that is waiting, with the
 /// registers and `pc` in its frame, and returns the handler's address; `pc` if none is. What
 /// runs code the process generated calls it for that code (`docs/arch.md` §8.16).

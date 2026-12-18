@@ -139,11 +139,16 @@ fn scratch_dir(name: &str) -> PathBuf {
 }
 
 /// Each file has a cache entry of its own on disk: a second host compiles none of them.
+/// With code of their own instructions an object's entry is for the address it is mapped
+/// at (`docs/arch.md` §8.17), and the plugin is opened by one of four threads while the
+/// others map their stacks, so where it lands, and so whether its entry is found, depends
+/// on which of them runs first; the program, its linker and its library are always found.
 #[test]
 fn every_object_has_a_cache_entry_on_disk() {
     let cache_dir = scratch_dir("cache");
     let want = format!("{}status 0\n", expected("dyn/dynamic.expected"));
-    for (pass, expect_hits) in [(1_u8, 0_usize), (2, 4)] {
+    let found = if wasmos_vm::a64_native() { 3..=4 } else { 4..=4 };
+    for (pass, expect_hits) in [(1_u8, 0..=0_usize), (2, found)] {
         let host = Arc::new(
             Host::new(HostConfig {
                 cache_dir: Some(&cache_dir),
@@ -152,7 +157,8 @@ fn every_object_has_a_cache_entry_on_disk() {
         );
         assert_eq!(run(&host, &["/bin/dynamic"]), want, "pass {pass}");
         // The program, the dynamic linker, the library and the plugin.
-        assert_eq!(host.cache_stats().map(|(hits, _)| hits), Some(expect_hits), "pass {pass}");
+        let hits = host.cache_stats().map_or(0, |(hits, _)| hits);
+        assert!(expect_hits.contains(&hits), "pass {pass}: {hits} hits");
     }
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

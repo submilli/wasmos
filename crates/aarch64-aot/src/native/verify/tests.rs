@@ -5,21 +5,42 @@ use wasmos_aarch64::encode::asm;
 
 use super::{verify, Owned, Why};
 use crate::native::buffer::{Blob, Trap};
-use crate::native::{slot, Host};
+use crate::native::{header, slot, Host};
 
-const OWNED: Owned = Owned { mem: 23, stack: 22, t0: 26, t1: 28 };
-const HOST: Host = Host { address_bits: 38 };
-const SPACE: u64 = (1 << 38) - 1;
-const MEM: u8 = OWNED.mem;
-const STACK: u8 = OWNED.stack;
-const T0: u8 = OWNED.t0;
-const T1: u8 = OWNED.t1;
+pub(super) const OWNED: Owned = Owned { mem: 23, stack: 22, t0: 26, t1: 28 };
+pub(super) const HOST: Host = Host { address_bits: 38 };
+pub(super) const SPACE: u64 = (1 << 38) - 1;
+pub(super) const MEM: u8 = OWNED.mem;
+pub(super) const STACK: u8 = OWNED.stack;
+pub(super) const T0: u8 = OWNED.t0;
+pub(super) const T1: u8 = OWNED.t1;
 
-/// What `verify` says of `words` followed by `table`, with a trap at each word of `traps`.
-fn read(words: &[u32], traps: &[(usize, Trap)], table: &[u32]) -> Result<(), (u32, Why)> {
+/// Where the words of a test are: after the header, and where the code is entered.
+pub(super) const FIRST: u32 = header::WORDS + 2;
+
+/// Words of a header whose every word goes to where the code is entered, which tells the
+/// frame where the helpers' stubs are.
+pub(super) fn header() -> Vec<u32> {
+    let mut words: Vec<u32> = (0..header::WORDS).map(|at| asm::b((header::WORDS - at) as i32)).collect();
+    words.push(asm::adr(T1, header::HELPERS as i32 - header::WORDS as i32 * 4));
+    words.push(asm::stur(T1, 29, slot::offset(slot::HELPERS)));
+    words
+}
+
+/// What `verify` says of `words` after a header and followed by `table`, with a trap at
+/// each word of `traps`; where it refuses counted from the first of `words`.
+pub(super) fn read(words: &[u32], traps: &[(usize, Trap)], table: &[u32]) -> Result<(), (u32, Why)> {
+    let first = FIRST;
+    let code: Vec<u32> = header().into_iter().chain(words.iter().copied()).collect();
+    read_all(&code, traps.iter().map(|&(at, trap)| (at + first as usize, trap)).collect(), table)
+        .map_err(|(at, why)| (at.wrapping_sub(first), why))
+}
+
+/// What `verify` says of `code` followed by `table`.
+pub(super) fn read_all(code: &[u32], traps: Vec<(usize, Trap)>, table: &[u32]) -> Result<(), (u32, Why)> {
     let blob = Blob {
-        words: words.iter().chain(table).copied().collect(),
-        code: words.len() as u32,
+        words: code.iter().chain(table).copied().collect(),
+        code: code.len() as u32,
         traps: traps.iter().map(|&(at, trap)| (at as u32 * 4, trap)).collect(),
         calls: Vec::new(),
         pcs: Vec::new(),
@@ -27,7 +48,7 @@ fn read(words: &[u32], traps: &[(usize, Trap)], table: &[u32]) -> Result<(), (u3
     verify(&blob, OWNED, HOST).map_err(|refused| (refused.at, refused.why))
 }
 
-fn why(words: &[u32], traps: &[(usize, Trap)]) -> Option<Why> {
+pub(super) fn why(words: &[u32], traps: &[(usize, Trap)]) -> Option<Why> {
     read(words, traps, &[]).err().map(|(_, why)| why)
 }
 
@@ -91,7 +112,7 @@ fn what_a_branch_brings_is_what_all_of_them_bring() {
     assert_eq!(why(&middle, &site), Some(Why::Register));
     // Out of the code.
     assert_eq!(why(&[asm::b(5), asm::RET], &[]), Some(Why::Branch));
-    assert_eq!(why(&[asm::b(-1), asm::RET], &[]), Some(Why::Branch));
+    assert_eq!(why(&[asm::b(-(FIRST as i32) - 1), asm::RET], &[]), Some(Why::Branch));
     // Off the end of it.
     assert_eq!(why(&[asm::add_imm(1, 1, 1, false)], &[]), Some(Why::Branch));
 }
@@ -241,7 +262,8 @@ fn dispatch(entries: [u32; 4]) -> (Vec<u32>, Vec<u32>) {
         asm::add_imm(1, 1, 1, false),
         asm::RET,
     ];
-    let table = words.len() as u16 * 4;
+    // The code is after its header, at the start of a page.
+    let table = (FIRST as u16 + words.len() as u16) * 4;
     words[2] = asm::add_imm(T1, T1, table, false);
     (words, entries.to_vec())
 }

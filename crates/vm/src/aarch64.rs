@@ -14,6 +14,7 @@ use wasmos_aarch64_aot::Options;
 use wasmos_abi::TargetHeader;
 use wasmtime::{CodeBuilder, Engine, Module};
 
+use crate::elf_image::ElfAs;
 use crate::error::GuestFault;
 use crate::fault::{VmResult, classify_compile_error};
 
@@ -28,8 +29,8 @@ pub const A64_NATIVE_ENV: &str = "WASMOS_A64_NATIVE";
 
 /// Whether executables are translated so in this process: the host is arm64 with the
 /// atomic instructions of Armv8.1, which such code uses where the guest does, and
-/// [`A64_NATIVE_ENV`] does not say no. The translator makes only statically linked
-/// executables so (`wasmos_aarch64_aot::Options::native`).
+/// [`A64_NATIVE_ENV`] does not say no. Every module of a dynamically linked process is
+/// then made so, each object for the address it is mapped at (`ElfAs::Object`).
 #[must_use]
 pub fn a64_native() -> bool {
     static NATIVE: OnceLock<bool> = OnceLock::new();
@@ -61,13 +62,15 @@ pub(crate) fn mix_cache_key(hasher: &mut Sha256) {
     }
 }
 
-/// Translates and compiles `elf`: as an executable, or with `object` as what a dynamic
-/// linker maps, a shared library or the linker itself (`elf_link`). A file the translator
-/// refuses is `ENOEXEC`.
-pub(crate) fn compile(engine: &Engine, elf: &[u8], object: bool) -> VmResult<Module> {
-    let translation = match object {
-        true => wasmos_aarch64_aot::translate_object(elf),
-        false => wasmos_aarch64_aot::translate_with(elf, Options { native: a64_native() }),
+/// Translates and compiles `elf`: as an executable, or as what a dynamic linker maps, a
+/// shared library or the linker itself (`elf_link`). A file the translator refuses is
+/// `ENOEXEC`.
+pub(crate) fn compile(engine: &Engine, elf: &[u8], what: ElfAs) -> VmResult<Module> {
+    let options = Options { native: a64_native() };
+    let translation = match what {
+        ElfAs::Executable => wasmos_aarch64_aot::translate_with(elf, options),
+        ElfAs::Object { at: Some(at) } => wasmos_aarch64_aot::translate_object_with(elf, options, at),
+        ElfAs::Object { at: None } => wasmos_aarch64_aot::translate_object(elf),
     };
     let translation = translation.map_err(|e| GuestFault::enoexec(e.to_string()))?;
     let mut builder = CodeBuilder::new(engine);

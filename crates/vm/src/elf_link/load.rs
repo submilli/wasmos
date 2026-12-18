@@ -10,7 +10,7 @@ use wasmos_kernel::dylink::PreloadedDsoCache;
 use wasmos_kernel::mem::{GuestMem, PagePerm};
 use wasmos_kernel::mm::{AddressSpace, MmapBackingReq, MmapRequest, SMALL_PAGE_SIZE, small_pages_in};
 use wasmos_kernel::syscall::dso_preload::INTERP_BASE;
-use wasmtime::{Global, Instance, Memory, Store};
+use wasmtime::{Global, Instance, Memory, Module, Store};
 
 use super::{BoundObject, ElfLink};
 use crate::dylink::read_file_off_lock;
@@ -50,6 +50,15 @@ fn page_up(addr: u64) -> u64 {
 
 fn not_loadable(what: &str) -> VmError {
     GuestFault::enoexec(format!("the dynamic linker {what}")).into()
+}
+
+/// The module of an object of `arch` whose address 0 is loaded at `base`, and what its
+/// `bias` global is to hold: nothing, for one built for that address.
+fn object_module(os: &Os, arch: ElfArch, bytes: &[u8], layout: &ElfLayout, base: u64) -> VmResult<(Module, u64)> {
+    if arch.objects_at_address() {
+        return Ok((os.host.compile_object_cached(bytes, Some(base))?, 0));
+    }
+    Ok((os.host.compile_object_cached(bytes, None)?, layout.bias(base)))
 }
 
 /// The code ranges of `layout` for a file whose address 0 is loaded at `base`.
@@ -150,8 +159,8 @@ impl Interp {
         let mut described = vec![(AT_PAGESZ, SMALL_PAGE_SIZE)];
         if let Some(linker) = interp.linker {
             linker.write(store, memory, base)?;
-            let module = os.host.compile_object_cached(&linker.bytes)?;
-            let (bias, code) = (linker.layout.bias(base), code_at(&linker.layout, base));
+            let (module, bias) = object_module(os, interp.arch, &linker.bytes, &linker.layout, base)?;
+            let code = code_at(&linker.layout, base);
             linked.bind(os.linker(), store, memory, BoundObject { path: linker.path, module, bias, code }).await?;
             linked.set_pc(store, base.wrapping_add(linker.layout.entry))?;
             described.push((AT_BASE, base));
@@ -204,8 +213,7 @@ pub(crate) async fn map_code(
     let Ok(layout) = arch.layout(&bytes, true) else { return Ok(()) };
     let Some(base) = layout.load_base(addr, offset) else { return Ok(()) };
     let bound = async {
-        let module = os.host.compile_object_cached(&bytes)?;
-        let bias = layout.bias(base);
+        let (module, bias) = object_module(os, arch, &bytes, &layout, base)?;
         let ProcessVm { store, memory, elf, .. } = proc_vm;
         let Some(linked) = elf.as_mut() else { return Ok(()) };
         if linked.has(&module, bias) {

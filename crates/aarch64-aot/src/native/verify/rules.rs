@@ -22,7 +22,7 @@ const NZCV: i64 = 0x5a10;
 type Flow = (bool, Option<(u32, State)>);
 
 impl Verifier<'_> {
-    fn refuse<T>(at: u32, why: Why) -> Result<T, Refused> {
+    pub(super) fn refuse<T>(at: u32, why: Why) -> Result<T, Refused> {
         Err(Refused { at, why })
     }
 
@@ -33,7 +33,7 @@ impl Verifier<'_> {
 
     /// The instruction `ahead` words on, if it is part of the same sequence: nothing
     /// branches to it, and it is no call.
-    fn next(&self, at: u32, ahead: u32) -> Option<Inst> {
+    pub(super) fn next(&self, at: u32, ahead: u32) -> Option<Inst> {
         let at = at.checked_add(ahead)?;
         (!self.marked(at, TARGET) && !self.calls.contains(&at)).then(|| self.inst(at)).flatten()
     }
@@ -44,6 +44,9 @@ impl Verifier<'_> {
             return self.call(at, &inst, state);
         }
         if let Some(step) = self.sequence(at, &inst, state)? {
+            return Ok(step);
+        }
+        if let Some(step) = self.far_sequence(at, &inst, state)? {
             return Ok(step);
         }
         let mut next = state;
@@ -65,7 +68,7 @@ impl Verifier<'_> {
     }
 
     /// `rd = rn op #imm`, 64 bits.
-    fn imm(inst: &Inst, op: Op, rd: u8, rn: u8, imm: u64) -> bool {
+    pub(super) fn imm(inst: &Inst, op: Op, rd: u8, rn: u8, imm: u64) -> bool {
         inst.op == op && inst.sf && inst.mode == Mode::Imm && inst.rd == rd && inst.rn == rn && inst.imm as u64 == imm
     }
 
@@ -76,7 +79,7 @@ impl Verifier<'_> {
     }
 
     /// `rt = [rn + #imm]`, 64 bits.
-    fn load(inst: &Inst, rt: u8, rn: u8, imm: i64) -> bool {
+    pub(super) fn load(inst: &Inst, rt: u8, rn: u8, imm: i64) -> bool {
         inst.op == Op::Ldr && inst.size == 3 && inst.mode == Mode::Imm && inst.rd == rt && inst.rn == rn && inst.imm == imm
     }
 

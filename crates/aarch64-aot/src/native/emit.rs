@@ -103,10 +103,14 @@ pub(super) struct Shared {
     /// calls without returning from them (`longjmp`, a handler's `siglongjmp`, a `catch`)
     /// leaves their records behind, and this is where they go.
     pub reset: Label,
+    /// The first of the helpers' stubs (`header`).
+    pub helpers: Label,
 }
 
 pub(super) struct Emit<'a> {
     pub program: &'a Program,
+    /// Whether the program is one module of several (`far`).
+    pub linked: bool,
     /// Where the registers are in the function being built.
     pub regs: Regs,
     /// Where the program has them: between functions, and in everything outside this code.
@@ -186,10 +190,12 @@ impl<'a> Emit<'a> {
     pub fn run(program: &'a Program, host: Host, base: u64, words: u64) -> Option<Native> {
         let all: Vec<Vec<Block>> = (0..program.functions.len()).map(|index| program.blocks(index, false)).collect();
         let weights: Vec<_> = all.iter().map(|function| weigh(function)).collect();
-        let canon = Regs::assign(&total(&weights));
+        let linked = super::linked(program);
+        // The modules of a process go to each other's code with the registers where they are.
+        let canon = if linked { Regs::linked() } else { Regs::assign(&total(&weights)) };
         let lent: Vec<Vec<Region>> = weights.iter().zip(&all).map(|(weight, function)| regions(&canon, weight, function)).collect();
         let mut code = Code::default();
-        let shared = Shared { table: code.label(), mid: code.label(), call_out: code.label(), reset: code.label() };
+        let shared = Shared { table: code.label(), mid: code.label(), call_out: code.label(), reset: code.label(), helpers: code.label() };
         let bits = words.next_power_of_two().trailing_zeros();
         let mut blocks = vec![None; words as usize];
         let mut outer = blocks.clone();
@@ -212,6 +218,7 @@ impl<'a> Emit<'a> {
         let regs = canon.clone();
         let mut emit = Self {
             program,
+            linked,
             regs,
             canon,
             lent,
@@ -238,6 +245,8 @@ impl<'a> Emit<'a> {
         let none = emit.code.label();
         emit.f = Func::new(&mut emit.code, 0, 0, 0, false, none);
         (emit.f.near, emit.f.very_near) = (true, true);
+        let entries = emit.header();
+        emit.code.bind(entries.entry);
         emit.preamble()?;
         let mut stats = Stats { functions: all.len() as u32, ..Stats::default() };
         for (index, function) in all.iter().enumerate() {
@@ -256,6 +265,7 @@ impl<'a> Emit<'a> {
         emit.code.at(None);
         emit.f = Func::new(&mut emit.code, 0, 0, 0, false, none);
         (emit.f.near, emit.f.very_near) = (true, true);
+        emit.ways_in(entries)?;
         emit.shared();
         emit.table(&all);
         let Self { canon, code, left, .. } = emit;

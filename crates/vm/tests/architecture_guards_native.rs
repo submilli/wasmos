@@ -53,7 +53,9 @@ fn names_module(text: &str, module: &str) -> bool {
 fn the_verifier_shares_only_the_decoder_with_the_emitter() {
     let native = workspace_root().join("crates/aarch64-aot/src/native");
     let mut verifier = vec![native.join("verify.rs")];
-    verifier.extend(rs_files(&native.join("verify")).into_iter().filter(|path| !path.ends_with("tests.rs")));
+    // Its tests write the code they give it, as the emitter would.
+    let tests = |path: &PathBuf| path.file_name().is_some_and(|name| name.to_string_lossy().ends_with("tests.rs"));
+    verifier.extend(rs_files(&native.join("verify")).into_iter().filter(|path| !tests(path)));
     assert!(verifier.len() >= 3, "expected the verifier's files, found {verifier:?}");
 
     let emitter: Vec<String> = rs_files(&native)

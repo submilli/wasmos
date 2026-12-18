@@ -13,6 +13,7 @@ mod branch;
 mod buffer;
 mod cold;
 mod emit;
+mod far;
 pub mod frames;
 mod funcs;
 mod inst;
@@ -93,6 +94,38 @@ pub struct Stats {
     pub borrowing: u32,
 }
 
+pub mod header {
+    //! The first words of a module's code: where it is entered from outside it.
+    //!
+    //! Each is a branch, so that where it leads can be anywhere in the code:
+    //!
+    //! - its entry thunk calls the first word, with a guest address in `t0`;
+    //! - code of another module of the process jumps to one of the next three with an address
+    //!   its own table has no entry for (`far`): what that code was is the word's;
+    //! - the frame says where the next five are (`slot::HELPERS`), one for each helper, so
+    //!   that whatever module's code runs in the frame calls the thunks of the module that
+    //!   made it.
+
+    /// Byte offsets from the start of the code.
+    pub const ENTRY: u32 = 0;
+    /// From code without a frame, as a jump goes on in a function that has none.
+    pub const JUMP: u32 = 4;
+    /// From code with a frame, whose record is on top of the host stack.
+    pub const FRAMED_JUMP: u32 = 8;
+    /// A call: the host's link register is the way back to the caller, and the guest's
+    /// link register is set.
+    pub const CALL: u32 = 12;
+    /// The first of the helpers' stubs, one word each.
+    pub const HELPERS: u32 = 16;
+    pub const STUBS: u32 = 5;
+    /// Words of the header.
+    pub const WORDS: u32 = HELPERS / 4 + STUBS;
+}
+
+/// Where a function reference has the address of the function's code, which the engine
+/// calls it at (`VMFuncRef::wasm_call`); `machine::host` checks that it is so.
+pub const FUNC_REF_CODE: u8 = 8;
+
 /// The null page: no address in it is ever mapped (`docs/abi.md` §18.6).
 pub const NULL_PAGE: u64 = wasmos_abi::PAGE_SIZE;
 /// The same in units of 4 KiB, which is what an instruction adds and subtracts it in.
@@ -129,8 +162,17 @@ pub mod slot {
     /// Where the code returns to in the function that entered it, which goes on at the
     /// address the code gives back (`thunk::go_on`).
     pub const RETURN: u8 = 11;
+    /// Where the helper stubs of the module whose entry thunk made the frame are
+    /// (`header::HELPERS`): every module's code calls a helper through it, so that the
+    /// thunk and the context it runs with are one module's (`docs/arch.md` §8.17).
+    pub const HELPERS: u8 = 12;
+    /// In a process of several modules: where the code directory's slots are and the index
+    /// of its last, `u64::MAX` for none (`far`). The thunks write them, and again after every
+    /// helper, which is where the directory can grow.
+    pub const CODE_DIRECTORY: u8 = 13;
+    pub const CODE_DIRECTORY_LAST: u8 = 14;
     /// The first of the guest registers that live in the frame.
-    pub const GUEST: u8 = 12;
+    pub const GUEST: u8 = 16;
     /// As many again for the registers that lend theirs to a function (`Regs::lend`).
     pub const COUNT: u8 = GUEST + IN_FRAME * 2;
     /// The bytes of the registers the engine's convention has a callee keep, which the
@@ -154,15 +196,34 @@ pub mod slot {
 /// The most text a module's table is made for: 256 MiB.
 const MAX_TEXT_WORDS: u64 = 1 << 26;
 
+/// Whether `program` is one of the modules of a process of several: an executable that
+/// names a dynamic linker or is one, or what a linker maps. Code of such a module goes to
+/// the others' through the code directory, and has the registers where all of them do
+/// (`plan::LINKED`).
+#[must_use]
+pub fn linked(program: &Program) -> bool {
+    let image = &program.image;
+    image.kind == Kind::Object || image.interp.is_some() || image.linker
+}
+
 /// Builds the code for `program`. For a program it cannot be built for, the code is
 /// nothing but the way to compiled code, which then runs everything.
 #[must_use]
 pub fn build(program: &Program, host: Host) -> Native {
-    built(program, host).unwrap_or_else(|| Native { regs: Regs::assign(&[0; 31]), blob: table::nothing(), host, stats: Stats::default(), compiled: None })
+    built(program, host).unwrap_or_else(|| {
+        let (regs, blob) = if linked(program) {
+            let regs = Regs::linked();
+            let blob = far::nothing(&regs);
+            (regs, blob)
+        } else {
+            (Regs::assign(&[0; 31]), table::nothing())
+        };
+        Native { regs, blob, host, stats: Stats::default(), compiled: None }
+    })
 }
 
 fn built(program: &Program, host: Host) -> Option<Native> {
-    if program.image.kind != Kind::Executable || !(32..=47).contains(&host.address_bits) {
+    if !(32..=47).contains(&host.address_bits) {
         return None;
     }
     let (start, end) = program.image.text_span();
@@ -177,4 +238,18 @@ fn built(program: &Program, host: Host) -> Option<Native> {
     let owned = verify::Owned { mem: native.regs.mem, stack: native.regs.stack(), t0: native.regs.t0, t1: native.regs.t1 };
     verify::verify(&native.blob, owned, host).ok()?;
     Some(native)
+}
+
+#[cfg(test)]
+mod far_tests {
+    use super::{far, verify, Host, Regs};
+
+    /// What a module of a process of several has when nothing of it is built is code that
+    /// other modules' code can come into, and that is accepted.
+    #[test]
+    fn nothing_of_a_linked_program_is_accepted() {
+        let regs = Regs::linked();
+        let owned = verify::Owned { mem: regs.mem, stack: regs.stack(), t0: regs.t0, t1: regs.t1 };
+        assert_eq!(verify::verify(&far::nothing(&regs), owned, Host { address_bits: 38 }), Ok(()));
+    }
 }

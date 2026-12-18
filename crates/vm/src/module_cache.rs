@@ -16,7 +16,7 @@ use wasmtime::{Engine, Module};
 use crate::disk_store::DiskModuleCache;
 use crate::fault::{VmResult, classify_compile_error};
 use crate::loader::{extract_target_header, validate_v2_module};
-use crate::elf_image::{self, ElfArch};
+use crate::elf_image::{self, ElfArch, ElfAs};
 
 /// Default in-memory compiled-module cache budget per [`crate::Host`] (2 GiB).
 ///
@@ -45,18 +45,23 @@ pub(crate) struct ModuleCacheKey {
 impl ModuleCacheKey {
     #[cfg(test)]
     pub(crate) fn new(wasm_bytes: &[u8], engine_config_hash: [u8; 32]) -> Self {
-        Self::of(wasm_bytes, engine_config_hash, false)
+        Self::of(wasm_bytes, engine_config_hash, ElfAs::Executable)
     }
 
-    /// The key of `wasm_bytes`; with `object`, of an ELF file compiled as what a dynamic
-    /// linker maps (`ElfArch::compile`), which is other code than the same file compiled
-    /// as an executable.
-    fn of(wasm_bytes: &[u8], engine_config_hash: [u8; 32], object: bool) -> Self {
+    /// The key of `wasm_bytes`, compiled as `what`: an ELF file compiled as what a dynamic
+    /// linker maps (`ElfArch::compile`) is other code than the same file compiled as an
+    /// executable, and one built for an address other code than one built for another.
+    fn of(wasm_bytes: &[u8], engine_config_hash: [u8; 32], what: ElfAs) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(wasm_bytes);
         elf_image::mix_cache_key(&mut hasher, wasm_bytes);
-        if object {
-            hasher.update(b"\0object\0");
+        match what {
+            ElfAs::Executable => {}
+            ElfAs::Object { at: None } => hasher.update(b"\0object\0"),
+            ElfAs::Object { at: Some(at) } => {
+                hasher.update(b"\0object at\0");
+                hasher.update(at.to_le_bytes());
+            }
         }
         let mut content_sha256 = [0_u8; 32];
         content_sha256.copy_from_slice(&hasher.finalize());
@@ -285,19 +290,22 @@ impl ModuleCache {
         disk_cache: Option<&DiskModuleCache>,
         wasm_bytes: &[u8],
     ) -> VmResult<(Module, TargetHeader)> {
-        self.compile_or_get_inner(engine, engine_config_hash, disk_cache, wasm_bytes, None, false)
+        self.compile_or_get_inner(engine, engine_config_hash, disk_cache, wasm_bytes, None, ElfAs::Executable)
     }
 
-    /// [`Self::compile_or_get`] for a `linux/riscv64` shared object or dynamic linker: one
-    /// entry per file, whichever programs map it (`docs/abi.md` §16.10).
+    /// [`Self::compile_or_get`] for a shared object or dynamic linker: one entry per file,
+    /// whichever programs map it (`docs/abi.md` §16.10), or with `at` one per file and the
+    /// address it is mapped at (`ElfArch::objects_at_address`).
     pub(crate) fn compile_or_get_object(
         &self,
         engine: &Engine,
         engine_config_hash: [u8; 32],
         disk_cache: Option<&DiskModuleCache>,
         elf: &[u8],
+        at: Option<u64>,
     ) -> VmResult<Module> {
-        let found = self.compile_or_get_inner(engine, engine_config_hash, disk_cache, elf, None, true);
+        let what = ElfAs::Object { at };
+        let found = self.compile_or_get_inner(engine, engine_config_hash, disk_cache, elf, None, what);
         found.map(|(module, _)| module)
     }
 
@@ -317,7 +325,7 @@ impl ModuleCache {
             disk_cache,
             wasm_bytes.as_ref(),
             Some(wasm_bytes),
-            false,
+            ElfAs::Executable,
         )
     }
 
@@ -328,7 +336,7 @@ impl ModuleCache {
         disk_cache: Option<&DiskModuleCache>,
         wasm_bytes: &[u8],
         wasm_arc: Option<&Arc<[u8]>>,
-        object: bool,
+        what: ElfAs,
     ) -> VmResult<(Module, TargetHeader)> {
         let arc_id = wasm_arc.map(|arc| arc_cache_id(arc, engine_config_hash));
         if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
@@ -339,7 +347,7 @@ impl ModuleCache {
             }
         }
 
-        let key = ModuleCacheKey::of(wasm_bytes, engine_config_hash, object);
+        let key = ModuleCacheKey::of(wasm_bytes, engine_config_hash, what);
         self.load_or_coalesce(key, arc_id, wasm_arc, || {
             // An ELF executable is translated to a module with a fixed header (`elf_image`).
             let elf = ElfArch::of(wasm_bytes);
@@ -354,7 +362,7 @@ impl ModuleCache {
                 loaded
             } else {
                 let fresh = match elf {
-                    Some(arch) => arch.compile(engine, wasm_bytes, object)?,
+                    Some(arch) => arch.compile(engine, wasm_bytes, what)?,
                     None => Module::new(engine, wasm_bytes).map_err(classify_compile_error)?,
                 };
                 validate_v2_module(wasm_bytes, &fresh)?;

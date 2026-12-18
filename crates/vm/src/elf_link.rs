@@ -13,7 +13,9 @@
 //! - **A directory.** A table of the executable with a slot for each 64 KiB of the address
 //!   space, holding the entry of the module whose code is mapped there. A jump to an address
 //!   outside the module it is in goes through it. [`ElfLink::bind`] fills it when the
-//!   linker maps a file's code ([`load::map_code`]).
+//!   linker maps a file's code ([`load::map_code`]). Where the modules have code of their
+//!   own instructions (`docs/arch.md` §8.17) a second table, the code directory, holds each
+//!   module's function `code` in the same slots, which another module's code jumps into.
 //! - **One set of instances.** The threads of the process share them, unlike the threads of a
 //!   statically linked executable, each of which has an instance to itself. The registers are
 //!   therefore swapped when another thread runs ([`ElfLink::activate`]), and only then.
@@ -67,6 +69,10 @@ pub(crate) struct ElfLink {
     /// kernel block pointer and the registers.
     registers: Vec<Global>,
     directory: Table,
+    /// Where the modules' code of their own instructions is, when the executable has such
+    /// code (`docs/arch.md` §8.17): for each slot of `directory`, the module's function
+    /// `code`, which another module's code jumps into.
+    code_directory: Option<Table>,
     exe_code: Vec<(u64, u64)>,
     objects: Vec<BoundObject>,
     /// The thread whose registers the globals hold.
@@ -81,6 +87,21 @@ pub(crate) struct ElfLink {
     spare_vstate: Vec<u64>,
 }
 
+
+/// Points slots `first..=last` of `table` at `entry`, growing it to have them.
+fn fill_table(store: &mut Store<StoreData>, table: Table, first: u64, last: u64, entry: Option<Func>) -> VmResult<()> {
+    let size = table.size(&*store);
+    if last >= size {
+        let more = last.saturating_sub(size).saturating_add(1);
+        table
+            .grow(&mut *store, more, Ref::Func(None))
+            .map_err(|_| GuestFault::oom("the code directory of a process could not grow"))?;
+    }
+    for slot in first..=last {
+        table.set(&mut *store, slot, Ref::Func(entry)).map_err(classify_resource_error)?;
+    }
+    Ok(())
+}
 
 fn not_linkable(what: &str) -> GuestFault {
     GuestFault::enoexec(format!("a translated module lacks `{what}`"))
@@ -109,12 +130,14 @@ impl ElfLink {
         }
         let name = export_name(abi.directory);
         let directory = exe.get_table(&mut *store, &name).ok_or_else(|| not_linkable(&name))?;
+        let code_directory = exe.get_table(&mut *store, &export_name(abi.code_directory));
         let linked = Self {
             arch,
             abi,
             exe,
             registers,
             directory,
+            code_directory,
             exe_code,
             objects: Vec::new(),
             loaded: None,
@@ -123,8 +146,8 @@ impl ElfLink {
             spare_vstate: Vec::new(),
         };
         linked.runs_generated_code(store);
-        let arrive = linked.arrive_of(store, exe)?;
-        linked.fill(store, &linked.exe_code.clone(), Some(arrive))?;
+        let entries = linked.entries_of(store, exe)?;
+        linked.fill(store, &linked.exe_code.clone(), Some(entries))?;
         linked.publish_code(store);
         Ok(linked)
     }
@@ -152,27 +175,26 @@ impl ElfLink {
         self.arch
     }
 
-    fn arrive_of(&self, store: &mut Store<StoreData>, instance: Instance) -> VmResult<Func> {
+    /// What the directories hold for `instance`'s code: its `arrive`, and its `code` if it
+    /// has code of its own instructions.
+    fn entries_of(&self, store: &mut Store<StoreData>, instance: Instance) -> VmResult<(Func, Option<Func>)> {
         let name = self.export_name(self.abi.arrive);
-        Ok(instance.get_func(store, &name).ok_or_else(|| not_linkable(&name))?)
+        let arrive = instance.get_func(&mut *store, &name).ok_or_else(|| not_linkable(&name))?;
+        Ok((arrive, instance.get_func(&mut *store, &self.export_name(self.abi.code))))
     }
 
-    /// Points the directory's slots for `code` at `entry`, or at nothing. A slot left with
-    /// nothing runs generated code again if executable pages were made there (`elf_dyn`).
-    fn fill(&self, store: &mut Store<StoreData>, code: &[(u64, u64)], entry: Option<Func>) -> VmResult<()> {
+    /// Points the directories' slots for `code` at `entries`, or at nothing. A slot left
+    /// with nothing runs generated code again if executable pages were made there
+    /// (`elf_dyn`); its code directory's slot holds nothing then, and a jump of a module's
+    /// code there goes to compiled code, which finds that code.
+    fn fill(&self, store: &mut Store<StoreData>, code: &[(u64, u64)], entries: Option<(Func, Option<Func>)>) -> VmResult<()> {
         for &(start, end) in code.iter().filter(|(start, end)| start < end) {
             let (first, last) = (start >> DIRECTORY_SHIFT, end.saturating_sub(1) >> DIRECTORY_SHIFT);
-            let size = self.directory.size(&*store);
-            if last >= size {
-                let more = last.saturating_sub(size).saturating_add(1);
-                self.directory
-                    .grow(&mut *store, more, Ref::Func(None))
-                    .map_err(|_| GuestFault::oom("the code directory of a process could not grow"))?;
+            fill_table(store, self.directory, first, last, entries.map(|(arrive, _)| arrive))?;
+            if let Some(code_directory) = self.code_directory {
+                fill_table(store, code_directory, first, last, entries.and_then(|(_, code)| code))?;
             }
-            for slot in first..=last {
-                self.directory.set(&mut *store, slot, Ref::Func(entry)).map_err(classify_resource_error)?;
-            }
-            if entry.is_none() {
+            if entries.is_none() {
                 crate::elf_dyn::refill(store, first, last);
             }
         }
@@ -218,7 +240,7 @@ impl ElfLink {
         let name = self.export_name(self.abi.bias);
         let bias = instance.get_global(&mut *store, &name).ok_or_else(|| not_linkable(&name))?;
         bias.set(&mut *store, Val::I64(object.bias.cast_signed())).map_err(KernelBug::Engine)?;
-        let arrive = self.arrive_of(store, instance)?;
+        let entries = self.entries_of(store, instance)?;
 
         let overlaps = |other: &BoundObject| {
             let mut pairs = other.code.iter().flat_map(|a| object.code.iter().map(move |b| (a, b)));
@@ -229,7 +251,7 @@ impl ElfLink {
         for gone in stale {
             self.fill(store, &gone.code, None)?;
         }
-        self.fill(store, &object.code, Some(arrive))?;
+        self.fill(store, &object.code, Some(entries))?;
         self.objects.push(object);
         self.publish_code(store);
         Ok(())

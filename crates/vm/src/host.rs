@@ -403,12 +403,13 @@ impl Host {
 
     /// A `linux/riscv64` shared object or dynamic linker, compiled once for every program
     /// that maps it.
-    pub(crate) fn compile_object_cached(&self, elf: &[u8]) -> VmResult<Module> {
+    pub(crate) fn compile_object_cached(&self, elf: &[u8], at: Option<u64>) -> VmResult<Module> {
         self.module_cache.compile_or_get_object(
             &self.engine,
             self.engine_config_hash,
             self.disk_cache.as_ref(),
             elf,
+            at,
         )
     }
 

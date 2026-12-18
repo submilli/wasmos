@@ -201,18 +201,30 @@ fn an_instruction_may_name_more_frame_registers_than_there_are_stand_ins() {
     assert_eq!(verify(&native.blob, owned(&native), HOST), Ok(()));
 }
 
-/// Only a statically linked executable gets code of its own instructions. One that names a
-/// dynamic linker calls its libraries all the time, which are compiled code, and every such
-/// call would move every register: it is compiled code too.
+/// A dynamically linked executable gets code of its own instructions, and so does each
+/// object it maps, built for the address it is mapped at; what is built is accepted.
 #[test]
-fn a_dynamically_linked_executable_is_compiled() {
-    use wasmos_aarch64_aot::{translate_with, Options};
-    let has_native = |name: &str| {
-        let translation = translate_with(&fixture(name), Options { native: true }).unwrap_or_else(|e| panic!("{name}: {e}"));
-        translation.envelope.windows(12).any(|bytes| bytes == b"__a64_native")
-    };
-    assert!(has_native("torture"));
-    assert!(has_native("process"), "a static executable that is loaded anywhere");
-    assert!(!has_native("dyn/dynamic"));
-    assert!(!has_native("alpine/busybox"));
+fn a_dynamically_linked_program_and_its_objects_are_built() {
+    use wasmos_aarch64_aot::{native_object_code, translate_object_with, translate_with, Options};
+    let has_native = |envelope: &[u8]| envelope.windows(12).any(|bytes| bytes == b"__a64_native");
+    let native = Options { native: true };
+    for name in ["torture", "process", "dyn/dynamic", "alpine/busybox"] {
+        let translation = translate_with(&fixture(name), native).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(has_native(&translation.envelope), "{name}");
+    }
+    let at = 0x7f00_0000_0000 >> 10;
+    for name in ["dyn/dynamic", "alpine/busybox"] {
+        let code = native_code(&fixture(name), HOST).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(code.stats.functions > 0 && code.stats.skipped * 100 < code.stats.blocks, "{name}: {:?}", code.stats);
+    }
+    for name in ["dyn/libgreet", "dyn/plugin", "alpine/ld-musl-aarch64"] {
+        let translation = translate_object_with(&fixture(name), native, at).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(has_native(&translation.envelope), "{name}");
+        let code = native_object_code(&fixture(name), at, HOST).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(code.stats.functions > 0 && code.stats.skipped * 100 < code.stats.blocks, "{name}: {:?}", code.stats);
+        assert_eq!(verify(&code.blob, owned(&code), HOST), Ok(()), "{name}");
+    }
+    // Without an address, an object is compiled.
+    let translation = translate_object_with(&fixture("dyn/libgreet"), Options::default(), at).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!has_native(&translation.envelope));
 }

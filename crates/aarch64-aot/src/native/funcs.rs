@@ -8,6 +8,8 @@ use super::buffer::{Callee, Helper};
 pub struct Funcs {
     /// Function index of the first.
     pub first: u32,
+    /// Table index of the code directory, in a module of a process of several (`far`).
+    pub code_directory: Option<u32>,
 }
 
 /// What one of them is.
@@ -77,6 +79,12 @@ impl Funcs {
     #[must_use]
     pub fn enter(self) -> u32 {
         self.first
+    }
+
+    /// Function index of the code.
+    #[must_use]
+    pub fn code(self) -> u32 {
+        self.first.saturating_add(Self::ordinal(Role::Callee(Callee::Code)))
     }
 
     /// Function index of the helper compiled by Cranelift.

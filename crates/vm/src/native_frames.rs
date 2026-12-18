@@ -99,9 +99,28 @@ fn is_code(info: &FrameInfo) -> bool {
     info.func_name().and_then(Role::named) == Some(Role::Callee(Callee::Code))
 }
 
+/// The frame of native code a host return address `ret` is behind, in whichever of the
+/// modules of `tables` has it: in a dynamically linked process the code of one module calls
+/// another's (`docs/arch.md` §8.17).
+fn caller(tables: &[Table], ret: usize) -> Option<Shown<'static>> {
+    let at = ret.checked_sub(4)?;
+    tables.iter().find_map(|table| {
+        let text = table.module.text();
+        let at = at.checked_sub(text.as_ptr() as usize).filter(|&at| at < text.len())?;
+        let info = table.module.frame_info(at).filter(is_code)?;
+        let guest = table.at(info.module_offset()?)?.clone();
+        Some(Shown { info: Info::Read(info), guest: Some(guest) })
+    })
+}
+
 /// The frames a report shows for the engine's `frames`, the youngest first.
 pub(crate) fn shown(frames: &[FrameInfo]) -> Vec<Shown<'_>> {
     let mut tables: Vec<Table> = Vec::new();
+    for frame in frames.iter().filter(|frame| frame.func_name().and_then(Role::named).is_some()) {
+        if !tables.iter().any(|table| Module::same(&table.module, frame.module())) {
+            tables.push(Table::of(frame.module()));
+        }
+    }
     let mut out = Vec::with_capacity(frames.len());
     for frame in frames {
         let Some(role) = frame.func_name().and_then(Role::named) else {
@@ -109,14 +128,7 @@ pub(crate) fn shown(frames: &[FrameInfo]) -> Vec<Shown<'_>> {
             continue;
         };
         let module = frame.module();
-        let table = match tables.iter().position(|table| Module::same(&table.module, module)) {
-            Some(index) => tables.get(index),
-            None => {
-                tables.push(Table::of(module));
-                tables.last()
-            }
-        };
-        let Some(table) = table else { continue };
+        let Some(table) = tables.iter().find(|table| Module::same(&table.module, module)) else { continue };
         let code = role == Role::Callee(Callee::Code);
         let mut here = None;
         if code || role == Role::Enter {
@@ -126,13 +138,7 @@ pub(crate) fn shown(frames: &[FrameInfo]) -> Vec<Shown<'_>> {
         }
         // A helper's frame is how the code asked for what it did; its caller says where.
         let Some(stack) = frame.stack().filter(|_| role.keeps_records()) else { continue };
-        let text = module.text();
-        let caller = |ret: usize| -> Option<Shown<'_>> {
-            let at = ret.checked_sub(4)?.checked_sub(text.as_ptr() as usize)?;
-            let info = (at < text.len()).then(|| module.frame_info(at)).flatten().filter(is_code)?;
-            let guest = table.at(info.module_offset()?)?.clone();
-            Some(Shown { info: Info::Read(info), guest: Some(guest) })
-        };
+        let caller = |ret: usize| caller(&tables, ret);
         let returns: Vec<usize> = frames::returns(stack.sp(), stack.fp(), stack.words()).collect();
         // At a trap in a function that keeps no frame, its caller is in the link register
         // and in no record; in any other, the register is the function's own return from a

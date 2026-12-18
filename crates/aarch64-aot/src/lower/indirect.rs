@@ -211,7 +211,31 @@ fn route(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
     let bias = bias(cx, layout)?;
     own_tables(cx, layout, bias, pc, layout.tables.len())?;
     let page = cx.builder.ins().ushr_imm_u(pc, i64::from(DIRECTORY_SHIFT));
+    if layout.native.is_some() {
+        own_slots(cx, layout, page, pc)?;
+    }
     cx.return_call_indirect(directory, layout.guest_type, page, &[pc])?;
     cx.builder.seal_all_blocks();
+    Ok(())
+}
+
+/// In a module with native code, which is built for where it is (its bias is zero): an
+/// address in a slot of the directory that the module's code is in, and in none of its
+/// tables, is generated code's. The directory would send it to `__a64_arrive` here, which
+/// gives it to the native code, which comes back here.
+fn own_slots(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, page: Value, pc: Value) -> WasmResult<()> {
+    for span in &layout.tables {
+        let first = span.base >> DIRECTORY_SHIFT;
+        let last = span.end().saturating_sub(1) >> DIRECTORY_SHIFT;
+        let from_first = cx.builder.ins().iadd_imm_s(page, (first as i64).wrapping_neg());
+        let count = cx.builder.ins().iconst(I64, last.saturating_sub(first) as i64);
+        let inside = cx.builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, from_first, count);
+        let generated = cx.builder.create_block();
+        let other = cx.builder.create_block();
+        cx.builder.ins().brif(inside, generated, &[], other, &[]);
+        cx.builder.switch_to_block(generated);
+        cx.return_call(layout.generated_import, &[pc])?;
+        cx.builder.switch_to_block(other);
+    }
     Ok(())
 }

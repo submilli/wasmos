@@ -17,6 +17,17 @@ const IN_REGISTERS: usize = 24;
 /// Guest registers that live in the frame.
 pub const IN_FRAME: u8 = 7;
 
+/// How often the code of a dynamically linked program and its C library names each
+/// register, as `weigh` counts it: Alpine 3.22's BusyBox and musl, together. What a module of
+/// such a process has in host registers is decided from it (`Regs::linked`). `x16` and
+/// `x17` are counted above `x12`: they are what a call into a library goes through (the PLT),
+/// which is few instructions of the code and runs at every such call.
+const LINKED: [u64; 31] = [
+    80_515_701, 39_100_744, 20_642_351, 10_523_377, 6_817_515, 4_427_280, 2_939_346, 2_212_412, 1_935_904, 1_204_149,
+    951_332, 960_344, 1_003_647, 605_270, 470_414, 373_530, 1_100_000, 1_100_000, 155_806, 18_513_789, 11_512_111,
+    8_534_450, 7_232_107, 6_064_921, 5_280_773, 4_961_176, 5_180_376, 4_514_656, 4_735_379, 820_312, 22_424_419,
+];
+
 /// Where a guest register is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Home {
@@ -92,6 +103,12 @@ impl Regs {
             set(reg, Home::Frame(slot as u8));
         }
         Self { home, mem, t0, t1 }
+    }
+
+    /// The plan of every module of a process of several (`far`): one for all of them, so
+    /// that code of one goes to another's with the registers where they are.
+    pub fn linked() -> Self {
+        Self::assign(&LINKED)
     }
 
     /// Where a function has the registers that names each `uses` times, if a register in
@@ -220,3 +237,4 @@ mod tests {
         assert_eq!(regs.lend(&uses, 1000), (regs.clone(), Vec::new()));
     }
 }
+

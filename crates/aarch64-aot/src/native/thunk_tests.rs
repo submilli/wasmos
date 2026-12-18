@@ -19,30 +19,30 @@ use crate::native::buffer::{Blob, Callee, Helper, Trap};
 use crate::native::plan::{Home, Regs};
 use crate::native::{slot, Host};
 
-const HOST: Host = Host { address_bits: 38 };
+pub(super) const HOST: Host = Host { address_bits: 38 };
 /// Where the thunk returns to.
-const RETURN: u64 = 0x7777_0000;
-const CODE: u64 = 0x10_0000;
-const VMCTX: u64 = 0x2000_0000;
-const DEFINITION: u64 = 0x2100_0000;
-const STORE: u64 = 0x2200_0000;
-const EPOCH: u64 = 0x2300_0000;
-const MEMORY: u64 = 0x40_0000_0000;
-const LIMIT: u64 = 0x3000_0000;
-const STACK: u64 = 0x3010_0000;
-const DEADLINE: u64 = 0x1234;
-const HOST_FPCR: u64 = 0x0040_0000;
-const GUEST_FPCR: u64 = (DEFAULT_NAN as u64) << 16;
+pub(super) const RETURN: u64 = 0x7777_0000;
+pub(super) const CODE: u64 = 0x10_0000;
+pub(super) const VMCTX: u64 = 0x2000_0000;
+pub(super) const DEFINITION: u64 = 0x2100_0000;
+pub(super) const STORE: u64 = 0x2200_0000;
+pub(super) const EPOCH: u64 = 0x2300_0000;
+pub(super) const MEMORY: u64 = 0x40_0000_0000;
+pub(super) const LIMIT: u64 = 0x3000_0000;
+pub(super) const STACK: u64 = 0x3010_0000;
+pub(super) const DEADLINE: u64 = 0x1234;
+pub(super) const HOST_FPCR: u64 = 0x0040_0000;
+pub(super) const GUEST_FPCR: u64 = (DEFAULT_NAN as u64) << 16;
 
 #[derive(Default)]
-struct Memory(HashMap<u64, u8>);
+pub(super) struct Memory(HashMap<u64, u8>);
 
 impl Memory {
-    fn read(&self, addr: u64) -> u64 {
+    pub(super) fn read(&self, addr: u64) -> u64 {
         u64::from_le_bytes(std::array::from_fn(|i| self.0.get(&(addr + i as u64)).copied().unwrap_or(0)))
     }
 
-    fn write(&mut self, addr: u64, value: u64) {
+    pub(super) fn write(&mut self, addr: u64, value: u64) {
         self.put(addr, &value.to_le_bytes());
     }
 
@@ -79,17 +79,17 @@ impl Bus for Memory {
     }
 }
 
-fn vm() -> Vm {
+pub(super) fn vm() -> Vm {
     let globals = (0..Layout::GLOBAL_END).map(|index| 0x400 + 16 * index).collect();
-    Vm { globals, memory: 0x40, memory_base: 8, store: 0x48, epoch: 0x50, deadline: 0x10, stack_limit: 0x18 }
+    Vm { globals, imported: None, code_directory: None, memory: 0x40, memory_base: 8, store: 0x48, epoch: 0x50, deadline: 0x10, stack_limit: 0x18 }
 }
 
-fn regs() -> Regs {
+pub(super) fn regs() -> Regs {
     Regs::assign(&std::array::from_fn(|reg| 1000 - reg as u64))
 }
 
 /// What the engine keeps, as [`vm`] says where.
-fn engine(vm: &Vm) -> Memory {
+pub(super) fn engine(vm: &Vm) -> Memory {
     let mut memory = Memory::default();
     memory.write(VMCTX + u64::from(vm.memory), DEFINITION);
     memory.write(DEFINITION + u64::from(vm.memory_base), MEMORY);
@@ -97,18 +97,25 @@ fn engine(vm: &Vm) -> Memory {
     memory.write(VMCTX + u64::from(vm.epoch), EPOCH);
     memory.write(STORE + u64::from(vm.deadline), DEADLINE);
     memory.write(STORE + u64::from(vm.stack_limit), LIMIT);
+    if let Some(import) = vm.imported {
+        memory.write(VMCTX + u64::from(import), IMPORTED);
+    }
     memory
 }
 
-fn global(vm: &Vm, index: u32) -> u64 {
-    VMCTX + u64::from(vm.globals[index as usize])
+/// Where an object's module finds the register file it imports.
+pub(super) const IMPORTED: u64 = 0x2400_0000;
+
+pub(super) fn global(vm: &Vm, index: u32) -> u64 {
+    let base = if vm.imported.is_some() { IMPORTED } else { VMCTX };
+    base + u64::from(vm.globals[index as usize])
 }
 
 /// The values of a thread's registers: a different set for each `seed`.
-struct Thread(u64);
+pub(super) struct Thread(pub(super) u64);
 
 impl Thread {
-    fn x(&self, reg: Reg) -> u64 {
+    pub(super) fn x(&self, reg: Reg) -> u64 {
         if reg == SP { 0x7000_0000 + self.0 * 0x1000 } else { (self.0 << 32) + 0x1000 * (u64::from(reg) + 1) + 5 }
     }
 
@@ -127,7 +134,7 @@ impl Thread {
     }
 
     /// In the module's globals, where compiled code has them.
-    fn to_globals(&self, vm: &Vm, memory: &mut Memory) {
+    pub(super) fn to_globals(&self, vm: &Vm, memory: &mut Memory) {
         for reg in (0..31).chain([SP]) {
             memory.write(global(vm, Layout::x_global(reg)), self.x(reg));
         }
@@ -140,7 +147,7 @@ impl Thread {
         }
     }
 
-    fn assert_in_globals(&self, vm: &Vm, memory: &Memory) {
+    pub(super) fn assert_in_globals(&self, vm: &Vm, memory: &Memory) {
         for reg in (0..31).chain([SP]) {
             assert_eq!(memory.read(global(vm, Layout::x_global(reg))), self.x(reg), "x{reg}");
         }
@@ -156,7 +163,7 @@ impl Thread {
     }
 
     /// Where the guest's code has them, in the frame at `frame`.
-    fn to_code(&self, regs: &Regs, frame: u64, cpu: &mut Cpu, memory: &mut Memory) {
+    pub(super) fn to_code(&self, regs: &Regs, frame: u64, cpu: &mut Cpu, memory: &mut Memory) {
         for reg in (0..31).chain([SP]) {
             match regs.home(reg) {
                 Home::Reg(host) => cpu.set_x(host, self.x(reg)),
@@ -173,7 +180,7 @@ impl Thread {
         }
     }
 
-    fn assert_in_code(&self, regs: &Regs, frame: u64, cpu: &Cpu, memory: &Memory) {
+    pub(super) fn assert_in_code(&self, regs: &Regs, frame: u64, cpu: &Cpu, memory: &Memory) {
         for reg in (0..31).chain([SP]) {
             match regs.home(reg) {
                 Home::Reg(host) => assert_eq!(cpu.x(host), self.x(reg), "x{reg}"),
@@ -195,13 +202,13 @@ impl Thread {
     }
 }
 
-fn slot_at(frame: u64, slot: u8) -> u64 {
+pub(super) fn slot_at(frame: u64, slot: u8) -> u64 {
     frame.wrapping_add(slot::offset(slot) as u64)
 }
 
 /// How a thunk ended.
 #[derive(Debug, PartialEq, Eq)]
-enum End {
+pub(super) enum End {
     Returned,
     Trapped(Trap),
     /// At a call the test did not go on from.
@@ -210,7 +217,7 @@ enum End {
 
 /// Runs `blob` from its first word. At a call of another function `at_call` says whether
 /// to go on behind it, as if that function had returned.
-fn run(blob: &Blob, cpu: &mut Cpu, memory: &mut Memory, mut at_call: impl FnMut(Callee, &mut Cpu, &mut Memory) -> bool) -> End {
+pub(super) fn run(blob: &Blob, cpu: &mut Cpu, memory: &mut Memory, mut at_call: impl FnMut(Callee, &mut Cpu, &mut Memory) -> bool) -> End {
     cpu.set_pc(CODE);
     cpu.set_x(30, RETURN);
     for _ in 0..10_000 {
@@ -236,7 +243,7 @@ fn run(blob: &Blob, cpu: &mut Cpu, memory: &mut Memory, mut at_call: impl FnMut(
 }
 
 /// The host's registers as the engine's code leaves them at a call.
-fn host() -> Cpu {
+pub(super) fn host() -> Cpu {
     let mut cpu = Cpu::new(0);
     for reg in 0..31 {
         cpu.set_x(reg, 0xaaaa_0000 + u64::from(reg));
@@ -322,7 +329,7 @@ fn going_on_reads_the_deadline_again_and_unwound_ends_it() {
 }
 
 /// Where the code's call of nothing but the thunk returns to.
-fn after_the_call(blob: &Blob) -> u64 {
+pub(super) fn after_the_call(blob: &Blob) -> u64 {
     let (at, _) = blob.calls.iter().find(|&&(_, callee)| callee == Callee::Code).unwrap_or_else(|| panic!("no call"));
     CODE + u64::from(*at) + 4
 }

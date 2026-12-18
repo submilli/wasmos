@@ -104,6 +104,13 @@ fn image_end(start: u64, len: u64) -> Result<u64, Error> {
 
 impl Image {
     pub fn parse(bytes: &[u8], kind: Kind) -> Result<Self, Error> {
+        Self::parse_at(bytes, kind, None)
+    }
+
+    /// [`Image::parse`], with a position-independent file taken as loaded with its address 0
+    /// at `at` rather than at [`PIE_LOAD_BIAS`]: what an object whose code is built for the
+    /// address it is mapped at is translated as (`Options::native`).
+    pub fn parse_at(bytes: &[u8], kind: Kind, at: Option<u64>) -> Result<Self, Error> {
         if wasmos_abi::image::ImageFormat::sniff(bytes) != Some(wasmos_abi::image::ImageFormat::Aarch64Elf) {
             return Err(Error::NotAarch64);
         }
@@ -112,7 +119,11 @@ impl Image {
         let header = file.elf_header();
         let bias = match (header.e_type(endian), kind) {
             (elf::ET_EXEC, Kind::Executable) => 0,
-            (elf::ET_DYN, _) => PIE_LOAD_BIAS,
+            (elf::ET_DYN, _) => match at {
+                Some(at) if at % 4096 != 0 => return Err(Error::Unsupported("a load address that is not a page's")),
+                Some(at) => at,
+                None => PIE_LOAD_BIAS,
+            },
             (elf::ET_EXEC, Kind::Object) => {
                 return Err(Error::Unsupported("an object that is not position-independent (ET_EXEC)"))
             }

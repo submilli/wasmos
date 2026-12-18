@@ -58,6 +58,10 @@ pub(crate) struct LinkAbi {
     pub(crate) directory: &'static str,
     pub(crate) arrive: &'static str,
     pub(crate) bias: &'static str,
+    /// Where the modules' code of their own instructions is (`docs/arch.md` §8.17): the
+    /// executable's second directory, which holds each module's function `code`.
+    pub(crate) code_directory: &'static str,
+    pub(crate) code: &'static str,
     /// The executable's function that delivers a signal, where what runs the code a process
     /// generates needs one (`elf_dyn`).
     pub(crate) signal: Option<&'static str>,
@@ -75,6 +79,16 @@ pub(crate) struct LinkAbi {
     pub(crate) reserved_addr: u32,
 }
 
+/// What an ELF file is compiled as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElfAs {
+    Executable,
+    /// What a dynamic linker maps, a shared library or the linker itself. With `at`, the
+    /// address its address 0 is mapped at, for code built for that address and no other
+    /// ([`ElfArch::objects_at_address`]).
+    Object { at: Option<u64> },
+}
+
 static AARCH64: LinkAbi = {
     use wasmos_aarch64_aot::link;
     LinkAbi {
@@ -82,6 +96,8 @@ static AARCH64: LinkAbi = {
         directory: link::DIRECTORY,
         arrive: link::ARRIVE,
         bias: link::BIAS,
+        code_directory: link::CODE_DIRECTORY,
+        code: link::CODE,
         signal: Some(link::SIGNAL),
         svc: Some(link::SVC),
         registers: link::REGISTERS,
@@ -190,11 +206,18 @@ impl ElfArch {
         }
     }
 
-    /// Translates and compiles `elf`: as an executable, or with `object` as what a dynamic
-    /// linker maps.
-    pub(crate) fn compile(self, engine: &Engine, elf: &[u8], object: bool) -> VmResult<Module> {
+    /// Translates and compiles `elf`, as `what`.
+    pub(crate) fn compile(self, engine: &Engine, elf: &[u8], what: ElfAs) -> VmResult<Module> {
         match self {
-            Self::Aarch64 => aarch64::compile(engine, elf, object),
+            Self::Aarch64 => aarch64::compile(engine, elf, what),
+        }
+    }
+
+    /// Whether an object's code is built for the address it is mapped at, in this process
+    /// (`ElfAs::Object`): its module is then for that address only.
+    pub(crate) fn objects_at_address(self) -> bool {
+        match self {
+            Self::Aarch64 => aarch64::a64_native(),
         }
     }
 

@@ -70,6 +70,19 @@ pub const fn sub_ext(rd: u8, rn: u8, rm: u8, option: u8, amount: u8) -> u32 {
     0xcb20_0000 | r(rm) << 16 | field(option as u32, 13, 3) | field(amount as u32, 10, 3) | r(rn) << 5 | r(rd)
 }
 
+/// `sub rd, rn, rm, <shift> #amount`: `shift` is 0 for `lsl`, 1 for `lsr`, 2 for `asr`.
+/// Register 31 is the zero register.
+#[must_use]
+pub const fn sub_shift(rd: u8, rn: u8, rm: u8, shift: u8, amount: u8) -> u32 {
+    0xcb00_0000 | field(shift as u32, 22, 2) | r(rm) << 16 | field(amount as u32, 10, 6) | r(rn) << 5 | r(rd)
+}
+
+/// `bic rd, rn, rm, <shift> #amount`, as [`sub_shift`].
+#[must_use]
+pub const fn bic_shift(rd: u8, rn: u8, rm: u8, shift: u8, amount: u8) -> u32 {
+    0x8a20_0000 | field(shift as u32, 22, 2) | r(rm) << 16 | field(amount as u32, 10, 6) | r(rn) << 5 | r(rd)
+}
+
 /// `eor rd, rn, rm`.
 #[must_use]
 pub const fn eor_reg(rd: u8, rn: u8, rm: u8) -> u32 {
@@ -141,6 +154,12 @@ pub const fn ldr_q(vt: u8, rn: u8, offset: u16) -> u32 {
 #[must_use]
 pub const fn str_q(vt: u8, rn: u8, offset: u16) -> u32 {
     0x3d80_0000 | field((offset >> 4) as u32, 10, 12) | r(rn) << 5 | r(vt)
+}
+
+/// `ldr rt, [rn, rm, lsl #3]`, 64 bits.
+#[must_use]
+pub const fn ldr_index(rt: u8, rn: u8, rm: u8) -> u32 {
+    0xf860_7800 | r(rm) << 16 | r(rn) << 5 | r(rt)
 }
 
 /// `ldrsw rt, [rn, rm]`.

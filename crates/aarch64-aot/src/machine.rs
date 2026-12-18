@@ -5,11 +5,11 @@
 //! none of it.
 
 use cranelift_codegen::ir;
-use wasmtime_environ::{DefinedFuncIndex, EntityRef, GlobalIndex, Inlining, MemoryIndex, PrimaryMap, PtrSize, WasmError, WasmResult};
+use wasmtime_environ::{DefinedFuncIndex, EntityRef, GlobalIndex, Inlining, MemoryIndex, PrimaryMap, PtrSize, TableIndex, WasmError, WasmResult};
 use wasmtime_internal_cranelift::{ForeignMachineCode, ForeignMachineCx};
 
 use crate::lower::Layout;
-use crate::native::thunk::{self, Vm};
+use crate::native::thunk::{self, Table, Vm};
 use crate::native::{Blob, Callee, Funcs, Host, Native, Role, CODE_ALIGNMENT};
 
 /// What an access reaches past the address its base register holds, in either direction:
@@ -27,6 +27,7 @@ pub(crate) fn body(
     native: &Native,
     role: Role,
     first: u32,
+    code_directory: Option<u32>,
     srcloc: &dyn Fn(u64) -> Option<u32>,
     cx: &ForeignMachineCx<'_>,
 ) -> WasmResult<ForeignMachineCode> {
@@ -41,11 +42,11 @@ pub(crate) fn body(
             (&made, None)
         }
         Role::Enter => {
-            made = thunk::enter(&native.regs, &vm(cx)?, native.host).ok_or_else(too_large)?;
+            made = thunk::enter(&native.regs, &vm(cx, code_directory)?, native.host).ok_or_else(too_large)?;
             (&made, None)
         }
         Role::Callee(Callee::Thunk(helper) | Callee::Compiled(helper)) => {
-            made = thunk::helper(&native.regs, &vm(cx)?, native.host, helper).ok_or_else(too_large)?;
+            made = thunk::helper(&native.regs, &vm(cx, code_directory)?, native.host, helper).ok_or_else(too_large)?;
             (&made, None)
         }
     };
@@ -93,6 +94,10 @@ pub(crate) fn host(cx: &ForeignMachineCx<'_>) -> WasmResult<Host> {
     if tunables.memory_guard_size < REACH.saturating_add(wasmos_abi::PAGE_SIZE.saturating_mul(2)) {
         return Err(unsupported("the guard after a memory is too short"));
     }
+    // The code reads the address of another module's code from its function reference.
+    if cx.offsets().ptr.vm_func_ref().wasm_call() != crate::native::FUNC_REF_CODE {
+        return Err(unsupported("a function reference has its code elsewhere"));
+    }
     // A body that is machine code has no IR for the engine to inline or to inline into.
     if tunables.inlining != Inlining::No {
         return Err(unsupported("the engine inlines functions"));
@@ -100,22 +105,57 @@ pub(crate) fn host(cx: &ForeignMachineCx<'_>) -> WasmResult<Host> {
     Ok(Host { address_bits: tunables.memory_reservation.trailing_zeros() })
 }
 
-/// Where the engine keeps what the thunks use.
-fn vm(cx: &ForeignMachineCx<'_>) -> WasmResult<Vm> {
+/// Where the engine keeps what the thunks use. `code_directory` is the index of the code
+/// directory's table, in a module of a process of several (`native::far`).
+fn vm(cx: &ForeignMachineCx<'_>, code_directory: Option<u32>) -> WasmResult<Vm> {
     let (module, offsets) = (cx.module(), cx.offsets());
-    let globals = (0..Layout::GLOBAL_END)
-        .map(|index| match module.defined_global_index(GlobalIndex::from_u32(index)) {
-            Some(defined) => offsets.globals().at(defined),
-            // Only the kernel block's, which the thunks do not use.
-            None => 0,
-        })
-        .collect();
+    let ptr = offsets.ptr;
+    let first = GlobalIndex::from_u32(Layout::FIRST_DEFINED_GLOBAL);
+    // An object's register file is the executable's, which has each global one definition
+    // after the other: the executable's thunks are built only if it is so.
+    let size = u32::from(ptr.vm_global_definition().size());
+    let (globals, imported) = match module.defined_global_index(first) {
+        Some(_) => {
+            let globals: Vec<u32> = (0..Layout::GLOBAL_END)
+                .map(|index| match module.defined_global_index(GlobalIndex::from_u32(index)) {
+                    Some(defined) => offsets.globals().at(defined),
+                    // Only the kernel block's, which the thunks do not use.
+                    None => 0,
+                })
+                .collect();
+            let base = globals.get(first.index()).copied().unwrap_or(0);
+            let packed = (Layout::FIRST_DEFINED_GLOBAL..Layout::GLOBAL_END).zip(globals.iter().skip(first.index())).all(|(index, &at)| {
+                at.checked_sub(base) == index.checked_sub(Layout::FIRST_DEFINED_GLOBAL).and_then(|n| n.checked_mul(size))
+            });
+            if !packed {
+                return Err(unsupported("the register file is not one global after the other"));
+            }
+            (globals, None)
+        }
+        None => {
+            let globals = (0..Layout::GLOBAL_END)
+                .map(|index| index.saturating_sub(Layout::FIRST_DEFINED_GLOBAL).saturating_mul(size))
+                .collect();
+            let import = offsets.imported_globals().at(first).saturating_add(u32::from(ptr.vm_global_import().from()));
+            (globals, Some(import))
+        }
+    };
     if module.num_imported_memories == 0 {
         return Err(unsupported("the module defines its memory"));
     }
-    let ptr = offsets.ptr;
+    let base = u32::from(ptr.vm_table_definition().base());
+    let length = u32::from(ptr.vm_table_definition().current_elements());
+    let code_directory = code_directory.map(TableIndex::from_u32).map(|table| match module.defined_table_index(table) {
+        Some(defined) => Table { at: offsets.tables().at(defined), imported: false, base, length },
+        None => {
+            let at = offsets.imported_tables().at(table).saturating_add(u32::from(ptr.vm_table_import().from()));
+            Table { at, imported: true, base, length }
+        }
+    });
     Ok(Vm {
         globals,
+        imported,
+        code_directory,
         memory: offsets.imported_memories().at(MemoryIndex::new(0)).saturating_add(u32::from(ptr.vm_memory_import().from())),
         memory_base: u32::from(ptr.vm_memory_definition().base()),
         store: u32::from(ptr.vmctx().store_context()),

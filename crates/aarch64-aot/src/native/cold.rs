@@ -2,8 +2,9 @@
 
 use wasmos_aarch64::encode::asm;
 
-use super::buffer::{Callee, Helper, Label};
+use super::buffer::{Helper, Label};
 use super::emit::{Emit, Stub};
+use super::far::{From, Via};
 use super::slot;
 use crate::program::Block;
 
@@ -69,10 +70,10 @@ impl Emit<'_> {
     /// The call of `helper`'s thunk, with the registers given back.
     fn call_thunk(&mut self, helper: Helper) {
         if self.f.framed {
-            self.code.call(Callee::Thunk(helper));
+            self.call_helper(helper, Via::Call);
         } else {
             self.code.emit(asm::stp(asm::Index::Pre, 30, asm::ZR, asm::SP, -16));
-            self.code.call(Callee::Thunk(helper));
+            self.call_helper(helper, Via::Call);
             self.code.emit(asm::ldp(asm::Index::Post, 30, self.regs.t1, asm::SP, 16));
         }
     }
@@ -154,12 +155,29 @@ impl Emit<'_> {
                 }
                 self.code.b(self.f.exit);
             }
+            Stub::CallMiss { range, entry, back } if self.linked => {
+                let nofar = self.code.label();
+                self.missed_far(range, entry, From::Call, nofar);
+                self.borrow();
+                self.code.b(back);
+                self.code.bind(nofar);
+                self.code.bl(self.shared.call_out);
+                self.borrow();
+                self.code.b(back);
+            }
             Stub::CallMiss { range, entry, back } => {
                 self.missed(range, entry);
                 self.give_back();
                 self.code.bl(self.shared.call_out);
                 self.borrow();
                 self.code.b(back);
+            }
+            Stub::JumpMiss { range, entry } if self.linked => {
+                let nofar = self.code.label();
+                let from = if self.f.framed { From::FramedJump } else { From::Jump };
+                self.missed_far(range, entry, from, nofar);
+                self.code.bind(nofar);
+                self.code.b(self.f.leave);
             }
             Stub::JumpMiss { range, entry } => {
                 self.missed(range, entry);

@@ -30,8 +30,15 @@ use crate::lower::{Layout, UNWOUND};
 /// Where the engine keeps what the thunks use: offsets in bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vm {
-    /// From the context to each global of the register file, by its index in the module.
+    /// From the context to each global of the register file, by its index in the module. In
+    /// a module that imports them (`imported`), from the first of them.
     pub globals: Vec<u32>,
+    /// In a module that imports the register file, an object's: from the context to the
+    /// address of its first global.
+    pub imported: Option<u32>,
+    /// In a module of a process of several: where the code directory's definition is
+    /// (`far`), and in it, the address of its slots and how many there are.
+    pub code_directory: Option<Table>,
     /// From the context to the address of the memory's definition, and from there to the
     /// address of its bytes.
     pub memory: u32,
@@ -42,6 +49,16 @@ pub struct Vm {
     /// In the store's part.
     pub deadline: u32,
     pub stack_limit: u32,
+}
+
+/// Where a table's definition is, and what it holds where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Table {
+    /// From the context: the definition itself, or with `imported`, its address.
+    pub at: u32,
+    pub imported: bool,
+    pub base: u32,
+    pub length: u32,
 }
 
 /// `FPCR.DN`.
@@ -66,6 +83,10 @@ const HEADROOM: u32 = 16 << 10;
 #[cfg(test)]
 #[path = "thunk_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "thunk_far_tests.rs"]
+mod far_tests;
 
 struct Thunk<'a> {
     code: Code,
@@ -100,11 +121,43 @@ impl Thunk<'_> {
     /// `x30` = the address of the register file's first global, which the others are
     /// counted from.
     fn globals(&mut self) -> Option<u32> {
-        let first = *self.vm.globals.get(Layout::FIRST_DEFINED_GLOBAL as usize)?;
         self.slot_load(30, slot::VMCTX);
-        self.code.emit_all(mov_imm(self.regs.t0, u64::from(first)).as_slice());
-        self.code.emit(asm::add_reg(30, 30, self.regs.t0));
+        self.first_global(30, 30, self.regs.t0)
+    }
+
+    /// `rd` = the address of the register file's first global, from the context in `ctx`;
+    /// with the offset of that global in `globals`, which the others are counted from.
+    /// Uses `scratch`.
+    fn first_global(&mut self, rd: u8, ctx: u8, scratch: u8) -> Option<u32> {
+        let first = *self.vm.globals.get(Layout::FIRST_DEFINED_GLOBAL as usize)?;
+        match self.vm.imported {
+            Some(import) => self.load(rd, ctx, import)?,
+            None => {
+                self.code.emit_all(mov_imm(scratch, u64::from(first)).as_slice());
+                self.code.emit(asm::add_reg(rd, ctx, scratch));
+            }
+        }
         Some(first)
+    }
+
+    /// Where the code directory is now, into its slots of the frame (`far`): it grows when
+    /// the process maps code, which is only ever in a helper. Uses the code's registers.
+    fn code_directory(&mut self) -> Option<()> {
+        let Some(table) = self.vm.code_directory else { return Some(()) };
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        self.slot_load(t0, slot::VMCTX);
+        if table.imported {
+            self.load(t0, t0, table.at)?;
+        } else {
+            self.code.emit_all(mov_imm(t1, u64::from(table.at)).as_slice());
+            self.code.emit(asm::add_reg(t0, t0, t1));
+        }
+        self.load(t1, t0, table.base)?;
+        self.slot_store(t1, slot::CODE_DIRECTORY);
+        self.load(t1, t0, table.length)?;
+        self.code.emit(asm::sub_imm(t1, t1, 1, false));
+        self.slot_store(t1, slot::CODE_DIRECTORY_LAST);
+        Some(())
     }
 
     /// The offset of global `index` from the first, for an access of `bytes`.
@@ -259,8 +312,9 @@ pub fn enter(regs: &Regs, vm: &Vm, host: Host) -> Option<Blob> {
     // The guest's code has the stack pointer as an address of the memory. With one that
     // is none, compiled code runs instead, which has it as a number.
     let stack = *vm.globals.get(Layout::x_global(SP) as usize)?;
-    thunk.code.emit_all(mov_imm(other, u64::from(stack)).as_slice());
-    thunk.code.emit(asm::add_reg(other, VMCTX, other));
+    let first = thunk.first_global(other, VMCTX, limit)?;
+    thunk.code.emit_all(mov_imm(limit, u64::from(stack.checked_sub(first)?)).as_slice());
+    thunk.code.emit(asm::add_reg(other, other, limit));
     thunk.load(other, other, 0)?;
     thunk.code.emit(asm::sub_imm(other, other, NULL_PAGES, true));
     thunk.code.emit(asm::lsr(other, other, thunk.bits));
@@ -296,6 +350,7 @@ pub fn enter(regs: &Regs, vm: &Vm, host: Host) -> Option<Blob> {
     thunk.slot_store(other, slot::MEM);
     thunk.code.emit(asm::mrs(other, SysReg::FPCR));
     thunk.slot_store(other, slot::HOST_FPCR);
+    thunk.code_directory()?;
 
     thunk.load_registers(None)?;
     thunk.slot_load(regs.t0, slot::ARG);
@@ -336,6 +391,7 @@ pub fn helper(regs: &Regs, vm: &Vm, host: Host, helper: Helper) -> Option<Blob> 
     }
     thunk.code.call(Callee::Compiled(helper));
     thunk.slot_store(RESULT, slot::ARG);
+    thunk.code_directory()?;
     // The function may have changed the stack pointer, as a signal's frame does. To
     // where no address is, nothing a program does: the process ends there.
     let lost = thunk.code.label();

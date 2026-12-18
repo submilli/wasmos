@@ -1117,7 +1117,7 @@ On an arm64 host the instructions of a `linux/aarch64` executable are instructio
 
 **What does not change.** The result is the module of 8.15: the envelope, the imports, the tables, the register file of globals, signals, threads and `fork`. Cranelift still compiles the guest functions the native code leaves part of to it, which are few (below), and on an x86-64 host all of them, as there is only that code there. Both give the same results, and the same tests hold both to it.
 
-**When it is used.** On an arm64 host with the atomic instructions of Armv8.1, for every statically linked executable, unless the kernel's environment has `WASMOS_A64_NATIVE=0` (`a64_native` in `crates/vm/src/aarch64.rs`); with that, and on every other host, an executable is compiled code as in 8.15. The answer is part of the key a compiled module is cached under. It is for executables: what a dynamic linker maps runs at an address chosen at run time, and this code is built for one address. And it is for the statically linked ones (`Options::native` in `wasmos-aarch64-aot`): an executable that names a dynamic linker calls its libraries all the time, which are compiled code, and each such call goes through a thunk that moves every register of the thread. Alpine's BusyBox, made so, ran `gzip` in half the time of compiled code and `wc` and `sort` in four times as much, so such an executable is compiled until its libraries can be code of their own instructions too.
+**When it is used.** On an arm64 host with the atomic instructions of Armv8.1, for every executable and for every object a dynamic linker maps, unless the kernel's environment has `WASMOS_A64_NATIVE=0` (`a64_native` in `crates/vm/src/aarch64.rs`); with that, and on every other host, they are compiled code as in 8.15. The answer is part of the key a compiled module is cached under. This code is built for one address, so an object's is built for the address its file is mapped at (`translate_object_with`, `ElfAs::Object`), and that address is part of its key too; a process maps its files at the same addresses every time it runs, so a library is still compiled once for every program that maps it there. Every module of a process is made so, or none: one goes to another's code with the registers where they are (below).
 
 **Where it lives.** In `wasmos-aarch64-aot` (`native/`, and `machine.rs` where it meets the engine). `wasmos-vm` passes the switch and knows nothing else. Two things are outside the crate:
 
@@ -1136,6 +1136,15 @@ Everything in `native/` and `encode/` turns bytes into bytes, and is built and t
 | four helpers | Cranelift (`lower/`) | run a block the code has not got (`fallback`), the engine's preemption check with the delivery of a signal (`poll`), a fault at an address the code refused (`fault`), and a system call (`syscall`) |
 
 Compiled code enters the code wherever one guest function reaches another: a call, a return, a jump through a register. So a thread is in native code nearly always.
+
+**Several modules.** A dynamically linked process is a module for each file ([8.14](#814-dynamically-linked-risc-v-executables), 8.15), and its code spends its time going from one to another: a call into libc, a comparator `qsort` calls back. When only the executable was code of its own instructions, each such call went through a thunk that moved every register of the thread to the globals and back, 46 ns for a call out and 82 ns for a call back, where compiled code takes 8. So now every module is such code, and a transfer between two of them is a jump from one body to the other (`native/far.rs`):
+
+- **One plan.** Every module of such a process has its registers in the same places (`Regs::linked`, from how often Alpine's BusyBox and musl name each register), so nothing moves on the way.
+- **A second directory.** Beside the directory of 8.14, the executable has `a64.code_directory`, a table with a slot for each 64 KiB of the address space holding the function `a64.code` of the module whose code is there (`ElfLink::fill`). An address none of a function's tables reaches is looked up in it: the slot's index is cut to the table without the flags, which are the guest's, the slot read, and the code jumps to its function's machine code (`VMFuncRef::wasm_call`) at one of the first words of that code. The entry thunks keep where the table is and how long in the frame, and so do the thunks of the helpers after every helper, which may grow it.
+- **A header.** The first nine words of a module's code are branches: to where its entry thunk enters, to where code of another module comes in as a jump from a function without a frame, from one with a frame, and as a call, each looking the address up in this module's table as that code would have in its own; and to each helper's thunk. A frame is made by one module's entry thunk, and the code of any module may run in it, so a helper is called through the frame's slot that says where the stubs of the module that made it are, whose thunks know its context. The code sets that slot where its entry thunk enters, and nowhere else.
+- **Generated code and gaps.** A slot with no module, or with pages that were made executable, holds nothing in the second directory, and the code goes to `fallback`, which finds the address through the directory of 8.14. A function compiled code routes an address of its own module's slots to that is no address of its tables passes it to `__a64_generated` (`lower::route`), where the directory would send it back to itself.
+
+The verifier knows each of these: the header's words are places other code comes in with nothing known, the first word goes to the store of the stubs' address, a helper is reached only through a stub of that slot, and the jump to another module is the whole sequence above, to one of the three ways in.
 
 **Registers.** The code has 28 host registers: all but `sp`, `x29`, `x30`, which are the host's stack, frame and link, and `x18`, which is the platform's on macOS. The plan is made once for a program from how often its code names each register (`weigh.rs`, `plan.rs`):
 
@@ -1245,6 +1254,19 @@ Getting machine code, with `crates/vm/examples/compile_time.rs`, for the Go benc
 | compiled module (KiB) | 17626 | 10309 | 639 | 384 |
 
 The native module of the Go benchmark is mostly the code and its table, 6 MiB of them.
+
+A dynamically linked program, Alpine 3.22's BusyBox with musl, on a 40 MB text file (SUB-2738). The applets are each a whole `wasmos run` of a container, seconds, the best of two, measured with the host loaded (a load average near 20); a call to a library and back is `micro/prog.c` of the issue, a loop of calls to a function of a shared library and of calls from the library back to a function of the program, nanoseconds a call:
+
+| | compiled | own code |
+|---|---:|---:|
+| `gzip -c` | 2.32 | 1.20 |
+| `sha256sum` | 0.31 | 0.23 |
+| `wc` | 1.28 | 0.77 |
+| `sort` | 6.11 | 2.34 |
+| a call into a library | 7.0 | 2.0 |
+| a call back from it | 6.2 | 2.0 |
+
+Before every module was own code, the executable alone ran `wc` and `sort` in four times the time of compiled code, and a call into a library took 46 ns.
 
 ## 9. Threads
 

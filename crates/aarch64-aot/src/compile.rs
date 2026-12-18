@@ -44,11 +44,10 @@ struct GuestCode {
 /// How a file is translated.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
-    /// Also build an executable's code from its own instructions (`docs/arch.md` §8.17). A
-    /// module made so compiles only for an arm64 host. Only a statically linked executable
-    /// is made so: one that names a dynamic linker spends its time between its own code and
-    /// its libraries', which are compiled, and every call between the two would change the
-    /// place of every register.
+    /// Also build the code from the file's own instructions (`docs/arch.md` §8.17). A module
+    /// made so compiles only for an arm64 host. An object made so is for one address
+    /// ([`translate_object_with`]); every module of a process has to be made so, or none,
+    /// since one goes to another's code with the registers where they are.
     pub native: bool,
 }
 
@@ -163,7 +162,8 @@ impl ForeignFunctionSource for GuestCode {
             Some(role) => {
                 let first = index.as_u32().saturating_sub(Funcs::ordinal(role));
                 let srcloc = |pc: u64| self.layout.srcloc_bias.map(|_| self.layout.srcloc(pc)).filter(|&loc| loc != u32::MAX);
-                crate::machine::body(self.native(cx)?, role, first, &srcloc, cx).map(Some)
+                let code_directory = self.layout.native.and_then(|funcs| funcs.code_directory);
+                crate::machine::body(self.native(cx)?, role, first, code_directory, &srcloc, cx).map(Some)
             }
         }
     }
@@ -193,19 +193,26 @@ impl ForeignFunctionSource for GuestCode {
 /// linker. No native code is generated here: that happens when the engine compiles the
 /// result.
 pub fn translate(elf: &[u8]) -> Result<Translation, Error> {
-    translate_as(elf, Kind::Executable, Options::default())
+    translate_as(elf, Kind::Executable, Options::default(), None)
 }
 
 /// [`translate`], with `options`.
 pub fn translate_with(elf: &[u8], options: Options) -> Result<Translation, Error> {
-    translate_as(elf, Kind::Executable, options)
+    translate_as(elf, Kind::Executable, options, None)
 }
 
 /// Translates what a dynamic linker maps: a shared library, or the linker itself. The module
 /// has the file's code and none of its data, runs wherever the file is mapped, and uses the
 /// register file of the executable it is bound to (`docs/abi.md` §18.10).
 pub fn translate_object(elf: &[u8]) -> Result<Translation, Error> {
-    translate_as(elf, Kind::Object, Options::default())
+    translate_as(elf, Kind::Object, Options::default(), None)
+}
+
+/// [`translate_object`], with `options`. With [`Options::native`] the module is for the file
+/// mapped with its address 0 at `at` and nowhere else: its code is built for that address,
+/// and its `a64.bias` is to be zero.
+pub fn translate_object_with(elf: &[u8], options: Options, at: u64) -> Result<Translation, Error> {
+    translate_as(elf, Kind::Object, options, options.native.then_some(at))
 }
 
 /// The machine code [`translate_with`] has the engine take for the executable `elf` on
@@ -216,10 +223,18 @@ pub fn native_code(elf: &[u8], host: native::Host) -> Result<Native, Error> {
     Ok(native::build(&program, host))
 }
 
-fn translate_as(elf: &[u8], kind: Kind, options: Options) -> Result<Translation, Error> {
-    let program = Program::new(Image::parse(elf, kind)?)?;
+/// [`native_code`] for an object mapped with its address 0 at `at` ([`translate_object_with`]).
+pub fn native_object_code(elf: &[u8], at: u64, host: native::Host) -> Result<Native, Error> {
+    let program = Program::new(Image::parse_at(elf, Kind::Object, Some(at))?)?;
+    Ok(native::build(&program, host))
+}
+
+/// `at`: an object's address 0, for one whose code is built for where it is mapped.
+fn translate_as(elf: &[u8], kind: Kind, options: Options, at: Option<u64>) -> Result<Translation, Error> {
+    let program = Program::new(Image::parse_at(elf, kind, at)?)?;
     let tables = Tables::plan(&program.image.exec_ranges)?;
-    let native = options.native && kind == Kind::Executable && program.image.interp.is_none();
+    // An object's code is built only for one address.
+    let native = options.native && (kind == Kind::Executable || at.is_some());
     let envelope = envelope::build(&program, &tables, native);
     let code = GuestCode { program, layout: envelope.layout, segments: envelope.segments, native: OnceLock::new(), plain: OnceLock::new() };
     Ok(Translation { envelope: envelope.wasm, code: Box::new(ForeignCode(Arc::new(code))) })

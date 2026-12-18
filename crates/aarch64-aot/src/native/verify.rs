@@ -31,6 +31,9 @@
 //! put on, and that no address of the host ends up in a guest register. The first is the
 //! emitter's to keep; the second gives nothing a way out of the memory.
 
+mod far;
+#[cfg(test)]
+mod far_tests;
 mod rules;
 mod state;
 #[cfg(test)]
@@ -42,7 +45,7 @@ use wasmos_aarch64::decode::{decode_word, Inst, Op};
 
 use self::state::State;
 use super::buffer::{Blob, Trap};
-use super::Host;
+use super::{header, Host};
 
 /// Why code was refused, and at which word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +74,8 @@ pub enum Why {
     Stack,
     /// The table is not one, or leads out of the code.
     Table,
+    /// The code is shorter than its header, where other modules' code comes in.
+    Header,
 }
 
 /// The host registers that are neither the guest's nor the host's to the code: the two it
@@ -129,6 +134,7 @@ pub fn verify(blob: &Blob, owned: Owned, host: Host) -> Result<(), Refused> {
         calls: blob.calls.iter().map(|&(at, _)| word(at)).collect(),
     };
     verifier.mark()?;
+    verifier.entered()?;
     verifier.run()
 }
 
@@ -148,7 +154,7 @@ impl Verifier<'_> {
     }
 
     /// The word a branch at `at` with the offset `imm` leads to, if it is one of the code.
-    fn target(&self, at: u32, imm: i64) -> Result<u32, Refused> {
+    pub(super) fn target(&self, at: u32, imm: i64) -> Result<u32, Refused> {
         let refused = Refused { at, why: Why::Branch };
         let to = i64::from(at).checked_add(imm / 4).ok_or(refused)?;
         u32::try_from(to).ok().filter(|&to| to < self.code && imm % 4 == 0).ok_or(refused)
@@ -164,6 +170,13 @@ impl Verifier<'_> {
             }
             let to = self.target(at, inst.imm)?;
             self.set(to, if to <= at { TARGET | UNKNOWN } else { TARGET });
+        }
+        // The code of another module, and a frame's helpers, come in at the header's words.
+        if self.code < header::WORDS {
+            return Err(Refused { at: 0, why: Why::Header });
+        }
+        for at in 1..header::WORDS {
+            self.set(at, TARGET | UNKNOWN);
         }
         let entries = self.words.get(self.code as usize..).unwrap_or_default();
         if !entries.is_empty() && !entries.len().is_power_of_two() {

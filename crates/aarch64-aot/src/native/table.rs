@@ -4,25 +4,39 @@ use wasmos_aarch64::encode::{self, asm};
 
 use super::buffer::{Callee, Code, Helper, Label};
 use super::emit::Emit;
+use super::far::{From, Via};
 use super::slot;
 use crate::decode::Op;
 use crate::program::Block;
 
 impl Emit<'_> {
     /// The start of the code: where it is entered with an address in `t0`.
+    /// The frame is the entry thunk's, whose module's helpers it is to call.
     pub(super) fn preamble(&mut self) -> Option<()> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
-        let (range, entry, framed) = (self.code.label(), self.code.label(), self.code.label());
+        let (range, entry, framed, nofar) = (self.code.label(), self.code.label(), self.code.label(), self.code.label());
+        self.code.near(t1, self.shared.helpers);
+        self.code.emit(asm::stur(t1, 29, slot::offset(slot::HELPERS)));
         self.code.emit(asm::stur(t0, 29, slot::offset(slot::ARG)));
         self.sub_const(t0, t0, self.base, t1);
         self.lookup(range, entry)?;
         self.code.tbz(true, t0, 0, framed);
         self.code.emit(asm::add_reg(t0, t1, t0));
         self.code.emit(asm::br(t0));
-        self.code.bind(range);
-        self.code.bind(entry);
-        self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
-        self.code.tail(Callee::Thunk(Helper::Fallback));
+        if self.linked {
+            self.code.bind(entry);
+            self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
+            self.code.b(nofar);
+            self.code.bind(range);
+            self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
+            self.far(From::Jump, nofar);
+        } else {
+            self.code.bind(range);
+            self.code.bind(entry);
+            self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
+        }
+        self.code.bind(nofar);
+        self.call_helper(Helper::Fallback, Via::Tail);
         self.code.bind(framed);
         self.under_frame();
         Some(())
@@ -56,7 +70,7 @@ impl Emit<'_> {
 
         self.code.bind(self.shared.call_out);
         self.code.emit(asm::stp(asm::Index::Pre, 30, self.regs.link(), asm::SP, -16));
-        self.code.call(Callee::Thunk(Helper::Fallback));
+        self.call_helper(Helper::Fallback, Via::Call);
         self.code.emit(asm::ldp(asm::Index::Post, 30, t1, asm::SP, 16));
         self.code.emit(asm::eor_reg(t1, t1, self.regs.t0));
         self.code.emit(asm::RET);
@@ -97,6 +111,24 @@ impl Emit<'_> {
         self.code.emit(asm::sub_reg(t0, t1, t0));
         self.code.bind(range);
         self.add_const(t0, t0, self.base, t1);
+    }
+
+    /// [`Self::missed`], for code that goes on in another module's code at an address the
+    /// table does not reach (`far`), entering it as `from`: an address the table reaches is
+    /// this module's, and goes to `nofar` as one no module has. The registers are given back
+    /// on the way to either.
+    pub(super) fn missed_far(&mut self, range: Label, entry: Label, from: From, nofar: Label) {
+        let (t0, t1) = (self.regs.t0, self.regs.t1);
+        self.code.bind(entry);
+        self.code.address(t0, self.shared.table);
+        self.code.emit(asm::sub_reg(t0, t1, t0));
+        self.add_const(t0, t0, self.base, t1);
+        self.give_back();
+        self.code.b(nofar);
+        self.code.bind(range);
+        self.add_const(t0, t0, self.base, t1);
+        self.give_back();
+        self.far(from, nofar);
     }
 
     /// The table: for every instruction from `base`, how far the code of the block that

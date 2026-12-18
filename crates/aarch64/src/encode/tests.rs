@@ -29,6 +29,10 @@ fn templates_decode_as_what_they_are() {
     assert_eq!((i.op, i.rd, i.rn, i.rm, i.mode, i.shift, i.amount), (Op::Add, 1, SP, 3, Mode::Extended, 6, 2));
     let i = dec(asm::sub_ext(16, asm::SP, 16, 3, 0));
     assert_eq!((i.op, i.rd, i.rn, i.rm, i.mode, i.shift), (Op::Sub, 16, SP, 16, Mode::Extended, 3));
+    let i = dec(asm::sub_shift(16, 16, 17, 1, 16));
+    assert_eq!((i.op, i.rd, i.rn, i.rm, i.mode, i.shift, i.amount, i.sf), (Op::Sub, 16, 16, 17, Mode::Shifted, 1, 16, true));
+    let i = dec(asm::bic_shift(16, 17, 16, 2, 63));
+    assert_eq!((i.op, i.rd, i.rn, i.rm, i.mode, i.shift, i.amount, i.sf), (Op::Bic, 16, 17, 16, Mode::Shifted, 2, 63, true));
     let i = dec(asm::eor_reg(1, 2, 3));
     assert_eq!((i.op, i.rd, i.rn, i.rm), (Op::Eor, 1, 2, 3));
     let i = dec(asm::and_reg(1, 2, 3));
@@ -51,6 +55,8 @@ fn templates_decode_as_what_they_are() {
     assert_eq!((i.op, i.rd, i.rn, i.imm, i.size), (Op::LdrV, 31, 2, 4080, 4));
     let i = dec(asm::str_q(0, 2, 16));
     assert_eq!((i.op, i.rd, i.rn, i.imm, i.size), (Op::StrV, 0, 2, 16, 4));
+    let i = dec(asm::ldr_index(16, 17, 16));
+    assert_eq!((i.op, i.rd, i.rn, i.rm, i.mode, i.size, i.amount, i.sf), (Op::Ldr, 16, 17, 16, Mode::Extended, 3, 3, true));
     let i = dec(asm::ldrsw_index(1, 2, 3));
     assert_eq!((i.op, i.rd, i.rn, i.rm, i.mode, i.size, i.amount, i.sf), (Op::Ldrs, 1, 2, 3, Mode::Extended, 2, 0, true));
     let i = dec(asm::stp(Index::Pre, 30, 5, asm::SP, -16));
