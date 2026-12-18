@@ -119,6 +119,7 @@ impl DiskModuleCache {
     #[must_use]
     pub(crate) fn load_a64_native(&self, content_sha256: [u8; 32]) -> Option<A64NativeInfo> {
         aarch64_report::load_sidecar(&self.entry_path(content_sha256))
+            .map(|info| info.with_current_host_reason(crate::aarch64::a64_host_reason()))
     }
 
     /// Stores the AArch64 native-code report sidecar alongside `content_sha256`'s `.cwasm`.

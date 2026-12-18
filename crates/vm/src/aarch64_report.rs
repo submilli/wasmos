@@ -128,6 +128,19 @@ impl A64NativeInfo {
         }
     }
 
+    /// Updates a host-level reason to match the current process's [`A64HostReason`].
+    ///
+    /// On a non-arm64 host, a cached compiled `.cwasm` is identical whether `WASMOS_A64_NATIVE=0`
+    /// was set or not, so a warm disk-cache hit reports the current process's host reason rather
+    /// than whichever host reason was active when the cache entry was written.
+    #[must_use]
+    pub const fn with_current_host_reason(mut self, host_reason: Option<A64HostReason>) -> Self {
+        if let (Some(A64CompiledReason::Host(_)), Some(current)) = (self.reason, host_reason) {
+            self.reason = Some(A64CompiledReason::Host(current));
+        }
+        self
+    }
+
     /// Whether the module runs as own code.
     #[must_use]
     pub const fn is_own_code(&self) -> bool {

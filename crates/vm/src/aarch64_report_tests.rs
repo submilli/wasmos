@@ -197,3 +197,31 @@ fn parse_log_target_handles_off_stderr_and_paths() {
         _ => panic!("expected LogTarget::File"),
     }
 }
+
+#[test]
+fn current_host_reason_updates_cached_host_reason_only() {
+    let base = A64NativeInfo {
+        reason: Some(A64CompiledReason::Host(A64HostReason::NotArm64)),
+        functions: 10,
+        compiled_functions: 10,
+        blocks_built: 0,
+        blocks_left: 0,
+        skip_reasons: SkipCounts::default(),
+        framed: 0,
+        borrowing: 0,
+    };
+    let updated = base.with_current_host_reason(Some(A64HostReason::DisabledByEnv));
+    assert_eq!(updated.reason, Some(A64CompiledReason::Host(A64HostReason::DisabledByEnv)));
+
+    let verifier = A64NativeInfo {
+        reason: Some(A64CompiledReason::Translator(NotBuilt::Verifier(Refused {
+            at: 5,
+            why: Why::Access,
+        }))),
+        ..base
+    };
+    assert_eq!(verifier.with_current_host_reason(Some(A64HostReason::DisabledByEnv)), verifier);
+
+    let own = A64NativeInfo { reason: None, ..base };
+    assert_eq!(own.with_current_host_reason(Some(A64HostReason::DisabledByEnv)), own);
+}
