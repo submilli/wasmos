@@ -234,6 +234,131 @@ fn native_code_matches_the_processor() {
     compare_on_the_processor(&cases, HOW);
 }
 
+/// A program that crosses between compiled code and own code millions of times finishes
+/// without growing the host stack (`SUB-2769`): each loop has an `ic ivau` right after its
+/// call into `own`, so the loop's continuation runs as compiled code while `own` runs as
+/// own code. On a 1 MiB host fiber stack, leaking a frame per crossing would hit
+/// `unwind_if_deep` after ~1,000 crossings and spin.
+#[test]
+fn millions_of_crossings_between_compiled_and_own_code_finish() {
+    use wasmos_aarch64::encode::asm::{self, Index};
+    use wasmos_aarch64_aot::native::Host as NativeHost;
+    use wasmos_aarch64_aot::native_code;
+
+    const CODE_ADDR: u64 = 0x41_0000;
+    const ALIGN: u64 = 0x1_0000;
+    const COUNT: u32 = 1_000_000;
+    const IC_IVAU_X22: u32 = 0xd50b_7536;
+    const SVC: u32 = 0xd400_0001;
+    let b = |delta: i32| 0x1400_0000 | ((delta as u32) & 0x03ff_ffff);
+    let bl = |from: usize, to: usize| 0x9400_0000 | (((to as i32 - from as i32) as u32) & 0x03ff_ffff);
+    let cbz = |reg: u32, delta: i32| 0xb400_0000 | (((delta as u32) & 0x0007_ffff) << 5) | reg;
+    let cbnz = |reg: u32, delta: i32| 0xb500_0000 | (((delta as u32) & 0x0007_ffff) << 5) | reg;
+
+    let mut words: Vec<u32> = Vec::new();
+    // `own(x0) -> x0 + 1`: pure own code.
+    let own = words.len();
+    words.extend([asm::add_imm(0, 0, 1, false), asm::RET]);
+
+    // `each_direct(n)` and `each_indirect(n, fn)`: compiled because `ic ivau` starts the
+    // return block right after `bl` / `blr`.
+    let emit_loop = |words: &mut Vec<u32>, indirect: bool| -> usize {
+        let start = words.len();
+        words.extend([
+            asm::stp(Index::Pre, 29, 30, 31, -48),
+            asm::stp(Index::Offset, 19, 20, 31, 16),
+            asm::stp(Index::Offset, 21, 22, 31, 32),
+            asm::mov_reg(19, 0),
+            asm::mov_reg(20, 31),
+            asm::mov_reg(21, 1),
+            asm::add_imm(22, 31, 0, false),
+        ]);
+        let head = words.len();
+        words.extend([cbz(19, 7), asm::mov_reg(0, 20)]);
+        if indirect {
+            words.push(asm::blr(21));
+        } else {
+            let at = words.len();
+            words.push(bl(at, own));
+        }
+        words.extend([IC_IVAU_X22, asm::mov_reg(20, 0), asm::sub_imm(19, 19, 1, false)]);
+        let back = words.len();
+        words.push(b(head as i32 - back as i32));
+        words.extend([
+            asm::mov_reg(0, 20),
+            asm::ldp(Index::Offset, 21, 22, 31, 32),
+            asm::ldp(Index::Offset, 19, 20, 31, 16),
+            asm::ldp(Index::Post, 29, 30, 31, 48),
+            asm::RET,
+        ]);
+        start
+    };
+    let each_direct = emit_loop(&mut words, false);
+    let each_indirect = emit_loop(&mut words, true);
+
+    let entry_word = words.len();
+    words.extend([
+        asm::movz(19, (COUNT & 0xffff) as u16, 0),
+        asm::movk(19, (COUNT >> 16) as u16, 1),
+        asm::mov_reg(0, 19),
+    ]);
+    let at = words.len();
+    words.push(bl(at, each_direct));
+    words.extend([
+        asm::sub_reg(0, 0, 19),
+        cbnz(0, 10),
+        asm::mov_reg(0, 19),
+        asm::movz(1, (CODE_ADDR & 0xffff) as u16, 0),
+        asm::movk(1, ((CODE_ADDR >> 16) & 0xffff) as u16, 1),
+    ]);
+    let at = words.len();
+    words.push(bl(at, each_indirect));
+    words.extend([
+        asm::sub_reg(0, 0, 19),
+        cbnz(0, 4),
+        asm::movz(0, 0, 0),
+        asm::movz(8, 94, 0),
+        SVC,
+        asm::movz(0, 1, 0),
+        asm::movz(8, 94, 0),
+        SVC,
+    ]);
+
+    let entry = CODE_ADDR + 4 * entry_word as u64;
+    let code_len = 4 * words.len() as u64;
+    let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+    elf.resize(16, 0);
+    elf.extend(2_u16.to_le_bytes()); // ET_EXEC
+    elf.extend(183_u16.to_le_bytes()); // EM_AARCH64
+    elf.extend(1_u32.to_le_bytes());
+    elf.extend(entry.to_le_bytes());
+    elf.extend(64_u64.to_le_bytes()); // e_phoff
+    elf.extend(0_u64.to_le_bytes());
+    elf.extend(0_u32.to_le_bytes());
+    for value in [64_u16, 56, 1, 0, 0, 0] {
+        elf.extend(value.to_le_bytes());
+    }
+    elf.extend(1_u32.to_le_bytes()); // PT_LOAD
+    elf.extend(5_u32.to_le_bytes()); // PF_R | PF_X
+    for value in [ALIGN, CODE_ADDR, CODE_ADDR, code_len, code_len, ALIGN] {
+        elf.extend(value.to_le_bytes());
+    }
+    elf.resize(ALIGN as usize, 0);
+    elf.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+
+    // Confirm the binary really mixes own code (`own`) and skipped/compiled blocks.
+    let built = native_code(&elf, NativeHost { address_bits: 38 }).unwrap_or_else(|e| panic!("native_code: {e}"));
+    assert!(built.is_built(), "expected own code to be built");
+    assert!(built.stats.skipped >= 2 && built.stats.blocks > built.stats.skipped, "{:?}", built.stats);
+
+    ask();
+    let config = HostConfig { fiber_stack_size: 1 << 20, ..HostConfig::default() };
+    let host = Arc::new(Host::new(config).unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let cfg = OsConfig { memory_max: 64 << 20, ..wasm_config(&elf, &["/bin/cross"], &[], b"") };
+    let out = run_os_blocking(&host, cfg).unwrap_or_else(|e| panic!("run: {e:?}"));
+    assert_eq!(out.exit_code, 0, "stderr: {}, crashes: {:#?}", String::from_utf8_lossy(&out.stderr), out.crashes);
+}
+
 /// Every vector. `A64_DIFF_PART=n/m` runs the `n`th of `m` parts.
 #[test]
 #[ignore = "about 170,000 vectors; run in release (CI, on the arm64 hosts)"]

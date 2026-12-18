@@ -37,12 +37,16 @@ pub(crate) fn body(
         // The code finds its table from the page it is in.
         Role::Callee(Callee::Code) => (&native.blob, Some(CODE_ALIGNMENT)),
         // Without code of the program there is nothing to move the registers for.
-        Role::Enter if !native.is_built() => {
+        Role::Enter | Role::Run if !native.is_built() => {
             made = thunk::enter_compiled();
             (&made, None)
         }
         Role::Enter => {
             made = thunk::enter(&native.regs, &vm(cx, code_directory)?, native.host).ok_or_else(too_large)?;
+            (&made, None)
+        }
+        Role::Run => {
+            made = thunk::run(&native.regs, &vm(cx, code_directory)?, native.host).ok_or_else(too_large)?;
             (&made, None)
         }
         Role::Callee(Callee::Thunk(helper) | Callee::Compiled(helper)) => {

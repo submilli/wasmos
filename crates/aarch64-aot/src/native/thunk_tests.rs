@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use wasmos_aarch64::encode::asm;
 use wasmos_aarch64::{step, Bus, BusFault, Cpu};
 
-use super::{enter, helper, Vm, DEFAULT_NAN, FRAME, HEADROOM, RESERVE};
+use super::{enter, helper, run as run_thunk, Vm, DEFAULT_NAN, FRAME, HEADROOM, RESERVE};
 use crate::decode::{Reg, SP};
 use crate::lower::Layout;
 use crate::native::buffer::{Blob, Callee, Helper, Trap};
@@ -259,7 +259,7 @@ pub(super) fn host() -> Cpu {
 #[test]
 fn entering_loads_the_registers_and_leaving_stores_them() {
     let (regs, vm) = (regs(), vm());
-    let blob = enter(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
+    let blob = run_thunk(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
     let (mut cpu, mut memory) = (host(), engine(&vm));
     let (before, after) = (Thread(1), Thread(2));
     before.to_globals(&vm, &mut memory);
@@ -303,7 +303,7 @@ fn entering_loads_the_registers_and_leaving_stores_them() {
 #[test]
 fn going_on_reads_the_deadline_again_and_unwound_ends_it() {
     let (regs, vm) = (regs(), vm());
-    let blob = enter(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
+    let blob = run_thunk(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
     let (mut cpu, mut memory) = (host(), engine(&vm));
     let thread = Thread(3);
     thread.to_globals(&vm, &mut memory);
@@ -341,7 +341,7 @@ pub(super) fn after_the_call(blob: &Blob) -> u64 {
 #[test]
 fn the_code_drops_its_records_and_goes_on_from_the_thunk() {
     let (regs, vm) = (regs(), vm());
-    let blob = enter(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
+    let blob = run_thunk(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
     let (mut cpu, mut memory) = (host(), engine(&vm));
     let (before, after) = (Thread(5), Thread(6));
     before.to_globals(&vm, &mut memory);

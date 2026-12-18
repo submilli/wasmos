@@ -257,15 +257,14 @@ pub fn enter_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
     cx.builder.switch_to_block(step);
     // Native code checks for preemption and signals where it can go round without end,
     // and coming back here is one such way that it does not see.
-    let pc = match layout.native {
+    let results = match layout.native {
         Some(native) => {
             let polled = cx.call(native.compiled(crate::native::Helper::Poll), &[pc])?;
             let Some(&pc) = polled.as_ref().and_then(|results| results.first()) else { return Ok(()) };
-            pc
+            cx.call(native.run(), &[pc])?
         }
-        None => pc,
+        None => indirect::call_at(cx, layout, None, pc)?,
     };
-    let results = indirect::call_at(cx, layout, None, pc)?;
     if let Some(&next) = results.as_ref().and_then(|results| results.first()) {
         cx.builder.def_var(pc_var, next);
         cx.builder.ins().jump(body, &[]);

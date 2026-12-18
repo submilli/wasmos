@@ -15,8 +15,12 @@ pub struct Funcs {
 /// What one of them is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// `thunk::enter`: what compiled code calls to run guest code at an address.
+    /// `thunk::enter`: what compiled guest code calls to run native code at an address and
+    /// receive the address it returns to.
     Enter,
+    /// `thunk::run`: what `__a64_enter` calls at the top of a thread, going on at each
+    /// address the code returns until `UNWOUND` or the engine's deadline (`thunk::go_on`).
+    Run,
     Callee(Callee),
 }
 
@@ -26,6 +30,7 @@ const NAME: &str = "__a64_native";
 const HELPERS: [Helper; 5] = [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Trap, Helper::Syscall];
 const ROLES: [Role; Funcs::COUNT as usize] = [
     Role::Enter,
+    Role::Run,
     Role::Callee(Callee::Code),
     Role::Callee(Callee::Thunk(Helper::Fallback)),
     Role::Callee(Callee::Thunk(Helper::Poll)),
@@ -52,6 +57,12 @@ impl Role {
         name.strip_prefix(NAME)?.parse::<usize>().ok().and_then(Funcs::role)
     }
 
+    /// Whether this function is one of the entry thunks (`thunk::enter` or `thunk::run`).
+    #[must_use]
+    pub fn is_entry(self) -> bool {
+        matches!(self, Self::Enter | Self::Run)
+    }
+
     /// Whether a frame of the function is one of the code's, which has records below its
     /// frame pointer (`frames`): the code itself, and the thunks it calls.
     #[must_use]
@@ -61,7 +72,7 @@ impl Role {
 }
 
 impl Funcs {
-    pub const COUNT: u32 = 2 + 2 * HELPERS.len() as u32;
+    pub const COUNT: u32 = 3 + 2 * HELPERS.len() as u32;
 
     /// The role of the `ordinal`-th.
     #[must_use]
@@ -75,10 +86,16 @@ impl Funcs {
         ROLES.iter().position(|&other| other == role).unwrap_or(0) as u32
     }
 
-    /// Function index of the one compiled code calls with an address.
+    /// Function index of the one compiled guest code calls with an address.
     #[must_use]
     pub fn enter(self) -> u32 {
         self.first
+    }
+
+    /// Function index of the one `__a64_enter` calls at the top of a thread.
+    #[must_use]
+    pub fn run(self) -> u32 {
+        self.first.saturating_add(Self::ordinal(Role::Run))
     }
 
     /// Function index of the code.

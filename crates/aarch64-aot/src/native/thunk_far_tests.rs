@@ -2,9 +2,11 @@
 //! register file, and the code directory they tell the code where to find.
 #![allow(clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
-use super::tests::{engine, global, host, regs, run, slot_at, End, Memory, Thread, HOST, STACK, VMCTX};
-use super::FRAME;
-use super::{enter, helper, Table, Vm};
+use wasmos_aarch64::encode::asm;
+use wasmos_aarch64::step;
+
+use super::tests::{after_the_call, engine, global, host, regs, run, slot_at, vm, End, Memory, Thread, HOST, LIMIT, STACK, VMCTX};
+use super::{enter, helper, Table, Vm, FRAME, RESERVE};
 use crate::lower::Layout;
 use crate::native::buffer::{Callee, Helper};
 use crate::native::slot;
@@ -51,17 +53,19 @@ fn an_objects_thunk_enters_with_the_executables_registers_and_the_directory() {
         cpu.set_x(2, VMCTX);
         cpu.set_x(4, 0x40_1000);
         let frame = STACK - 16;
+        let mut calls = 0;
         let end = run(&blob, &mut cpu, &mut memory, |callee, cpu, memory| {
+            calls += 1;
             assert_eq!(callee, Callee::Code);
             assert_eq!(cpu.x(SP_REG), frame - u64::from(FRAME));
             before.assert_in_code(&regs, frame, cpu, memory);
             assert_eq!(memory.read(slot_at(frame, slot::CODE_DIRECTORY)), SLOTS);
             assert_eq!(memory.read(slot_at(frame, slot::CODE_DIRECTORY_LAST)), 3);
             after.to_code(&regs, frame, cpu, memory);
-            cpu.set_x(regs.t0, crate::lower::UNWOUND);
+            cpu.set_x(regs.t0, 0x40_2000);
             true
         });
-        assert_eq!(end, End::Returned, "{imported}");
+        assert_eq!((end, calls, cpu.x(2)), (End::Returned, 1, 0x40_2000), "{imported}");
         after.assert_in_globals(&vm, &memory);
     }
 }
@@ -92,6 +96,40 @@ fn a_helper_tells_the_code_where_the_directory_is_now() {
     // No slot at all: the last is past every index.
     assert_eq!(memory.read(slot_at(frame, slot::CODE_DIRECTORY)), SLOTS + 0x1000);
     assert_eq!(memory.read(slot_at(frame, slot::CODE_DIRECTORY_LAST)), u64::MAX);
+}
+
+/// `enter` is called by compiled guest code: it returns the address the code gives back
+/// directly (even before the deadline, and even after `Shared::reset` drops records) so
+/// that the compiled caller can resume or unwind instead of stacking nested frames.
+#[test]
+fn enter_returns_to_compiled_caller_without_looping_even_after_reset() {
+    let (regs, vm) = (regs(), vm());
+    let blob = enter(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
+    let (mut cpu, mut memory) = (host(), engine(&vm));
+    let (before, after) = (Thread(11), Thread(12));
+    before.to_globals(&vm, &mut memory);
+    cpu.set_x(2, VMCTX);
+    cpu.set_x(4, 0x40_1000);
+    let frame = STACK - 16;
+    let mut calls = 0;
+    let end = run(&blob, &mut cpu, &mut memory, |callee, cpu, memory| {
+        calls += 1;
+        assert_eq!(callee, Callee::Code);
+        assert_eq!(memory.read(slot_at(frame, slot::RETURN)), after_the_call(&blob));
+        cpu.set_x(SP_REG, LIMIT + u64::from(RESERVE) - 16);
+        cpu.set_x(30, 0x1234);
+        after.to_code(&regs, frame, cpu, memory);
+        cpu.set_x(regs.t0, 0x40_2000);
+        for word in [asm::sub_imm(asm::SP, 29, slot::FRAME, false), asm::ldur(30, 29, slot::offset(slot::RETURN)), asm::RET] {
+            step(cpu, memory, word).unwrap_or_else(|event| panic!("{event:?}"));
+        }
+        assert_eq!(cpu.pc(), after_the_call(&blob));
+        cpu.set_pc(cpu.pc() - 4);
+        true
+    });
+    assert_eq!((end, calls), (End::Returned, 1));
+    after.assert_in_globals(&vm, &memory);
+    assert_eq!((cpu.x(2), cpu.x(SP_REG), cpu.x(29)), (0x40_2000, STACK, 0xaaaa_0000 + 29));
 }
 
 const SP_REG: u8 = crate::decode::SP;

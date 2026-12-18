@@ -131,7 +131,7 @@ pub(crate) fn shown(frames: &[FrameInfo]) -> Vec<Shown<'_>> {
         let Some(table) = tables.iter().find(|table| Module::same(&table.module, module)) else { continue };
         let code = role == Role::Callee(Callee::Code);
         let mut here = None;
-        if code || role == Role::Enter {
+        if code || role.is_entry() {
             let guest = frame.module_offset().filter(|_| code).and_then(|offset| table.at(offset)).cloned();
             here = guest.as_ref().map(|guest| guest.index);
             out.push(Shown { info: Info::Engine(frame), guest });

@@ -4,19 +4,22 @@
 //! them in the module's globals. A thunk is where they change places:
 //!
 //! - [`enter`] is a function of the module like any other, `(address) -> address`: it
-//!   loads the registers, runs the guest's code from the address, and stores them. When
-//!   the code gives back an address to go on at (a goroutine switch, `longjmp`), it runs
-//!   the code from there itself, until the engine's deadline comes (`Thunk::go_on`). The
-//!   code also comes back there when its records have used up the host stack it was given:
-//!   it drops them all and goes on from here (`slot::RETURN`).
+//!   loads the registers, runs the guest's code from the address, stores them, and returns
+//!   the address the code gave back to its caller (a compiled guest function waiting for
+//!   its call to return, or unwinding on another address).
+//! - [`run`] is the same for the loop at the top of a thread (`__a64_enter`), where no
+//!   guest frame waits below it: when the code gives back an address to go on at (a
+//!   goroutine switch, `longjmp`, or dropping records when they reach their limit via
+//!   `slot::RETURN`), it runs the code from there itself until `UNWOUND` or the engine's
+//!   deadline (`Thunk::go_on`).
 //! - [`helper`] is what the guest's code calls for something only compiled code does. It
 //!   stores the registers, calls the function, and loads them again: whatever the function
 //!   did to the thread (a system call, a signal's frame) is what the code goes on with.
 //!
-//! [`enter`] also makes the frame the guest's code runs in (`slot`), and both keep the
-//! host's frame pointer on it, so that the engine walks the stack past the guest's code.
-//! While the guest's code runs, `FPCR` holds what the model of floating point assumes
-//! (`wasmos_aarch64::fp`): default NaNs and nothing else.
+//! [`enter`] and [`run`] also make the frame the guest's code runs in (`slot`), and all
+//! three keep the host's frame pointer on it, so that the engine walks the stack past the
+//! guest's code. While the guest's code runs, `FPCR` holds what the model of floating point
+//! assumes (`wasmos_aarch64::fp`): default NaNs and nothing else.
 
 use wasmos_aarch64::decode::sysreg::SysReg;
 use wasmos_aarch64::encode::{asm, mov_imm};
@@ -303,9 +306,22 @@ fn pages(bytes: u32) -> Option<u16> {
     u16::try_from(bytes >> 12).ok().filter(|&pages| pages < 0x1000 && bytes.trailing_zeros() >= 12)
 }
 
-/// The function that runs the guest's code from an address until it returns one.
+/// The function compiled guest code calls to run native code from an address and return
+/// the address it gives back.
 #[must_use]
 pub fn enter(regs: &Regs, vm: &Vm, host: Host) -> Option<Blob> {
+    entry(regs, vm, host, false)
+}
+
+/// The function `__a64_enter` calls at the top of a thread: like [`enter`], except when
+/// the code returns an address to go on at, it runs the code from there itself until
+/// `UNWOUND` or the engine's deadline (`Thunk::go_on`).
+#[must_use]
+pub fn run(regs: &Regs, vm: &Vm, host: Host) -> Option<Blob> {
+    entry(regs, vm, host, true)
+}
+
+fn entry(regs: &Regs, vm: &Vm, host: Host, loop_back: bool) -> Option<Blob> {
     let mut thunk = Thunk::new(regs, vm, host);
     let [limit, store, other] = SCRATCH;
     let (overflow, compiled) = (thunk.code.label(), thunk.code.label());
@@ -358,7 +374,9 @@ pub fn enter(regs: &Regs, vm: &Vm, host: Host) -> Option<Blob> {
     thunk.code.bind(again);
     thunk.code.call(Callee::Code);
     thunk.code.bind(back);
-    thunk.go_on(again)?;
+    if loop_back {
+        thunk.go_on(again)?;
+    }
     thunk.slot_store(regs.t0, slot::ARG);
     thunk.store_registers()?;
 
