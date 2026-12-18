@@ -54,11 +54,18 @@ fn not_loadable(what: &str) -> VmError {
 
 /// The module of an object of `arch` whose address 0 is loaded at `base`, and what its
 /// `bias` global is to hold: nothing, for one built for that address.
-fn object_module(os: &Os, arch: ElfArch, bytes: &[u8], layout: &ElfLayout, base: u64) -> VmResult<(Module, u64)> {
+fn object_module(
+    os: &Os,
+    arch: ElfArch,
+    bytes: &[u8],
+    layout: &ElfLayout,
+    base: u64,
+    path: &str,
+) -> VmResult<(Module, u64)> {
     if arch.objects_at_address() {
-        return Ok((os.host.compile_object_cached(bytes, Some(base))?, 0));
+        return Ok((os.host.compile_object_cached(bytes, Some(base), Some(path))?, 0));
     }
-    Ok((os.host.compile_object_cached(bytes, None)?, layout.bias(base)))
+    Ok((os.host.compile_object_cached(bytes, None, Some(path))?, layout.bias(base)))
 }
 
 /// The code ranges of `layout` for a file whose address 0 is loaded at `base`.
@@ -159,7 +166,7 @@ impl Interp {
         let mut described = vec![(AT_PAGESZ, SMALL_PAGE_SIZE)];
         if let Some(linker) = interp.linker {
             linker.write(store, memory, base)?;
-            let (module, bias) = object_module(os, interp.arch, &linker.bytes, &linker.layout, base)?;
+            let (module, bias) = object_module(os, interp.arch, &linker.bytes, &linker.layout, base, &linker.path)?;
             let code = code_at(&linker.layout, base);
             linked.bind(os.linker(), store, memory, BoundObject { path: linker.path, module, bias, code }).await?;
             linked.set_pc(store, base.wrapping_add(linker.layout.entry))?;
@@ -213,7 +220,7 @@ pub(crate) async fn map_code(
     let Ok(layout) = arch.layout(&bytes, true) else { return Ok(()) };
     let Some(base) = layout.load_base(addr, offset) else { return Ok(()) };
     let bound = async {
-        let (module, bias) = object_module(os, arch, &bytes, &layout, base)?;
+        let (module, bias) = object_module(os, arch, &bytes, &layout, base, &path)?;
         let ProcessVm { store, memory, elf, .. } = proc_vm;
         let Some(linked) = elf.as_mut() else { return Ok(()) };
         if linked.has(&module, bias) {

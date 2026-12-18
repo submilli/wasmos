@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime};
 
 use wasmtime::{Engine, Module};
 
+use crate::aarch64_report::{self, A64NativeInfo};
 use crate::disk_cache::prepare_disk_cache_dir;
 use crate::error::KernelBug;
 
@@ -108,9 +109,22 @@ impl DiskModuleCache {
             }
             Err(_) => {
                 let _ = fs::remove_file(&path);
+                aarch64_report::remove_sidecar(&path);
                 None
             }
         }
+    }
+
+    /// Loads the cached AArch64 native-code report sidecar for `content_sha256`, if present.
+    #[must_use]
+    pub(crate) fn load_a64_native(&self, content_sha256: [u8; 32]) -> Option<A64NativeInfo> {
+        aarch64_report::load_sidecar(&self.entry_path(content_sha256))
+    }
+
+    /// Stores the AArch64 native-code report sidecar alongside `content_sha256`'s `.cwasm`.
+    pub(crate) fn store_a64_native(&self, content_sha256: [u8; 32], info: &A64NativeInfo) {
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        aarch64_report::store_sidecar(&self.entry_path(content_sha256), info, seq);
     }
 
     pub(crate) fn record_miss(&self) {
@@ -186,6 +200,7 @@ impl DiskModuleCache {
                 continue;
             }
             if fs::remove_file(&path).is_ok() {
+                aarch64_report::remove_sidecar(&path);
                 total_bytes = total_bytes.saturating_sub(size);
             }
         }

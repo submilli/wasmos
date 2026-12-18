@@ -10,8 +10,8 @@
 use std::path::PathBuf;
 
 use wasmos_aarch64_aot::native::verify::{verify, Owned, Why};
-use wasmos_aarch64_aot::native::{Host, Native, Trap};
-use wasmos_aarch64_aot::native_code;
+use wasmos_aarch64_aot::native::{Host, Native, NotBuilt, Skip, Trap};
+use wasmos_aarch64_aot::{native_code, native_report};
 
 const FIXTURES: [&str; 12] =
     ["crash", "exceptions", "goruntime", "process", "records", "signals", "simd", "tables", "tablesfar", "threads", "torture", "traps"];
@@ -73,6 +73,7 @@ fn the_code_is_for_one_size_of_address_space() {
     for bits in [0, 16, 48, 64] {
         let none = build(bits);
         assert_eq!(none.stats.functions, 0, "{bits} bits");
+        assert_eq!(none.not_built(), Some(NotBuilt::AddressSpace { bits }), "{bits} bits");
         assert!((0..121).all(|function| none.runs_compiled(function)), "{bits} bits");
     }
 }
@@ -227,4 +228,79 @@ fn a_dynamically_linked_program_and_its_objects_are_built() {
     // Without an address, an object is compiled.
     let translation = translate_object_with(&fixture("dyn/libgreet"), Options::default(), at).unwrap_or_else(|e| panic!("{e}"));
     assert!(!has_native(&translation.envelope));
+}
+
+/// Real benchmark programs (`tests/bench/aarch64/`) must build own code and pass the verifier
+/// on every host (`SUB-2739`).
+#[test]
+fn the_benchmark_programs_become_code_that_is_accepted() {
+    let bench_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/bench/aarch64");
+    for name in ["bench", "bench-novec", "extra", "jit"] {
+        let path = bench_dir.join(format!("{name}.elf"));
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let native = native_code(&bytes, HOST).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(native.is_built(), "{name}: own code not built: {:?}", native.not_built());
+        let stats = native.stats;
+        assert!(stats.functions > 0, "{name}: no functions");
+        assert!(stats.skipped * 100 < stats.blocks, "{name}: too many skipped blocks: {stats:?}");
+        let counted: u32 = stats.skip_reasons.iter().map(|(_, count)| count).sum();
+        assert_eq!(counted, stats.skipped, "{name}: skip_reasons mismatch: {stats:?}");
+        assert_eq!(verify(&native.blob, owned(&native), HOST), Ok(()), "{name}");
+    }
+}
+
+/// A static executable with two executable segments at `at1` and `at2`.
+fn two_segment_executable(at1: u64, at2: u64) -> Vec<u8> {
+    const HEADERS: u64 = 64 + 56 * 2;
+    let code = [0xd65f_03c0_u32]; // ret
+    let seg_off = 0x1000_u64;
+    let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for half in [2_u16, 183] {
+        elf.extend(half.to_le_bytes());
+    }
+    elf.extend(1_u32.to_le_bytes());
+    for word in [at1, 64, 0] {
+        elf.extend(word.to_le_bytes());
+    }
+    elf.extend(0_u32.to_le_bytes());
+    for half in [64_u16, 56, 2, 64, 0, 0] {
+        elf.extend(half.to_le_bytes());
+    }
+    for at in [at1, at2] {
+        for word in [1_u32, 5] {
+            elf.extend(word.to_le_bytes());
+        }
+        for word in [seg_off, at, at, 4, 4, 0x1_0000] {
+            elf.extend(word.to_le_bytes());
+        }
+    }
+    assert_eq!(elf.len() as u64, HEADERS);
+    elf.resize(seg_off as usize, 0);
+    elf.extend(code[0].to_le_bytes());
+    elf
+}
+
+/// When own code cannot be built, `Native::not_built` and `NativeReport` name the reason,
+/// and per-reason `SkipCounts` track why individual blocks are left to compiled code.
+#[test]
+fn not_built_and_skip_reasons_are_reported() {
+    // Code span > 256 MiB -> `SpanTooLarge`.
+    let far = two_segment_executable(0x40_0000, 0x40_0000 + (300 << 20));
+    let report = native_report(&far, HOST).unwrap_or_else(|e| panic!("far: {e}"));
+    assert!(!report.is_built());
+    assert!(matches!(report.not_built(), Some(NotBuilt::SpanTooLarge { .. })), "{report:?}");
+    assert_eq!(report.compiled_functions, report.functions);
+
+    // Code extending past a 32-bit address space (with a small span) -> `OutsideAddressSpace`.
+    let high = two_segment_executable(1_u64 << 32, (1_u64 << 32) + 0x1_0000);
+    let report = native_report(&high, Host { address_bits: 32 }).unwrap_or_else(|e| panic!("high: {e}"));
+    assert!(matches!(report.not_built(), Some(NotBuilt::OutsideAddressSpace { .. })), "{report:?}");
+
+    // A block containing `ic ivau x0` (`0xd50b_7520`) is left with `Skip::IcIvau`.
+    let ic_ivau = executable(&[0xd50b_7520, 0xd65f_03c0]);
+    let report = native_report(&ic_ivau, HOST).unwrap_or_else(|e| panic!("ic_ivau: {e}"));
+    assert!(report.is_built(), "{report:?}");
+    assert_eq!(report.blocks_left, 1, "{report:?}");
+    assert_eq!(report.skip_reasons.get(Skip::IcIvau), 1, "{report:?}");
+    assert_eq!(report.compiled_functions, 1, "{report:?}");
 }

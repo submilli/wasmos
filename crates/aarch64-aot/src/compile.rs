@@ -8,7 +8,7 @@ use wasmtime_internal_cranelift::{ForeignCode, ForeignCx, ForeignFunctionSource,
 use crate::elf::{Image, Kind};
 use crate::envelope::{self, RESUME_DEFINED_FUNC, SYNTHETIC_FUNCS};
 use crate::lower::{self, Layout};
-use crate::native::{self, Callee, Funcs, Helper, Native, Role};
+use crate::native::{self, Callee, Funcs, Helper, Native, NativeOutcome, NativeReport, Role, SkipCounts};
 use crate::program::Program;
 use crate::tables::Tables;
 use crate::Error;
@@ -26,6 +26,27 @@ pub struct Translation {
     /// What `CodeBuilder::compile_module_with_foreign_code` takes: the body of each function
     /// of `envelope`, as Cranelift IR.
     pub code: Box<dyn std::any::Any + Send + Sync>,
+    /// Handle to the lazy code source so callers can inspect the native build outcome after
+    /// compilation completes (`docs/arch.md` §8.17).
+    state: Arc<GuestCode>,
+}
+
+impl Translation {
+    /// Returns the native own-code build status and counts for this translation.
+    ///
+    /// Call after `CodeBuilder::compile_module_with_foreign_code(&*translation.code)` finishes:
+    /// own code is built lazily when the engine first asks for a function.
+    #[must_use]
+    pub fn native_report(&self) -> NativeReport {
+        self.state.report()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeRequest {
+    Requested,
+    Disabled,
+    ObjectWithoutAddress,
 }
 
 /// Supplies each function body of a translated module as Cranelift IR.
@@ -33,6 +54,7 @@ struct GuestCode {
     program: Program,
     layout: Layout,
     segments: Vec<(u64, u32)>,
+    request: NativeRequest,
     /// The guest's code as machine code, in a module that has it (`native`): built when the
     /// engine first asks for one of its functions, for the memory layout the engine has.
     native: OnceLock<Native>,
@@ -100,6 +122,29 @@ impl GuestCode {
         match self.native.get() {
             Some(native) if !native.is_built() => self.plain.get_or_init(|| Layout { native: None, ..self.layout.clone() }),
             _ => &self.layout,
+        }
+    }
+
+    /// What happened to native own-code generation for this module.
+    fn report(&self) -> NativeReport {
+        let total_functions = u32::try_from(self.program.functions.len()).unwrap_or(u32::MAX);
+        if let Some(native) = self.native.get() {
+            return native.report(total_functions);
+        }
+        let outcome = match self.request {
+            NativeRequest::Requested => NativeOutcome::NotAttempted,
+            NativeRequest::Disabled => NativeOutcome::Disabled,
+            NativeRequest::ObjectWithoutAddress => NativeOutcome::ObjectWithoutAddress,
+        };
+        NativeReport {
+            outcome,
+            functions: total_functions,
+            compiled_functions: total_functions,
+            blocks_built: 0,
+            blocks_left: 0,
+            skip_reasons: SkipCounts::default(),
+            framed: 0,
+            borrowing: 0,
         }
     }
 
@@ -229,13 +274,44 @@ pub fn native_object_code(elf: &[u8], at: u64, host: native::Host) -> Result<Nat
     Ok(native::build(&program, host))
 }
 
+/// Builds and verifies native own code for the executable `elf` on `host` and returns its
+/// structured report without invoking Wasmtime.
+pub fn native_report(elf: &[u8], host: native::Host) -> Result<NativeReport, Error> {
+    let program = Program::new(Image::parse(elf, Kind::Executable)?)?;
+    let total_functions = u32::try_from(program.functions.len()).unwrap_or(u32::MAX);
+    Ok(native::build(&program, host).report(total_functions))
+}
+
+/// [`native_report`] for a shared object or dynamic linker mapped with its address 0 at `at`.
+pub fn native_object_report(elf: &[u8], at: u64, host: native::Host) -> Result<NativeReport, Error> {
+    let program = Program::new(Image::parse_at(elf, Kind::Object, Some(at))?)?;
+    let total_functions = u32::try_from(program.functions.len()).unwrap_or(u32::MAX);
+    Ok(native::build(&program, host).report(total_functions))
+}
+
 /// `at`: an object's address 0, for one whose code is built for where it is mapped.
 fn translate_as(elf: &[u8], kind: Kind, options: Options, at: Option<u64>) -> Result<Translation, Error> {
     let program = Program::new(Image::parse_at(elf, kind, at)?)?;
     let tables = Tables::plan(&program.image.exec_ranges)?;
     // An object's code is built only for one address.
-    let native = options.native && (kind == Kind::Executable || at.is_some());
+    let request = if !options.native {
+        NativeRequest::Disabled
+    } else if kind == Kind::Object && at.is_none() {
+        NativeRequest::ObjectWithoutAddress
+    } else {
+        NativeRequest::Requested
+    };
+    let native = request == NativeRequest::Requested;
     let envelope = envelope::build(&program, &tables, native);
-    let code = GuestCode { program, layout: envelope.layout, segments: envelope.segments, native: OnceLock::new(), plain: OnceLock::new() };
-    Ok(Translation { envelope: envelope.wasm, code: Box::new(ForeignCode(Arc::new(code))) })
+    let code = Arc::new(GuestCode {
+        program,
+        layout: envelope.layout,
+        segments: envelope.segments,
+        request,
+        native: OnceLock::new(),
+        plain: OnceLock::new(),
+    });
+    let state = Arc::clone(&code);
+    let source: Arc<dyn ForeignFunctionSource> = code;
+    Ok(Translation { envelope: envelope.wasm, code: Box::new(ForeignCode(source)), state })
 }

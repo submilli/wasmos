@@ -518,8 +518,9 @@ impl Os {
     pub(crate) fn compile_cached_arc(
         &self,
         wasm_bytes: &Arc<[u8]>,
+        label: Option<&str>,
     ) -> VmResult<(Module, TargetHeader)> {
-        self.host.compile_cached_arc(wasm_bytes)
+        self.host.compile_cached_arc(wasm_bytes, label)
     }
 
     pub(crate) fn lock_handles(&self) -> MutexGuard<'_, OsVmHandles> {

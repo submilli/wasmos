@@ -359,6 +359,58 @@ fn millions_of_crossings_between_compiled_and_own_code_finish() {
     assert_eq!(out.exit_code, 0, "stderr: {}, crashes: {:#?}", String::from_utf8_lossy(&out.stderr), out.crashes);
 }
 
+/// `Host::inspect_aarch64_native` reports own-code status and counts, and the disk cache
+/// stores a `.a64` metadata sidecar alongside `.cwasm` so warm hits retain the report (`SUB-2739`).
+#[test]
+fn inspect_and_warm_cache_report_own_code_status() {
+    ask();
+    let elf = read("aarch64/torture.elf");
+    let cache_dir = std::env::temp_dir().join(format!("wasmos-a64-sidecar-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    let cfg = HostConfig { cache_dir: Some(&cache_dir), ..HostConfig::default() };
+    let host1 = Host::new(cfg).unwrap_or_else(|e| panic!("host1: {e:?}"));
+    let inspected = host1
+        .inspect_aarch64_native(&elf)
+        .unwrap_or_else(|e| panic!("inspect: {e:?}"))
+        .unwrap_or_else(|| panic!("expected AArch64 native inspection"));
+    assert!(inspected.report.is_built(), "{inspected:?}");
+    assert!(inspected.report.blocks_built > 0, "{inspected:?}");
+    assert_eq!(inspected.mode(), if a64_native() { "own" } else { "compiled" });
+    if a64_native() {
+        assert_eq!(inspected.reason(), None);
+        assert!(inspected.effective_compiled_functions() < inspected.report.functions);
+    } else {
+        assert!(inspected.reason().is_some());
+        assert_eq!(inspected.effective_compiled_functions(), inspected.report.functions);
+    }
+
+    // Cold compile populates both `.cwasm` and `.a64` sidecar on disk.
+    let _ = host1.compile(&elf).unwrap_or_else(|e| panic!("compile1: {e:?}"));
+    assert_eq!(host1.cache_stats(), Some((0, 1)));
+    let mut sidecars = 0_usize;
+    let mut stack = vec![cache_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read_dir: {e}")).flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("a64") {
+                sidecars += 1;
+            }
+        }
+    }
+    assert_eq!(sidecars, 1, "expected one .a64 sidecar file in disk cache");
+
+    // Second Host hits the warm disk cache.
+    let host2 = Host::new(HostConfig { cache_dir: Some(&cache_dir), ..HostConfig::default() })
+        .unwrap_or_else(|e| panic!("host2: {e:?}"));
+    let _ = host2.compile(&elf).unwrap_or_else(|e| panic!("compile2: {e:?}"));
+    assert_eq!(host2.cache_stats(), Some((1, 0)));
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
 /// Every vector. `A64_DIFF_PART=n/m` runs the `n`th of `m` parts.
 #[test]
 #[ignore = "about 170,000 vectors; run in release (CI, on the arm64 hosts)"]

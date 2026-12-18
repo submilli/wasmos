@@ -223,9 +223,17 @@ def build_go(go: str, work: Path) -> Path:
 def measure(bench: Bench, native: dict[str, list[str]], runs: int, has_go: bool) -> None:
     # Fill the disk cache first: with no mode a program prints its usage and exits.
     binaries = ["bench.elf", "bench-novec.elf", "extra.elf", "jit.elf", "bench.wasm", "bench-novec.wasm"]
+    own_log = bench.work / "a64-own.log"
     for binary in binaries + ["gobench"] * has_go:
         run_measured(bench.guest + [f"/bin/{binary}"])
-        bench.in_guest_as_own_code("warm", binary)
+        if host_is_arm64() and not binary.endswith(".wasm"):
+            bench.run("warm", bench.guest + [f"/bin/{binary}"], {OWN_ENV: "1", "WASMOS_A64_NATIVE_LOG": str(own_log)})
+    if host_is_arm64():
+        lines = own_log.read_text(encoding="utf-8").splitlines() if own_log.is_file() else []
+        for binary in ["bench.elf", "bench-novec.elf", "extra.elf", "jit.elf"] + ["gobench"] * has_go:
+            hits = [line for line in lines if f"/bin/{binary}:" in line]
+            if not hits or not all(": own " in line for line in hits):
+                sys.exit(f"expected own code for /bin/{binary} on arm64, got: {hits}")
     bench.in_guest("a64", "bench.elf", "compute")
     for _ in range(runs):
         for mode in ("compute", "calls", "threads"):

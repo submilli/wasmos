@@ -39,7 +39,7 @@ pub use crate::host_config::{
 use crate::host_config::{max_wasm_stack_for_fiber, validate_host_config};
 use crate::host_limits::HostLimits;
 use crate::linker::build_shared_linker;
-use crate::module_cache::{ModuleCache, ModuleCacheStats};
+use crate::module_cache::{CompileCtx, ModuleCache, ModuleCacheStats};
 use crate::os_registry::{OsId, OsInfo, OsRegistry};
 use crate::tier::RegionModules;
 use crate::state::StoreData;
@@ -386,43 +386,46 @@ impl Host {
         self.oses.admitted()
     }
 
+    fn compile_ctx(&self) -> CompileCtx<'_> {
+        CompileCtx {
+            engine: &self.engine,
+            engine_config_hash: self.engine_config_hash,
+            task_size: self.task_size,
+            disk_cache: self.disk_cache.as_ref(),
+        }
+    }
+
     /// Parses `submilli.target`, validates ABI v2 imports, and compiles (or retrieves from the
     /// Host-level LRU / `.cwasm` disk cache) `wasm_bytes`.
     pub fn compile(&self, wasm_bytes: &[u8]) -> Result<(Module, TargetHeader), KernelError> {
-        self.compile_cached(wasm_bytes).map_err(KernelError::from)
+        self.compile_cached(wasm_bytes, None).map_err(KernelError::from)
     }
 
-    pub(crate) fn compile_cached(&self, wasm_bytes: &[u8]) -> VmResult<(Module, TargetHeader)> {
-        self.module_cache.compile_or_get(
-            &self.engine,
-            self.engine_config_hash,
-            self.disk_cache.as_ref(),
-            wasm_bytes,
-        )
+    pub(crate) fn compile_cached(
+        &self,
+        wasm_bytes: &[u8],
+        label: Option<&str>,
+    ) -> VmResult<(Module, TargetHeader)> {
+        self.module_cache.compile_or_get(&self.compile_ctx(), wasm_bytes, label)
     }
 
-    /// A `linux/riscv64` shared object or dynamic linker, compiled once for every program
-    /// that maps it.
-    pub(crate) fn compile_object_cached(&self, elf: &[u8], at: Option<u64>) -> VmResult<Module> {
-        self.module_cache.compile_or_get_object(
-            &self.engine,
-            self.engine_config_hash,
-            self.disk_cache.as_ref(),
-            elf,
-            at,
-        )
+    /// A `linux/aarch64` shared object or dynamic linker, compiled once for every program
+    /// that maps it (or per load address when own code is built).
+    pub(crate) fn compile_object_cached(
+        &self,
+        elf: &[u8],
+        at: Option<u64>,
+        label: Option<&str>,
+    ) -> VmResult<Module> {
+        self.module_cache.compile_or_get_object(&self.compile_ctx(), elf, at, label)
     }
 
     pub(crate) fn compile_cached_arc(
         &self,
         wasm_bytes: &Arc<[u8]>,
+        label: Option<&str>,
     ) -> VmResult<(Module, TargetHeader)> {
-        self.module_cache.compile_or_get_arc(
-            &self.engine,
-            self.engine_config_hash,
-            self.disk_cache.as_ref(),
-            wasm_bytes,
-        )
+        self.module_cache.compile_or_get_arc(&self.compile_ctx(), wasm_bytes, label)
     }
 
     /// Returns `(hits, misses)` for the on-disk compilation cache, if enabled.

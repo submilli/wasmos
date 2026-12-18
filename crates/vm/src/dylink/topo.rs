@@ -391,7 +391,7 @@ pub(super) async fn collect_needed_topological(
         }
         let dep_dylink = parse_dylink0(&dep_vec)
             .map_err(|_| GuestFault::enoexec(format!("Invalid dylink.0 section in {dep_norm}")))?;
-        let (dep_mod, dep_header) = match os.compile_cached_arc(&dep_vec) {
+        let (dep_mod, dep_header) = match os.compile_cached_arc(&dep_vec, Some(&dep_norm)) {
             Ok(v) => v,
             Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
             Err(VmError::OomKill(diag)) => return Err(VmError::OomKill(diag)),

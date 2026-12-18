@@ -9,7 +9,10 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use wasmos_oci::ImageStore;
-use wasmos_vm::{Host, HostConfig, ImageFormat, LoadedModuleForkInfo, OsConfig, ProcessForkInfo};
+use wasmos_vm::{
+    A64NativeInspection, Host, HostConfig, ImageFormat, LoadedModuleForkInfo, OsConfig,
+    ProcessForkInfo,
+};
 
 use crate::args::{resolve_cache_dir, resolve_image_ref};
 use crate::commands::ensure_env_base_image;
@@ -37,6 +40,28 @@ fn module_to_json(m: &LoadedModuleForkInfo) -> Value {
     obj.insert("fork_from_table".to_string(), json!(m.fork_from_table()));
     obj.insert("dylink_table_slots".to_string(), json!(m.dylink_table_slots));
     Value::Object(obj)
+}
+
+pub(crate) fn a64_native_to_json(inspection: &A64NativeInspection) -> Value {
+    let report = inspection.report;
+    let mut skips = Map::new();
+    for (skip, count) in report.skip_reasons.iter() {
+        skips.insert(skip.name().to_string(), json!(count));
+    }
+    json!({
+        "mode": inspection.mode(),
+        "reason": inspection.reason().map(|r| r.to_string()),
+        "built": report.is_built(),
+        "build_reason": report.not_built().map(|r| r.to_string()),
+        "functions": report.functions,
+        "compiled_functions": inspection.effective_compiled_functions(),
+        "own_compiled_functions": report.compiled_functions,
+        "blocks_built": report.blocks_built,
+        "blocks_left": report.blocks_left,
+        "framed_functions": report.framed,
+        "borrowing_loops": report.borrowing,
+        "skip_reasons": skips,
+    })
 }
 
 pub(crate) fn fork_info_to_json(executable: &str, info: &ProcessForkInfo) -> Value {
@@ -72,10 +97,18 @@ pub(crate) async fn inspect_value(
         if ImageFormat::sniff(&bytes).is_some() {
             let label = image.to_string();
             return tokio::task::spawn_blocking(move || -> Result<Value, String> {
-                let info = open_inspect_host()?
+                let host = open_inspect_host()?;
+                let info = host
                     .inspect_binary(&label, &bytes)
                     .map_err(|e| e.to_string())?;
-                Ok(fork_info_to_json(&label, &info))
+                let native = host
+                    .inspect_aarch64_native(&bytes)
+                    .map_err(|e| e.to_string())?;
+                let mut doc = fork_info_to_json(&label, &info);
+                if let (Some(obj), Some(native)) = (doc.as_object_mut(), native) {
+                    obj.insert("aarch64_native".to_string(), a64_native_to_json(&native));
+                }
+                Ok(doc)
             })
             .await
             .map_err(|e| format!("inspect task failed: {e}"))?;
@@ -99,30 +132,35 @@ pub(crate) async fn inspect_value(
         let env_owned = runtime_cfg.env.clone();
         let workdir = runtime_cfg.working_dir.clone();
         let target_exe_cl = target_exe.clone();
-        let inspect_res = tokio::task::spawn_blocking(move || -> Result<ProcessForkInfo, String> {
-            let os = open_inspect_host()?
-                .create_os(OsConfig {
-                    rootfs: base_image,
-                    argv: vec![target_exe_cl],
-                    env: env_owned,
-                    cwd: workdir,
-                    memory_max: INSPECT_MEMORY_LIMIT_BYTES,
-                    ..OsConfig::default()
-                })
-                .map_err(|e| e.to_string())?;
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            rt.block_on(os.inspect()).map_err(|e| e.to_string())
-        })
+        let inspect_res = tokio::task::spawn_blocking(
+            move || -> Result<(ProcessForkInfo, Option<A64NativeInspection>), String> {
+                let os = open_inspect_host()?
+                    .create_os(OsConfig {
+                        rootfs: base_image,
+                        argv: vec![target_exe_cl],
+                        env: env_owned,
+                        cwd: workdir,
+                        memory_max: INSPECT_MEMORY_LIMIT_BYTES,
+                        ..OsConfig::default()
+                    })
+                    .map_err(|e| e.to_string())?;
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(os.inspect_with_native()).map_err(|e| e.to_string())
+            },
+        )
         .await
         .map_err(|e| format!("inspect task failed: {e}"))?;
 
         match inspect_res {
-            Ok(info) => {
+            Ok((info, native)) => {
                 if let Some(obj) = raw_oci_doc.as_object_mut() {
                     obj.insert("fork".to_string(), fork_info_to_json(&target_exe, &info));
+                    if let Some(native) = native {
+                        obj.insert("aarch64_native".to_string(), a64_native_to_json(&native));
+                    }
                 }
             }
             Err(e) if explicit_exe => return Err(e),
@@ -282,6 +320,21 @@ mod tests {
             a64_val.get("class"),
             Some(&json!("fork not reachable from dynamic code"))
         );
+        let a64_native = a64_val
+            .get("aarch64_native")
+            .unwrap_or_else(|| panic!("expected aarch64_native in inspect output"));
+        assert_eq!(a64_native.get("built"), Some(&json!(true)));
+        assert!(
+            a64_native
+                .get("blocks_built")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+        );
+        assert_eq!(
+            a64_native.get("mode"),
+            Some(&json!(if wasmos_vm::a64_native() { "own" } else { "compiled" }))
+        );
         assert_eq!(cmd_inspect(&store, &a64_str, None).await, Ok(0));
 
         let bb_path = fixture_path("dyncall/busybox-v2.wasm");
@@ -290,6 +343,7 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("inspect busybox standalone: {e}"));
         assert_eq!(bb_val.get("format"), Some(&json!("wasm-static")));
+        assert_eq!(bb_val.get("aarch64_native"), None);
         assert_eq!(
             bb_val.get("class"),
             Some(&json!("reachable, not instrumented"))
@@ -316,6 +370,10 @@ mod tests {
         assert_eq!(
             oci_val.get("fork").and_then(|f| f.get("format")),
             Some(&json!("aarch64-elf"))
+        );
+        assert_eq!(
+            oci_val.get("aarch64_native").and_then(|n| n.get("built")),
+            Some(&json!(true))
         );
 
         let _ = fs::remove_dir_all(&store_dir);

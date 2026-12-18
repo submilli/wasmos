@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use wasmos_abi::TargetHeader;
 use wasmtime::{Engine, Module};
 
+use crate::aarch64_report::{self, A64NativeInfo};
 use crate::disk_store::DiskModuleCache;
 use crate::fault::{VmResult, classify_compile_error};
 use crate::loader::{extract_target_header, validate_v2_module};
@@ -75,8 +76,18 @@ impl ModuleCacheKey {
 struct CacheEntry {
     module: Module,
     header: TargetHeader,
+    a64_native: Option<A64NativeInfo>,
     bytes: usize,
     last_used_seq: u64,
+}
+
+type CachedModule = (Module, TargetHeader, Option<A64NativeInfo>);
+
+pub(crate) struct CompileCtx<'a> {
+    pub(crate) engine: &'a Engine,
+    pub(crate) engine_config_hash: [u8; 32],
+    pub(crate) task_size: u64,
+    pub(crate) disk_cache: Option<&'a DiskModuleCache>,
 }
 
 type ArcCacheId = (usize, usize, [u8; 32]);
@@ -132,7 +143,7 @@ impl ModuleCacheInner {
         &mut self,
         arc_id: ArcCacheId,
         wasm_bytes: &Arc<[u8]>,
-    ) -> Option<(Module, TargetHeader)> {
+    ) -> Option<CachedModule> {
         let key = match self.arc_index.get(&arc_id) {
             Some((weak, key))
                 if weak
@@ -160,13 +171,13 @@ impl ModuleCacheInner {
         seq
     }
 
-    fn touch_and_get(&mut self, key: ModuleCacheKey) -> Option<(Module, TargetHeader)> {
+    fn touch_and_get(&mut self, key: ModuleCacheKey) -> Option<CachedModule> {
         let old_seq = self.entries.get(&key)?.last_used_seq;
         self.lru.remove(&old_seq);
         let new_seq = self.alloc_seq();
         let entry = self.entries.get_mut(&key)?;
         entry.last_used_seq = new_seq;
-        let out = (entry.module.clone(), entry.header);
+        let out = (entry.module.clone(), entry.header, entry.a64_native);
         self.lru.insert(new_seq, key);
         Some(out)
     }
@@ -176,6 +187,7 @@ impl ModuleCacheInner {
         key: ModuleCacheKey,
         module: Module,
         header: TargetHeader,
+        a64_native: Option<A64NativeInfo>,
         bytes: usize,
     ) -> Vec<CacheEntry> {
         let mut evicted = Vec::new();
@@ -203,6 +215,7 @@ impl ModuleCacheInner {
             CacheEntry {
                 module,
                 header,
+                a64_native,
                 bytes,
                 last_used_seq: seq,
             },
@@ -285,12 +298,11 @@ impl ModuleCache {
     /// Disk load and compilation run outside the cache lock so concurrent OSes do not block hits.
     pub(crate) fn compile_or_get(
         &self,
-        engine: &Engine,
-        engine_config_hash: [u8; 32],
-        disk_cache: Option<&DiskModuleCache>,
+        ctx: &CompileCtx<'_>,
         wasm_bytes: &[u8],
+        label: Option<&str>,
     ) -> VmResult<(Module, TargetHeader)> {
-        self.compile_or_get_inner(engine, engine_config_hash, disk_cache, wasm_bytes, None, ElfAs::Executable)
+        self.compile_or_get_inner(ctx, wasm_bytes, None, ElfAs::Executable, label)
     }
 
     /// [`Self::compile_or_get`] for a shared object or dynamic linker: one entry per file,
@@ -298,14 +310,13 @@ impl ModuleCache {
     /// address it is mapped at (`ElfArch::objects_at_address`).
     pub(crate) fn compile_or_get_object(
         &self,
-        engine: &Engine,
-        engine_config_hash: [u8; 32],
-        disk_cache: Option<&DiskModuleCache>,
+        ctx: &CompileCtx<'_>,
         elf: &[u8],
         at: Option<u64>,
+        label: Option<&str>,
     ) -> VmResult<Module> {
         let what = ElfAs::Object { at };
-        let found = self.compile_or_get_inner(engine, engine_config_hash, disk_cache, elf, None, what);
+        let found = self.compile_or_get_inner(ctx, elf, None, what, label);
         found.map(|(module, _)| module)
     }
 
@@ -314,67 +325,97 @@ impl ModuleCache {
     /// Warm hits resolve directly by live `Arc` identity without re-hashing `wasm_bytes`.
     pub(crate) fn compile_or_get_arc(
         &self,
-        engine: &Engine,
-        engine_config_hash: [u8; 32],
-        disk_cache: Option<&DiskModuleCache>,
+        ctx: &CompileCtx<'_>,
         wasm_bytes: &Arc<[u8]>,
+        label: Option<&str>,
     ) -> VmResult<(Module, TargetHeader)> {
-        self.compile_or_get_inner(
-            engine,
-            engine_config_hash,
-            disk_cache,
-            wasm_bytes.as_ref(),
-            Some(wasm_bytes),
-            ElfAs::Executable,
-        )
+        self.compile_or_get_inner(ctx, wasm_bytes.as_ref(), Some(wasm_bytes), ElfAs::Executable, label)
+    }
+
+    fn report_hit(
+        &self,
+        ctx: &CompileCtx<'_>,
+        wasm_bytes: &[u8],
+        what: ElfAs,
+        label: Option<&str>,
+        a64_native: Option<A64NativeInfo>,
+    ) {
+        if let Some(info) = a64_native {
+            aarch64_report::emit_outcome(label, &info, false);
+        } else if aarch64_report::log_enabled() {
+            if let Some(info) = ElfArch::of(wasm_bytes)
+                .and_then(|arch| arch.analyze_native(wasm_bytes, what, ctx.task_size))
+            {
+                aarch64_report::emit_outcome(label, &info, false);
+            }
+        }
     }
 
     fn compile_or_get_inner(
         &self,
-        engine: &Engine,
-        engine_config_hash: [u8; 32],
-        disk_cache: Option<&DiskModuleCache>,
+        ctx: &CompileCtx<'_>,
         wasm_bytes: &[u8],
         wasm_arc: Option<&Arc<[u8]>>,
         what: ElfAs,
+        label: Option<&str>,
     ) -> VmResult<(Module, TargetHeader)> {
-        let arc_id = wasm_arc.map(|arc| arc_cache_id(arc, engine_config_hash));
+        let arc_id = wasm_arc.map(|arc| arc_cache_id(arc, ctx.engine_config_hash));
         if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
             let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(hit) = cache.lookup_arc(id, arc) {
+            if let Some((module, header, a64_native)) = cache.lookup_arc(id, arc) {
                 cache.hits = cache.hits.saturating_add(1);
-                return Ok(hit);
+                drop(cache);
+                self.report_hit(ctx, wasm_bytes, what, label, a64_native);
+                return Ok((module, header));
             }
         }
 
-        let key = ModuleCacheKey::of(wasm_bytes, engine_config_hash, what);
-        self.load_or_coalesce(key, arc_id, wasm_arc, || {
+        let key = ModuleCacheKey::of(wasm_bytes, ctx.engine_config_hash, what);
+        let ((module, header, a64_native), fresh_load) = self.load_or_coalesce(key, arc_id, wasm_arc, || {
             // An ELF executable is translated to a module with a fixed header (`elf_image`).
             let elf = ElfArch::of(wasm_bytes);
             let header = match elf {
                 Some(arch) => arch.target_header(),
                 None => extract_target_header(wasm_bytes)?,
             };
-            let compiled = if let Some(loaded) =
-                disk_cache.and_then(|dc| dc.load(engine, key.content_sha256))
+            let (compiled, a64_native) = if let Some(loaded) =
+                ctx.disk_cache.and_then(|dc| dc.load(ctx.engine, key.content_sha256))
             {
                 validate_v2_module(wasm_bytes, &loaded)?;
-                loaded
+                let mut info = elf.and_then(|_| ctx.disk_cache.and_then(|dc| dc.load_a64_native(key.content_sha256)));
+                if info.is_none() && aarch64_report::log_enabled() {
+                    info = elf.and_then(|arch| arch.analyze_native(wasm_bytes, what, ctx.task_size));
+                    if let (Some(dc), Some(recomputed)) = (ctx.disk_cache, info.as_ref()) {
+                        dc.store_a64_native(key.content_sha256, recomputed);
+                    }
+                }
+                (loaded, info)
             } else {
-                let fresh = match elf {
-                    Some(arch) => arch.compile(engine, wasm_bytes, what)?,
-                    None => Module::new(engine, wasm_bytes).map_err(classify_compile_error)?,
+                let (fresh, info) = match elf {
+                    Some(arch) => arch.compile(ctx.engine, wasm_bytes, what)?,
+                    None => (Module::new(ctx.engine, wasm_bytes).map_err(classify_compile_error)?, None),
                 };
                 validate_v2_module(wasm_bytes, &fresh)?;
-                if let Some(dc) = disk_cache {
+                if let Some(dc) = ctx.disk_cache {
                     dc.record_miss();
                     dc.store(key.content_sha256, &fresh);
+                    if let Some(info) = info.as_ref() {
+                        dc.store_a64_native(key.content_sha256, info);
+                    }
                 }
-                fresh
+                (fresh, info)
             };
             let est_bytes = estimate_module_bytes(&compiled, wasm_bytes.len());
-            Ok((compiled, header, est_bytes))
-        })
+            Ok((compiled, header, a64_native, est_bytes))
+        })?;
+        if fresh_load {
+            if let Some(info) = a64_native {
+                aarch64_report::emit_outcome(label, &info, true);
+            }
+        } else {
+            self.report_hit(ctx, wasm_bytes, what, label, a64_native);
+        }
+        Ok((module, header))
     }
 
     /// Single-flight cache lookup and population: concurrent misses on the same `key` wait for
@@ -386,9 +427,9 @@ impl ModuleCache {
         arc_id: Option<ArcCacheId>,
         wasm_arc: Option<&Arc<[u8]>>,
         load_fn: F,
-    ) -> VmResult<(Module, TargetHeader)>
+    ) -> VmResult<(CachedModule, bool)>
     where
-        F: FnOnce() -> VmResult<(Module, TargetHeader, usize)>,
+        F: FnOnce() -> VmResult<(Module, TargetHeader, Option<A64NativeInfo>, usize)>,
     {
         {
             let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -398,7 +439,7 @@ impl ModuleCache {
                     if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
                         cache.record_arc(id, arc, key);
                     }
-                    return Ok(hit);
+                    return Ok((hit, false));
                 }
                 if cache.in_flight.contains(&key) {
                     cache = self
@@ -417,12 +458,12 @@ impl ModuleCache {
             key,
             active: true,
         };
-        let (compiled, header, est_bytes) = load_fn()?;
+        let (compiled, header, a64_native, est_bytes) = load_fn()?;
 
         let evicted = {
             let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             cache.misses = cache.misses.saturating_add(1);
-            let evicted = cache.insert(key, compiled.clone(), header, est_bytes);
+            let evicted = cache.insert(key, compiled.clone(), header, a64_native, est_bytes);
             cache.in_flight.remove(&key);
             guard.active = false;
             if let (Some(id), Some(arc)) = (arc_id, wasm_arc) {
@@ -434,7 +475,7 @@ impl ModuleCache {
         // Drop evicted modules outside the mutex so native unwind deregistration never blocks
         // concurrent cache lookups on other vCPUs.
         drop(evicted);
-        Ok((compiled, header))
+        Ok(((compiled, header, a64_native), true))
     }
 
     #[cfg(test)]
@@ -447,7 +488,7 @@ impl ModuleCache {
     ) {
         let evicted = {
             let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            cache.insert(key, module, header, bytes)
+            cache.insert(key, module, header, None, bytes)
         };
         drop(evicted);
     }
@@ -455,7 +496,7 @@ impl ModuleCache {
     #[cfg(test)]
     fn lookup_for_test(&self, key: ModuleCacheKey) -> Option<Module> {
         let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((m, _)) = cache.touch_and_get(key) {
+        if let Some((m, _, _)) = cache.touch_and_get(key) {
             cache.hits = cache.hits.saturating_add(1);
             Some(m)
         } else {

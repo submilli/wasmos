@@ -17,7 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use wasmos_aarch64::encode::asm;
 
-use super::emit::{Emit, Skip};
+use super::emit::Emit;
+use super::stats::Skip;
 use crate::decode::{Inst, Op};
 use crate::program::{Block, Term};
 
@@ -155,10 +156,12 @@ impl Windows {
 
     /// Adds to `left`, the blocks that compiled code runs, every block that has part of a
     /// window another part of which is there.
-    pub fn together(&self, left: &mut BTreeSet<u64>) {
+    pub fn together(&self, left: &mut BTreeMap<u64, Skip>) {
         for group in &self.groups {
-            if group.iter().any(|block| left.contains(block)) {
-                left.extend(group);
+            if group.iter().any(|block| left.contains_key(block)) {
+                for &block in group {
+                    left.entry(block).or_insert(Skip::ExclusiveWindow);
+                }
             }
         }
     }
@@ -187,7 +190,7 @@ impl Emit<'_> {
 
     pub(super) fn exclusive(&mut self, pc: u64, inst: &Inst) -> Result<(), Skip> {
         if self.f.windows.alone.contains(&pc) {
-            return Err(Skip);
+            return Err(Skip::ExclusiveAlone);
         }
         if let Some(&more) = self.f.windows.runs.get(&pc) {
             self.kept_in_a_page(more);
@@ -217,9 +220,9 @@ impl Emit<'_> {
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
 
-    use super::{Windows, AFTER, BEFORE};
+    use super::{Skip, Windows, AFTER, BEFORE};
     use crate::decode::decode_word as decode;
     use crate::program::{Block, Term};
 
@@ -299,9 +302,9 @@ mod tests {
         let blocks = blocks(&[&[ADD], &[LDXR, ADD], &[ADD], &[STXR, LDXR], &[STXR], &[ADD]], &[(5, Term::Ret)]);
         let windows = Windows::of(&blocks);
         let left = |starts: &[u64]| {
-            let mut left: BTreeSet<u64> = starts.iter().copied().collect();
+            let mut left: BTreeMap<u64, Skip> = starts.iter().map(|&pc| (pc, Skip::SysReg)).collect();
             windows.together(&mut left);
-            left.into_iter().collect::<Vec<_>>()
+            left.into_keys().collect::<Vec<_>>()
         };
         assert_eq!(left(&[]), [] as [u64; 0]);
         assert_eq!(left(&[0]), [0]);

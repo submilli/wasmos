@@ -21,7 +21,8 @@
 use wasmos_aarch64::encode::asm;
 
 use super::buffer::{Helper, Label};
-use super::emit::{Emit, Skip, Stub, Target};
+use super::emit::{Emit, Stub, Target};
+use super::stats::Skip;
 use crate::decode::{Inst, Op, INST_BYTES, LR};
 use crate::program::Term;
 
@@ -50,7 +51,7 @@ impl Emit<'_> {
                 self.fall(next, following)
             }
             // `block`'s.
-            Term::Trap => Err(Skip),
+            Term::Trap => Err(Skip::Control),
         }
     }
 
@@ -167,7 +168,7 @@ impl Emit<'_> {
                     self.code.b(to);
                 }
             }
-            _ => return Err(Skip),
+            _ => return Err(Skip::Control),
         }
         self.code.bind(past);
         Ok(())
@@ -178,7 +179,7 @@ impl Emit<'_> {
     fn call(&mut self, inst: &Inst, target: Option<u64>, ret: u64) -> Result<(), Skip> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
         if !self.f.framed {
-            return Err(Skip);
+            return Err(Skip::Control);
         }
         match target {
             Some(target) => {
@@ -202,7 +203,7 @@ impl Emit<'_> {
                 let callee = self.read(inst.rn, t0);
                 self.sub_const(t0, callee, self.base, t1);
                 self.set(LR, ret, t1);
-                self.lookup(range, entry).ok_or(Skip)?;
+                self.lookup(range, entry).ok_or(Skip::Control)?;
                 self.jump_if_bit0(mid);
                 self.code.emit(asm::add_reg(t0, t1, t0));
                 self.give_back();
@@ -235,7 +236,7 @@ impl Emit<'_> {
     fn ret(&mut self, inst: &Inst) -> Result<(), Skip> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
         let to = self.read(inst.rn, t0);
-        self.code.emit(asm::and_imm(t0, to, !3).ok_or(Skip)?);
+        self.code.emit(asm::and_imm(t0, to, !3).ok_or(Skip::Rewrite)?);
         if self.f.framed {
             self.code.emit(asm::ldp(asm::Index::Post, 30, t1, asm::SP, 16));
         } else {
@@ -255,7 +256,7 @@ impl Emit<'_> {
         let (range, entry, mid) = (self.code.label(), self.code.label(), self.code.label());
         let to = self.read(inst.rn, t0);
         self.sub_const(t0, to, self.base, t1);
-        self.lookup(range, entry).ok_or(Skip)?;
+        self.lookup(range, entry).ok_or(Skip::Control)?;
         self.later(Stub::JumpMiss { range, entry });
         self.jump_if_bit0(mid);
         self.code.emit(asm::add_reg(t0, t1, t0));

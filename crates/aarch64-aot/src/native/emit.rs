@@ -1,21 +1,18 @@
 //! The module's code, function by function.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 
 use super::buffer::{Code, Helper, Label};
 use super::polls;
 use super::plan::{Loan, Regs};
+use super::stats::{EmitError, Skip, Stats};
 use super::weigh::{needs_frame, total, weigh, Weight};
 use super::window::Windows;
-use super::{Host, Native, Stats};
+use super::{Host, Native};
 use crate::decode::{xbit, Op, Reg, RegSet};
 use crate::program::{Block, Program, Term};
 use crate::tables::handoffs;
-
-/// An instruction or a block the code is not built from. Compiled code runs it.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Skip;
 
 /// Code of a function that is out of its way: where a test that almost never holds goes.
 pub(super) enum Stub {
@@ -74,8 +71,8 @@ pub(super) struct Func {
     pub windows: Windows,
     /// Whether the block being built has an access to memory of this code's own in one.
     pub spoiled: bool,
-    /// The blocks left to compiled code.
-    pub skipped: Vec<u64>,
+    /// The blocks left to compiled code, with the reason each was left.
+    pub skipped: Vec<(u64, Skip)>,
 }
 
 /// Blocks that have guest registers in other places than the program has them: a loop
@@ -131,7 +128,7 @@ pub(super) struct Emit<'a> {
     pub entries: Vec<Label>,
     pub framed: Vec<bool>,
     /// The blocks of each function that compiled code runs, as `measure` found them.
-    left: Vec<BTreeSet<u64>>,
+    left: Vec<BTreeMap<u64, Skip>>,
     /// Words of each function's code, when every branch is the long form.
     sizes: Vec<u32>,
     /// Where the functions start whose first block has the preemption check (`polls`).
@@ -187,7 +184,7 @@ pub(super) enum Target {
 }
 
 impl<'a> Emit<'a> {
-    pub fn run(program: &'a Program, host: Host, base: u64, words: u64) -> Option<Native> {
+    pub fn run(program: &'a Program, host: Host, base: u64, words: u64) -> Result<Native, EmitError> {
         let all: Vec<Vec<Block>> = (0..program.functions.len()).map(|index| program.blocks(index, false)).collect();
         let weights: Vec<_> = all.iter().map(|function| weigh(function)).collect();
         let linked = super::linked(program);
@@ -203,11 +200,11 @@ impl<'a> Emit<'a> {
         for (function, regions) in all.iter().zip(&lent) {
             entries.push(code.label());
             for block in function {
-                let index = block.start.checked_sub(base)? / 4;
+                let index = block.start.checked_sub(base).ok_or(EmitError::BlockOutOfSpan)? / 4;
                 let inner = code.label();
                 let own = regions.iter().any(|region| region.from <= block.start && block.start <= region.to);
-                *blocks.get_mut(index as usize)? = Some(inner);
-                *outer.get_mut(index as usize)? = Some(if own { code.label() } else { inner });
+                *blocks.get_mut(index as usize).ok_or(EmitError::BlockOutOfSpan)? = Some(inner);
+                *outer.get_mut(index as usize).ok_or(EmitError::BlockOutOfSpan)? = Some(if own { code.label() } else { inner });
             }
         }
         let none = code.label();
@@ -230,7 +227,7 @@ impl<'a> Emit<'a> {
             outer,
             entries,
             framed,
-            left: vec![BTreeSet::new(); all.len()],
+            left: vec![BTreeMap::new(); all.len()],
             sizes,
             polled,
             shared,
@@ -247,30 +244,35 @@ impl<'a> Emit<'a> {
         (emit.f.near, emit.f.very_near) = (true, true);
         let entries = emit.header();
         emit.code.bind(entries.entry);
-        emit.preamble()?;
+        emit.preamble().ok_or(EmitError::LookupEncode)?;
         let mut stats = Stats { functions: all.len() as u32, ..Stats::default() };
         for (index, function) in all.iter().enumerate() {
             let skipped = emit.function(index, function);
             // What `measure` found does not change: a block is left now if it was then.
-            if !emit.left.get(index)?.iter().eq(&emit.f.skipped) || (skipped != 0 && !emit.f.framed) {
-                return None;
+            let expected = emit.left.get(index).ok_or(EmitError::MeasureMismatch)?;
+            if !expected.keys().copied().eq(emit.f.skipped.iter().map(|&(pc, _)| pc)) || (skipped != 0 && !emit.f.framed) {
+                return Err(EmitError::MeasureMismatch);
             }
             stats.framed = stats.framed.saturating_add(u32::from(emit.f.framed));
             stats.borrowing = stats.borrowing.saturating_add(emit.f.regions.len() as u32);
             stats.blocks = stats.blocks.saturating_add(function.len() as u32);
             stats.skipped = stats.skipped.saturating_add(skipped);
+            for &(_, why) in &emit.f.skipped {
+                stats.skip_reasons.record(why);
+            }
         }
         let none = emit.code.label();
         emit.enter(None);
         emit.code.at(None);
         emit.f = Func::new(&mut emit.code, 0, 0, 0, false, none);
         (emit.f.near, emit.f.very_near) = (true, true);
-        emit.ways_in(entries)?;
+        emit.ways_in(entries).ok_or(EmitError::LookupEncode)?;
         emit.shared();
         emit.table(&all);
         let Self { canon, code, left, .. } = emit;
         let left = left.iter().enumerate().filter(|(_, blocks)| !blocks.is_empty()).map(|(index, _)| index);
-        Some(Native { regs: canon, blob: code.finish().ok()?, host, stats, compiled: Some(compiled(program, left)) })
+        let blob = code.finish().map_err(|_| EmitError::Fixup)?;
+        Ok(Native { regs: canon, blob, host, stats, compiled: Some(compiled(program, left)), not_built: None })
     }
 
     /// Builds every function into nothing, to learn which of its blocks compiled code runs
@@ -285,7 +287,7 @@ impl<'a> Emit<'a> {
                 if let Some(size) = self.sizes.get_mut(index) {
                     *size = self.code.here();
                 }
-                let mut left: BTreeSet<u64> = self.f.skipped.iter().copied().collect();
+                let mut left: BTreeMap<u64, Skip> = self.f.skipped.iter().copied().collect();
                 let found = left.len();
                 self.f.windows.together(&mut left);
                 let framed = self.framed.get(index).copied().unwrap_or(true);
@@ -341,12 +343,16 @@ impl<'a> Emit<'a> {
             self.drift = 0;
             let following = blocks.get(n.saturating_add(1)).map(|next| next.start);
             let mark = (self.code.mark(), self.f.stubs.len());
-            let left = self.left.get(index).is_some_and(|left| left.contains(&block.start));
-            if left || self.block(block, following).is_err() {
+            let left = self.left.get(index).and_then(|left| left.get(&block.start).copied());
+            let skipped_why = match left {
+                Some(why) => Some(why),
+                None => self.block(block, following).err(),
+            };
+            if let Some(why) = skipped_why {
                 self.code.rollback(mark.0);
                 self.f.stubs.truncate(mark.1);
                 skipped = skipped.saturating_add(1);
-                self.f.skipped.push(block.start);
+                self.f.skipped.push((block.start, why));
                 self.enter(region);
                 self.code.at(Some(block.start));
                 self.mov(self.regs.t0, block.start);
@@ -361,7 +367,7 @@ impl<'a> Emit<'a> {
     fn block(&mut self, block: &Block, following: Option<u64>) -> Result<(), Skip> {
         self.f.spoiled = false;
         self.built(block, following)?;
-        if self.f.spoiled { Err(Skip) } else { Ok(()) }
+        if self.f.spoiled { Err(Skip::ExclusiveWindow) } else { Ok(()) }
     }
 
     fn built(&mut self, block: &Block, following: Option<u64>) -> Result<(), Skip> {
@@ -370,7 +376,7 @@ impl<'a> Emit<'a> {
         if polls::polls(block, (self.f.start, self.f.end), &self.polled) {
             // It reads the engine's epoch.
             if self.spoils(false) {
-                return Err(Skip);
+                return Err(Skip::ExclusiveWindow);
             }
             self.poll(block.start);
         }
@@ -378,7 +384,7 @@ impl<'a> Emit<'a> {
             Term::Fall { .. } => (block.insts.as_slice(), None),
             _ => match block.insts.split_last() {
                 Some((last, body)) => (body, Some(last)),
-                None => return Err(Skip),
+                None => return Err(Skip::Control),
             },
         };
         for (pc, inst) in body {
@@ -394,7 +400,7 @@ impl<'a> Emit<'a> {
                 Ok(())
             }
             (term, Some((pc, inst))) => self.terminator(*pc, inst, term, following),
-            _ => Err(Skip),
+            _ => Err(Skip::Control),
         }
     }
 }

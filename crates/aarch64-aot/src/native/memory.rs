@@ -25,7 +25,8 @@
 use wasmos_aarch64::encode::{self, asm, After, Field};
 
 use super::buffer::Trap;
-use super::emit::{Emit, Held, Skip, Stub, DRIFT};
+use super::emit::{Emit, Held, Stub, DRIFT};
+use super::stats::Skip;
 use super::inst::tested;
 use crate::decode::sysreg::ZVA_BYTES;
 use crate::decode::{xbit, Inst, Mode, Op, Reg, SP};
@@ -48,18 +49,18 @@ impl Emit<'_> {
         }
         // The memory starts at a multiple of anything `align` is.
         let within = self.host.space() & !align.saturating_sub(1);
-        self.code.emit(asm::and_imm(t0, guest, within).ok_or(Skip)?);
+        self.code.emit(asm::and_imm(t0, guest, within).ok_or(Skip::Rewrite)?);
         self.code.emit(asm::add_reg(t0, mem, t0));
         Ok(())
     }
 
     pub(super) fn access(&mut self, pc: u64, inst: &Inst) -> Result<(), Skip> {
-        let (mut plain, after, _) = encode::access(inst).ok_or(Skip)?;
+        let (mut plain, after, _) = encode::access(inst).ok_or(Skip::Rewrite)?;
         let (t0, t1) = (self.regs.t0, self.regs.t1);
         // Written back to a register the access also moves: nothing a compiler emits.
         let general = matches!(inst.op, Op::Ldr | Op::Ldrs | Op::Str | Op::Ldp | Op::Ldpsw | Op::Stp);
         if general && after != After::Nothing && (xbit(plain.rd) | xbit(plain.ra)) & xbit(inst.rn) != 0 {
-            return Err(Skip);
+            return Err(Skip::Memory);
         }
         let based = !matches!(inst.mode, Mode::Literal | Mode::Extended);
         // The stack pointer is a host address already.
@@ -78,13 +79,13 @@ impl Emit<'_> {
             (None, Mode::Literal) => {
                 let address = pc.wrapping_add(inst.imm as u64);
                 if address < super::NULL_PAGE || address >> self.host.address_bits != 0 {
-                    return Err(Skip);
+                    return Err(Skip::Memory);
                 }
                 self.held = None;
                 self.mov(t0, address);
                 // Not needed for the address, which was tested: it is what says so to
                 // whoever reads this code (`verify`).
-                self.code.emit(asm::and_imm(t0, t0, self.host.space()).ok_or(Skip)?);
+                self.code.emit(asm::and_imm(t0, t0, self.host.space()).ok_or(Skip::Rewrite)?);
                 self.code.emit(asm::add_reg(t0, self.regs.mem, t0));
             }
             (None, Mode::Extended) => {
@@ -107,7 +108,7 @@ impl Emit<'_> {
             // name two of those.
             None => match self.renamed(&plain, Some((Field::Rn, t0)), &[t1], true) {
                 Ok(()) => {}
-                Err(Skip) => self.halves(&plain)?,
+                Err(why) => self.halves(&plain, why)?,
             },
         }
         // A load into a register of the address: what `t0` holds is no longer that.
@@ -123,7 +124,7 @@ impl Emit<'_> {
             }
             After::Add(by) => {
                 let (from, to) = (self.read(inst.rn, t0), self.place(inst.rn, t0));
-                let size = u16::try_from(by.unsigned_abs()).ok().filter(|&size| size < 4096).ok_or(Skip)?;
+                let size = u16::try_from(by.unsigned_abs()).ok().filter(|&size| size < 4096).ok_or(Skip::Memory)?;
                 self.code.emit(if by < 0 { asm::sub_imm(to, from, size, false) } else { asm::add_imm(to, from, size, false) });
                 self.written(inst.rn, t0);
                 // In the frame, the register went through `t0`.
@@ -151,9 +152,9 @@ impl Emit<'_> {
     /// pair of registers that both live in the frame. The one that loads the base register
     /// is the last, so that a fault leaves the instruction as it was to run again; a fault
     /// in the second leaves the first made, as the processor may.
-    fn halves(&mut self, plain: &Inst) -> Result<(), Skip> {
+    fn halves(&mut self, plain: &Inst, fallback: Skip) -> Result<(), Skip> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
-        let [low, high] = encode::halves(plain).ok_or(Skip)?;
+        let [low, high] = encode::halves(plain).ok_or(fallback)?;
         let loads_base = plain.op != Op::Stp && low.rd == plain.rn;
         for half in if loads_base { [high, low] } else { [low, high] } {
             self.renamed(&half, Some((Field::Rn, t0)), &[t1], true)?;

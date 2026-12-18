@@ -9,7 +9,8 @@ use wasmos_aarch64::decode::sysreg::{self, SysReg, FPCR_MASK, FPSR_MASK};
 use wasmos_aarch64::encode::{self, asm, Field};
 
 use super::buffer::Trap;
-use super::emit::{Emit, Skip, DRIFT};
+use super::emit::{Emit, DRIFT};
+use super::stats::Skip;
 use super::slot;
 use crate::decode::{xbit, Inst, Mode, Op, Reg, SP, ZR};
 
@@ -45,7 +46,7 @@ impl Emit<'_> {
             // The hints are among these, and the host would act on some of them.
             Nop => Ok(()),
             // Some are kept in the frame.
-            Mrs | Msr if self.spoils(false) || self.spoils(true) => Err(Skip),
+            Mrs | Msr if self.spoils(false) || self.spoils(true) => Err(Skip::ExclusiveWindow),
             Mrs | Msr => {
                 self.held = None;
                 self.system(inst)
@@ -60,9 +61,9 @@ impl Emit<'_> {
             Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => self.access(pc, inst),
             SimdLoad | SimdStore => self.access(pc, inst),
             // The host is told that code changed.
-            IcIvau => Err(Skip),
+            IcIvau => Err(Skip::IcIvau),
             // These end a block.
-            B | Bl | Bcond | Cbz | Cbnz | Tbz | Tbnz | Br | Blr | Ret | Svc | Brk | Illegal => Err(Skip),
+            B | Bl | Bcond | Cbz | Cbnz | Tbz | Tbnz | Br | Blr | Ret | Svc | Brk | Illegal => Err(Skip::Control),
         };
         // A register that was written is no longer the address that was tested, nor the
         // one `t0` has the host address of: unless the access itself said how it moved.
@@ -107,8 +108,8 @@ impl Emit<'_> {
             let read_only = stand_ins.iter().find(|&&(other, _)| defs & xbit(other) == 0).map(|&(_, host)| host);
             let host = match free.next() {
                 Some(host) => host,
-                None if !faults && uses & xbit(reg) == 0 => read_only.ok_or(Skip)?,
-                None => return Err(Skip),
+                None if !faults && uses & xbit(reg) == 0 => read_only.ok_or(Skip::FrameRegs)?,
+                None => return Err(Skip::FrameRegs),
             };
             stand_ins.push((reg, host));
         }
@@ -123,7 +124,7 @@ impl Emit<'_> {
                 stand_in.or(regs.host(reg)).unwrap_or(u8::MAX)
             }
         };
-        let word = encode::rewrite(inst, &host).ok_or(Skip)?;
+        let word = encode::rewrite(inst, &host).ok_or(Skip::Rewrite)?;
         for &(reg, host) in &stand_ins {
             if uses & xbit(reg) != 0 {
                 self.read(reg, host);
@@ -189,11 +190,11 @@ impl Emit<'_> {
             }
             // The clock is the kernel's to read.
             (Op::Mrs, None) if !sysreg::is_counter(inst.imm) => {
-                let value = sysreg::constant(inst.imm).ok_or(Skip)?;
+                let value = sysreg::constant(inst.imm).ok_or(Skip::SysReg)?;
                 self.set(inst.rd, value, t0);
                 Ok(())
             }
-            _ => Err(Skip),
+            _ => Err(Skip::SysReg),
         }
     }
 }

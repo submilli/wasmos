@@ -13,6 +13,7 @@
 #![deny(clippy::await_holding_lock)]
 
 mod aarch64;
+pub mod aarch64_report;
 pub mod admission;
 pub mod backtrace;
 pub(crate) mod crash;
@@ -68,7 +69,14 @@ pub(crate) mod validate;
 pub(crate) mod vm_handles;
 pub mod vnet;
 
-pub use aarch64::{A64_NATIVE_ENV, a64_native};
+pub use aarch64::{A64_NATIVE_ENV, a64_host_reason, a64_native};
+pub use aarch64_report::{
+    A64_NATIVE_LOG_ENV, A64CompiledReason, A64HostReason, A64NativeInfo, A64NativeInspection,
+};
+pub use wasmos_aarch64_aot::native::{
+    EmitError as A64EmitError, NativeOutcome as A64NativeOutcome, NativeReport as A64NativeReport,
+    NotBuilt as A64NotBuilt, Skip as A64Skip, SkipCounts as A64SkipCounts,
+};
 pub use backtrace::demangle_symbol;
 pub use disk_cache::{
     DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, cache_module_version, default_disk_cache_dir,

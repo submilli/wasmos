@@ -174,7 +174,7 @@ impl Os {
             .take()
             .ok_or(KernelBug::Invariant("an OS boots once"))?;
         let (mut os, boot, resolved) = self.mount_and_resolve(boot).await?;
-        let (module, target_header) = os.host.compile_cached_arc(&resolved.bytes)?;
+        let (module, target_header) = os.host.compile_cached_arc(&resolved.bytes, Some(&resolved.exe))?;
         // From here guest code can run (a start function, then the process): the Host's epoch
         // ticks for this OS. Not earlier, so compiling does not keep the ticker awake.
         let epoch_run = os.host.enter_epoch_run();
@@ -268,10 +268,19 @@ impl Os {
     /// load-time [`ProcessForkInfo`] (`docs/arch.md` §8.7; `docs/arch-plan.md` M3-08). The OS is
     /// gone afterwards.
     pub async fn inspect(self) -> Result<ProcessForkInfo, KernelError> {
+        self.inspect_with_native().await.map(|(info, _)| info)
+    }
+
+    /// Like [`Self::inspect`], and also returns the AArch64 own-code inspection for `linux/aarch64`
+    /// executables (`docs/arch.md` §8.17).
+    pub async fn inspect_with_native(
+        self,
+    ) -> Result<(ProcessForkInfo, Option<crate::aarch64_report::A64NativeInspection>), KernelError> {
         let fault = self.fault().clone();
         let loaded = contained(fault, self.load_main()).await?;
+        let native = loaded.handle.os().host.inspect_aarch64_native(&loaded.main.wasm_bytes)?;
         match loaded.prepared {
-            Some(prepared) => Ok(prepared.spawned.fork_info.clone()),
+            Some(prepared) => Ok((prepared.spawned.fork_info.clone(), native)),
             None => {
                 let detail = loaded.handle.sched.outcome().map_or_else(
                     || "the executable does not fit the OS memory limit".to_string(),

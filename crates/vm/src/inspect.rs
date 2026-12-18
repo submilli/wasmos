@@ -15,6 +15,7 @@ use wasmos_kernel::fork_policy::{
     ForkClass, ForkRefusalRecord, LoadedModuleForkInfo, ProcessForkInfo,
 };
 
+use crate::aarch64_report::A64NativeInspection;
 use crate::error::KernelError;
 use crate::host::Host;
 use crate::os::Os;
@@ -90,7 +91,7 @@ impl Host {
         path_label: &str,
         bytes: &[u8],
     ) -> Result<ProcessForkInfo, KernelError> {
-        let (_module, header) = self.compile(bytes)?;
+        let (_module, header) = self.compile_cached(bytes, Some(path_label))?;
         if let Some(arch) = ElfArch::of(bytes) {
             let info = ProcessForkInfo::static_module(path_label.to_string(), header.flags);
             return Ok(info.translated_from_aarch64(arch == ElfArch::Aarch64));
@@ -108,5 +109,20 @@ impl Host {
             ));
         }
         Ok(ProcessForkInfo::static_module(path_label.to_string(), header.flags))
+    }
+
+    /// Inspects whether a `linux/aarch64` ELF executable runs as own code on this host, why not
+    /// if it does not, and what the arm64 own-code builder and verifier produce for it
+    /// (`docs/arch.md` §8.17). Returns `Ok(None)` for non-AArch64 binaries.
+    pub fn inspect_aarch64_native(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Option<A64NativeInspection>, KernelError> {
+        if ElfArch::of(bytes) != Some(ElfArch::Aarch64) {
+            return Ok(None);
+        }
+        crate::aarch64::inspect(bytes, self.task_size())
+            .map(Some)
+            .map_err(KernelError::from)
     }
 }

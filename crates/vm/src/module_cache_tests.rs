@@ -108,7 +108,7 @@ fn arc_fast_path_hits_without_rehashing_and_prunes_dropped_arcs() {
     let cache = ModuleCache::new(1024);
     {
         let mut inner = cache.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let evicted = inner.insert(key, module, TEST_HDR, 64);
+        let evicted = inner.insert(key, module, TEST_HDR, None, 64);
         assert!(evicted.is_empty());
         inner.record_arc(arc_id, &shared, key);
         assert!(inner.lookup_arc(arc_id, &shared).is_some());
@@ -150,7 +150,7 @@ fn concurrent_misses_on_same_key_coalesce_to_single_load() {
             cache.load_or_coalesce(key, None, None, || {
                 loads.fetch_add(1, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(40));
-                Ok((module.clone(), TEST_HDR, 64))
+                Ok((module.clone(), TEST_HDR, None, 64))
             })
         }));
     }
@@ -191,7 +191,7 @@ fn failed_in_flight_load_releases_waiters_without_deadlock() {
                     crate::error::GuestFault::enoexec("simulated load error"),
                 ))
             } else {
-                Ok((m1.clone(), TEST_HDR, 64))
+                Ok((m1.clone(), TEST_HDR, None, 64))
             }
         })
     });
@@ -209,7 +209,7 @@ fn failed_in_flight_load_releases_waiters_without_deadlock() {
                     crate::error::GuestFault::enoexec("simulated load error"),
                 ))
             } else {
-                Ok((module.clone(), TEST_HDR, 64))
+                Ok((module.clone(), TEST_HDR, None, 64))
             }
         })
     });

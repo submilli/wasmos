@@ -14,6 +14,7 @@ use wasmos_abi::TargetHeader;
 use wasmtime::{Engine, Module, Val};
 
 use crate::aarch64;
+use crate::aarch64_report::A64NativeInfo;
 use crate::fault::VmResult;
 
 /// The slots of the code directory.
@@ -206,10 +207,27 @@ impl ElfArch {
         }
     }
 
-    /// Translates and compiles `elf`, as `what`.
-    pub(crate) fn compile(self, engine: &Engine, elf: &[u8], what: ElfAs) -> VmResult<Module> {
+    /// Translates and compiles `elf`, as `what`, returning the module and any native-code report.
+    pub(crate) fn compile(
+        self,
+        engine: &Engine,
+        elf: &[u8],
+        what: ElfAs,
+    ) -> VmResult<(Module, Option<A64NativeInfo>)> {
         match self {
-            Self::Aarch64 => aarch64::compile(engine, elf, what),
+            Self::Aarch64 => aarch64::compile(engine, elf, what).map(|(m, info)| (m, Some(info))),
+        }
+    }
+
+    /// Recomputes the native-code report for `elf` without compiling with Wasmtime.
+    pub(crate) fn analyze_native(
+        self,
+        elf: &[u8],
+        what: ElfAs,
+        task_size: u64,
+    ) -> Option<A64NativeInfo> {
+        match self {
+            Self::Aarch64 => aarch64::analyze(elf, what, task_size),
         }
     }
 

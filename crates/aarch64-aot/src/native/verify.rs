@@ -40,6 +40,7 @@ mod state;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 use wasmos_aarch64::decode::{decode_word, Inst, Op};
 
@@ -76,6 +77,55 @@ pub enum Why {
     Table,
     /// The code is shorter than its header, where other modules' code comes in.
     Header,
+}
+
+impl Why {
+    /// Short machine-readable tag for logs and metadata serialization.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Instruction => "instruction",
+            Self::Register => "register",
+            Self::Access => "access",
+            Self::TrapSite => "trap_site",
+            Self::Frame => "frame",
+            Self::Branch => "branch",
+            Self::Indirect => "indirect",
+            Self::Stack => "stack",
+            Self::Table => "table",
+            Self::Header => "header",
+        }
+    }
+
+    /// Parses a [`Self::tag`] back into a [`Why`].
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "instruction" => Some(Self::Instruction),
+            "register" => Some(Self::Register),
+            "access" => Some(Self::Access),
+            "trap_site" => Some(Self::TrapSite),
+            "frame" => Some(Self::Frame),
+            "branch" => Some(Self::Branch),
+            "indirect" => Some(Self::Indirect),
+            "stack" => Some(Self::Stack),
+            "table" => Some(Self::Table),
+            "header" => Some(Self::Header),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Why {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.tag())
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "word {} ({})", self.at, self.why)
+    }
 }
 
 /// The host registers that are neither the guest's nor the host's to the code: the two it

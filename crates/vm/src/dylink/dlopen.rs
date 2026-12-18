@@ -389,7 +389,7 @@ async fn discover_dlopen_inner(
     let (norm_path, root_vec, root_budget) = preloaded?;
     let root_dylink = parse_dylink0(&root_vec)
         .map_err(|_| GuestFault::enoexec(format!("Invalid dylink.0 section in {norm_path}")))?;
-    let (root_mod, root_header) = match os.compile_cached_arc(&root_vec) {
+    let (root_mod, root_header) = match os.compile_cached_arc(&root_vec, Some(&norm_path)) {
         Ok(v) => v,
         Err(VmError::Bug(bug)) => return Err(VmError::Bug(bug)),
         Err(VmError::OomKill(diag)) => return Err(VmError::OomKill(diag)),

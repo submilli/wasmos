@@ -21,6 +21,7 @@ mod lend;
 mod memory;
 mod plan;
 mod polls;
+mod stats;
 mod table;
 pub mod thunk;
 mod value;
@@ -31,8 +32,10 @@ mod window;
 pub use buffer::{Blob, Callee, Helper, Trap};
 pub use funcs::{Funcs, Role};
 pub use plan::{Home, Loan, Regs};
+pub use stats::{EmitError, Skip, SkipCounts, Stats};
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use crate::elf::Kind;
 use crate::program::Program;
@@ -53,6 +56,98 @@ impl Host {
     }
 }
 
+/// Why own code was not built for a module (`docs/arch.md` §8.17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotBuilt {
+    /// The host's address space size (`address_bits`) is outside 32..=47.
+    AddressSpace { bits: u32 },
+    /// The module has no executable instructions.
+    NoCode,
+    /// The executable text spans more than 256 MiB (`MAX_TEXT_WORDS`).
+    SpanTooLarge { bytes: u64 },
+    /// The executable text extends past the process's address space.
+    OutsideAddressSpace { end: u64, bits: u32 },
+    /// The emitter could not build the code (for example, a branch out of range).
+    Emit(EmitError),
+    /// The verifier refused the emitted code.
+    Verifier(verify::Refused),
+}
+
+impl fmt::Display for NotBuilt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AddressSpace { bits } => write!(f, "address space is {bits} bits (must be 32..=47)"),
+            Self::NoCode => f.write_str("module has no executable code"),
+            Self::SpanTooLarge { bytes } => write!(f, "code span {bytes} bytes exceeds 256 MiB"),
+            Self::OutsideAddressSpace { end, bits } => write!(f, "code end {end:#x} exceeds {bits}-bit address space"),
+            Self::Emit(err) => write!(f, "emitter failed: {err}"),
+            Self::Verifier(refused) => write!(f, "verifier refused at {refused}"),
+        }
+    }
+}
+
+/// Outcome of native own-code generation for one translated module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeOutcome {
+    /// Own code was built and accepted by the verifier.
+    Built,
+    /// Translation was requested without own code (`Options { native: false }`).
+    Disabled,
+    /// A shared object was translated without a fixed load address.
+    ObjectWithoutAddress,
+    /// Own code was requested, but the engine has not built it yet.
+    NotAttempted,
+    /// Own code was attempted and fell back to compiled code.
+    Fallback(NotBuilt),
+}
+
+/// Per-module report of own-code generation: whether own code was built, why not if not,
+/// blocks built and left, per-reason skip counts, and functions still compiled by Cranelift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeReport {
+    pub outcome: NativeOutcome,
+    /// Total guest functions in the module.
+    pub functions: u32,
+    /// Guest functions compiled by Cranelift (all of them if own code was not built).
+    pub compiled_functions: u32,
+    /// Blocks built as own code.
+    pub blocks_built: u32,
+    /// Blocks left to compiled code.
+    pub blocks_left: u32,
+    /// Per-reason counts of blocks left to compiled code.
+    pub skip_reasons: SkipCounts,
+    /// Functions that keep a record on the host stack.
+    pub framed: u32,
+    /// Loops that borrow frame-resident registers.
+    pub borrowing: u32,
+}
+
+impl NativeReport {
+    /// Whether own code was built and accepted by the verifier.
+    #[must_use]
+    pub const fn is_built(&self) -> bool {
+        matches!(self.outcome, NativeOutcome::Built)
+    }
+
+    /// Why own code was not built, if `outcome` is [`NativeOutcome::Fallback`].
+    #[must_use]
+    pub const fn not_built(&self) -> Option<NotBuilt> {
+        match self.outcome {
+            NativeOutcome::Fallback(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Returns the verifier refusal if the verifier rejected the emitted code.
+    #[must_use]
+    pub const fn verifier_refusal(&self) -> Option<verify::Refused> {
+        match self.outcome {
+            NativeOutcome::Fallback(NotBuilt::Verifier(refused)) => Some(refused),
+            _ => None,
+        }
+    }
+}
+
 /// The guest's code as machine code, and where its registers are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Native {
@@ -63,6 +158,8 @@ pub struct Native {
     /// The guest functions compiled code runs part of, by their place in the program.
     /// `None`: nothing was built, and it runs all of them.
     pub compiled: Option<BTreeSet<usize>>,
+    /// Why own code was not built when `compiled` is `None`.
+    pub not_built: Option<NotBuilt>,
 }
 
 impl Native {
@@ -73,25 +170,49 @@ impl Native {
         self.compiled.is_some()
     }
 
+    /// Why own code was not built, when [`Self::is_built`] is `false`.
+    #[must_use]
+    pub const fn not_built(&self) -> Option<NotBuilt> {
+        self.not_built
+    }
+
     /// Whether compiled code runs any of guest function `index`. One it runs nothing of
     /// needs no compiled body: no address of it is ever passed to that.
     #[must_use]
     pub fn runs_compiled(&self, index: usize) -> bool {
         self.compiled.as_ref().is_none_or(|compiled| compiled.contains(&index))
     }
-}
 
-/// How much of a program its code was built from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Stats {
-    pub functions: u32,
-    /// Functions that keep a record on the host stack.
-    pub framed: u32,
-    pub blocks: u32,
-    /// Blocks left to compiled code.
-    pub skipped: u32,
-    /// Loops that have registers in other places than the program has them.
-    pub borrowing: u32,
+    /// Summarizes the build outcome and counts for a program with `total_functions` guest
+    /// functions.
+    #[must_use]
+    pub fn report(&self, total_functions: u32) -> NativeReport {
+        match &self.compiled {
+            Some(compiled) => NativeReport {
+                outcome: NativeOutcome::Built,
+                functions: self.stats.functions,
+                compiled_functions: u32::try_from(compiled.len()).unwrap_or(u32::MAX),
+                blocks_built: self.stats.blocks.saturating_sub(self.stats.skipped),
+                blocks_left: self.stats.skipped,
+                skip_reasons: self.stats.skip_reasons,
+                framed: self.stats.framed,
+                borrowing: self.stats.borrowing,
+            },
+            None => NativeReport {
+                outcome: match self.not_built {
+                    Some(reason) => NativeOutcome::Fallback(reason),
+                    None => NativeOutcome::NotAttempted,
+                },
+                functions: total_functions,
+                compiled_functions: total_functions,
+                blocks_built: 0,
+                blocks_left: 0,
+                skip_reasons: SkipCounts::default(),
+                framed: 0,
+                borrowing: 0,
+            },
+        }
+    }
 }
 
 pub mod header {
@@ -207,10 +328,11 @@ pub fn linked(program: &Program) -> bool {
 }
 
 /// Builds the code for `program`. For a program it cannot be built for, the code is
-/// nothing but the way to compiled code, which then runs everything.
+/// nothing but the way to compiled code, which then runs everything, and [`Native::not_built`]
+/// records why.
 #[must_use]
 pub fn build(program: &Program, host: Host) -> Native {
-    built(program, host).unwrap_or_else(|| {
+    built(program, host).unwrap_or_else(|reason| {
         let (regs, blob) = if linked(program) {
             let regs = Regs::linked();
             let blob = far::nothing(&regs);
@@ -218,26 +340,32 @@ pub fn build(program: &Program, host: Host) -> Native {
         } else {
             (Regs::assign(&[0; 31]), table::nothing())
         };
-        Native { regs, blob, host, stats: Stats::default(), compiled: None }
+        Native { regs, blob, host, stats: Stats::default(), compiled: None, not_built: Some(reason) }
     })
 }
 
-fn built(program: &Program, host: Host) -> Option<Native> {
+fn built(program: &Program, host: Host) -> Result<Native, NotBuilt> {
     if !(32..=47).contains(&host.address_bits) {
-        return None;
+        return Err(NotBuilt::AddressSpace { bits: host.address_bits });
     }
     let (start, end) = program.image.text_span();
     // A table entry for every instruction from the page the text starts in.
     let base = start & !0xfff;
-    let words = end.checked_sub(base)? / 4;
-    if words == 0 || words > MAX_TEXT_WORDS || end >= 1 << host.address_bits {
-        return None;
+    let words = end.checked_sub(base).ok_or(NotBuilt::NoCode)? / 4;
+    if words == 0 {
+        return Err(NotBuilt::NoCode);
     }
-    let native = emit::Emit::run(program, host, base, words)?;
+    if words > MAX_TEXT_WORDS {
+        return Err(NotBuilt::SpanTooLarge { bytes: end.saturating_sub(base) });
+    }
+    if end >= 1_u64 << host.address_bits {
+        return Err(NotBuilt::OutsideAddressSpace { end, bits: host.address_bits });
+    }
+    let native = emit::Emit::run(program, host, base, words).map_err(NotBuilt::Emit)?;
     // What is not accepted does not run: compiled code does.
     let owned = verify::Owned { mem: native.regs.mem, stack: native.regs.stack(), t0: native.regs.t0, t1: native.regs.t1 };
-    verify::verify(&native.blob, owned, host).ok()?;
-    Some(native)
+    verify::verify(&native.blob, owned, host).map_err(NotBuilt::Verifier)?;
+    Ok(native)
 }
 
 #[cfg(test)]

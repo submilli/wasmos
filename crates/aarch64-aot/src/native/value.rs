@@ -3,7 +3,8 @@
 use wasmos_aarch64::encode::{self, asm};
 
 use super::buffer::Label;
-use super::emit::{Emit, Skip, Stub, Target, DRIFT};
+use super::emit::{Emit, Stub, Target, DRIFT};
+use super::stats::Skip;
 use super::plan::Home;
 use super::{slot, NULL_PAGES};
 use crate::decode::{Reg, ZR};
@@ -89,7 +90,7 @@ impl Emit<'_> {
     /// the processor runs ahead of the test, where every step out is one more test to
     /// guess wrong. Uses `t1` when it has to test first.
     pub(super) fn stack_moved(&mut self, by: i64) -> Result<(), Skip> {
-        let size = u16::try_from(by.unsigned_abs()).ok().filter(|&size| u32::from(size) <= DRIFT).ok_or(Skip)?;
+        let size = u16::try_from(by.unsigned_abs()).ok().filter(|&size| u32::from(size) <= DRIFT).ok_or(Skip::Stack)?;
         if self.drift.saturating_add(u32::from(size)) > DRIFT {
             self.stack_settled();
         }
