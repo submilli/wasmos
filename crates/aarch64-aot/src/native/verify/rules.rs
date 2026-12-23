@@ -7,7 +7,7 @@
 
 use wasmos_aarch64::decode::{xbit, Inst, Mode, Op, RegSet, LR, SP, ZR};
 
-use super::state::{First, Second, State};
+use super::state::{First, Record, Second, State};
 use super::{Owned, Refused, Step, Verifier, Why, TARGET};
 use crate::native::buffer::Trap;
 use crate::native::{slot, NULL_PAGE};
@@ -59,10 +59,20 @@ impl Verifier<'_> {
 
     /// A call of, or a jump to, another function of the module: one of the thunks, which
     /// take the stack pointer as it is and test it when they come back (`thunk`).
-    fn call(&self, at: u32, inst: &Inst, _: State) -> Result<Step, Refused> {
+    fn call(&self, at: u32, inst: &Inst, state: State) -> Result<Step, Refused> {
         match inst.op {
-            Op::Bl => Ok(Step { words: 1, falls: Some(State::default()), edge: None }),
-            Op::B => Ok(Step { words: 1, falls: None, edge: None }),
+            Op::Bl => {
+                if state.record != Record::Framed {
+                    return Self::refuse(at, Why::Record);
+                }
+                Ok(Step { words: 1, falls: Some(State::for_record(Record::Framed)), edge: None })
+            }
+            Op::B => {
+                if state.record != Record::Unframed {
+                    return Self::refuse(at, Why::Record);
+                }
+                Ok(Step { words: 1, falls: None, edge: None })
+            }
             _ => Self::refuse(at, Why::Branch),
         }
     }
@@ -103,7 +113,7 @@ impl Verifier<'_> {
                     && load.op == Op::Ldrs
                     && (load.size, load.mode, load.rd, load.rn, load.imm) == (2, Mode::Imm, t0, t1, 0);
                 if found {
-                    return done(5, State { first: First::Entry, second: Second::Slot, ..state });
+                    return done(5, State { first: First::EntryRaw, second: Second::Slot, ..state });
                 }
             }
         }
@@ -197,29 +207,59 @@ impl Verifier<'_> {
             Op::Stp if inst.rn == SP => {
                 let record = (inst.size, inst.mode, inst.imm, inst.rd) == (3, Mode::Pre, -16, LR);
                 let beside = inst.ra == ZR || xbit(inst.ra) & self.hosts() == 0;
-                if record && beside { goes_on } else { Self::refuse(at, Why::Register) }
+                if !record || !beside {
+                    return Self::refuse(at, Why::Register);
+                }
+                if state.record != Record::Unframed {
+                    return Self::refuse(at, Why::Record);
+                }
+                state.record = Record::Framed;
+                goes_on
             }
             Op::Ldp if inst.rn == SP => {
                 state.second = Second::Anything;
                 let record = (inst.size, inst.mode, inst.imm, inst.rd, inst.ra) == (3, Mode::Post, 16, LR, t1);
-                if record { goes_on } else { Self::refuse(at, Why::Register) }
+                if !record {
+                    return Self::refuse(at, Why::Register);
+                }
+                if state.record != Record::Framed {
+                    return Self::refuse(at, Why::Record);
+                }
+                state.record = Record::Unframed;
+                goes_on
             }
             Op::Ldr if inst.rn == SP => {
                 state.second = Second::Anything;
-                if Self::load(inst, t1, SP, 8) { goes_on } else { Self::refuse(at, Why::Register) }
+                if !Self::load(inst, t1, SP, 8) {
+                    return Self::refuse(at, Why::Register);
+                }
+                if state.record != Record::Framed {
+                    return Self::refuse(at, Why::Record);
+                }
+                goes_on
             }
             // How far the host stack is from its limit.
             Op::Sub if inst.rn == SP => {
                 state.second = Second::Anything;
                 let room = inst.sf && inst.mode == Mode::Extended && (inst.rd, inst.rm, inst.shift, inst.amount) == (t1, t1, 3, 0);
-                if room { goes_on } else { Self::refuse(at, Why::Register) }
+                if !room {
+                    return Self::refuse(at, Why::Register);
+                }
+                if state.record != Record::Framed {
+                    return Self::refuse(at, Why::Record);
+                }
+                goes_on
             }
             Op::B => Ok(Some((false, Some((self.target(at, inst.imm)?, *state))))),
-            // What is called finds the registers as they are here, and leaves nothing known.
+            // What is called finds the registers as they are here with no record of its
+            // own, and returns with this activation's record intact and nothing else known.
             Op::Bl => {
                 settled(state)?;
-                let edge = (self.target(at, inst.imm)?, *state);
-                *state = State::default();
+                if state.record != Record::Framed {
+                    return Self::refuse(at, Why::Record);
+                }
+                let edge = (self.target(at, inst.imm)?, State { record: Record::Unframed, ..*state });
+                *state = State::for_record(Record::Framed);
                 Ok(Some((true, Some(edge))))
             }
             Op::Bcond | Op::Cbz | Op::Cbnz | Op::Tbz | Op::Tbnz => {
@@ -235,19 +275,64 @@ impl Verifier<'_> {
                         state.drift = 0;
                     }
                 }
+                // A table entry tested for zero: nonzero is an entry of the table.
+                if state.first == First::EntryRaw && inst.rd == t0 && inst.sf && matches!(inst.op, Op::Cbz | Op::Cbnz) {
+                    let nonzero = if self.has_framed_entries { First::Entry } else { First::EntryUnframed };
+                    if inst.op == Op::Cbz {
+                        taken.first = First::Anything;
+                        state.first = nonzero;
+                    } else {
+                        taken.first = nonzero;
+                        state.first = First::Anything;
+                    }
+                }
+                // A nonzero table entry tested for bit 0: 1 needs a frame, 0 does not.
+                if matches!(state.first, First::Entry | First::EntryUnframed | First::EntryFramed)
+                    && inst.rd == t0
+                    && inst.amount == 0
+                    && matches!(inst.op, Op::Tbz | Op::Tbnz)
+                {
+                    if inst.op == Op::Tbz {
+                        taken.first = First::EntryUnframed;
+                        state.first = First::EntryFramed;
+                    } else {
+                        taken.first = First::EntryFramed;
+                        state.first = First::EntryUnframed;
+                    }
+                }
                 Ok(Some((true, Some((self.target(at, inst.imm)?, taken)))))
             }
-            Op::Br | Op::Blr => {
+            Op::Br => {
                 settled(state)?;
-                if inst.rn != t0 || state.first != First::Code {
+                if inst.rn != t0 {
                     return Self::refuse(at, Why::Indirect);
                 }
-                *state = State::default();
-                if inst.op == Op::Blr { goes_on } else { ends }
+                match (state.first, state.record) {
+                    (First::CodeUnframed, Record::Unframed) | (First::CodeFramed, Record::Framed) => ends,
+                    (First::CodeUnframed | First::CodeFramed, _) => Self::refuse(at, Why::Record),
+                    _ => Self::refuse(at, Why::Indirect),
+                }
+            }
+            Op::Blr => {
+                settled(state)?;
+                if inst.rn != t0 || state.first != First::CodeUnframed {
+                    return Self::refuse(at, Why::Indirect);
+                }
+                if state.record != Record::Framed {
+                    return Self::refuse(at, Why::Record);
+                }
+                *state = State::for_record(Record::Framed);
+                goes_on
             }
             Op::Ret => {
                 settled(state)?;
-                if inst.rn == LR { ends } else { Self::refuse(at, Why::Indirect) }
+                if inst.rn != LR {
+                    return Self::refuse(at, Why::Indirect);
+                }
+                if state.record != Record::Unframed {
+                    return Self::refuse(at, Why::Record);
+                }
+                ends
             }
             // A place where the code ends on purpose.
             Op::Illegal => match self.traps.get(&at) {
@@ -332,11 +417,15 @@ impl Verifier<'_> {
             return Self::refuse(at, Why::Register);
         }
         // From an entry of the table to the code it stands for, and past the flag in it.
-        let entry = (state.first, state.second) == (First::Entry, Second::Slot) && Self::reg(inst, Add, t0, t1, t0);
-        let flag = state.first == First::Code && Self::imm(inst, Sub, t0, t0, 1);
+        let code = match (state.first, state.second) {
+            (First::EntryUnframed, Second::Slot) if Self::reg(inst, Add, t0, t1, t0) => Some(First::CodeUnframed),
+            (First::EntryFramed, Second::Slot) if Self::reg(inst, Add, t0, t1, t0) => Some(First::CodeFlagged),
+            (First::CodeFlagged, _) if Self::imm(inst, Sub, t0, t0, 1) => Some(First::CodeFramed),
+            _ => None,
+        };
         self.computed(inst, state);
-        if entry || flag {
-            state.first = First::Code;
+        if let Some(code) = code {
+            state.first = code;
         }
         Ok((true, None))
     }

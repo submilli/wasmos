@@ -15,14 +15,25 @@ pub(super) const STACK: u8 = OWNED.stack;
 pub(super) const T0: u8 = OWNED.t0;
 pub(super) const T1: u8 = OWNED.t1;
 
-/// Where the words of a test are: after the header, and where the code is entered.
-pub(super) const FIRST: u32 = header::WORDS + 2;
+/// Where the words of a test are: after the header, a framed-jump stub, and where the code
+/// is entered.
+pub(super) const FIRST: u32 = header::WORDS + 4;
 
-/// Words of a header whose every word goes to where the code is entered, which tells the
-/// frame where the helpers' stubs are.
+/// Words of a header whose unframed entries go to where the code is entered (which tells
+/// the frame where the helpers' stubs are), and whose framed-jump entry pops its record
+/// and returns.
 pub(super) fn header() -> Vec<u32> {
-    let mut words: Vec<u32> = (0..header::WORDS).map(|at| asm::b((header::WORDS - at) as i32)).collect();
-    words.push(asm::adr(T1, header::HELPERS as i32 - header::WORDS as i32 * 4));
+    let entry = header::WORDS + 2;
+    let framed = header::WORDS;
+    let mut words: Vec<u32> = (0..header::WORDS)
+        .map(|at| {
+            let target = if at == header::FRAMED_JUMP / 4 { framed } else { entry };
+            asm::b((target - at) as i32)
+        })
+        .collect();
+    words.push(asm::ldp(asm::Index::Post, 30, T1, asm::SP, 16));
+    words.push(asm::RET);
+    words.push(asm::adr(T1, header::HELPERS as i32 - entry as i32 * 4));
     words.push(asm::stur(T1, 29, slot::offset(slot::HELPERS)));
     words
 }

@@ -22,29 +22,47 @@
 //! - **Instructions.** Only the ones listed here: none that asks the kernel, changes a
 //!   system register other than the flags, or is not an instruction.
 //!
-//! What a register holds is followed along the code in one pass (`State`). Where branches
-//! meet, it is what they agree on; where a branch comes from further down, or the table
-//! leads, nothing is known. That is why the code is laid out so that whatever relies on
-//! a register branches forward (`table`).
+//! - **Records.** Every path keeps its 16-byte record on the host stack balanced: code
+//!   without a record keeps the caller's return address in `x30` (never clobbering it with
+//!   a call and never popping), pushes at most one record to become framed, and returns
+//!   only after popping its own record (or through the reset sequence that restores `sp`
+//!   and `x30` from the entry thunk's frame). Every branch join, table entry, and
+//!   cross-module entry agrees on whether a record is on the stack.
 //!
-//! Not shown here: that the records on the host stack are taken off as often as they are
-//! put on, and that no address of the host ends up in a guest register. The first is the
-//! emitter's to keep; the second gives nothing a way out of the memory.
+//! What a register holds and whether a record is on the host stack are followed across the
+//! code's control flow (`State`). Where branches meet, scratch registers take what both
+//! paths agree on, while the record state must match. Where a branch comes from further
+//! down, or the table leads, nothing is known of the scratch registers, and the stack
+//! pointer must be settled. That is why the code is laid out so that whatever relies on a
+//! scratch register branches forward (`table`).
+//!
+//! Not shown here: that no address of the host ends up in a guest register, which gives
+//! nothing a way out of the memory.
 
 mod far;
 #[cfg(test)]
 mod far_tests;
+#[cfg(test)]
+mod record_tests;
 mod rules;
 mod state;
 #[cfg(test)]
 mod tests;
+mod thunks;
+mod thunks_ops;
+mod thunks_state;
+#[cfg(test)]
+mod thunks_tests;
 
-use std::collections::{HashMap, HashSet};
+pub use self::thunks::{verify_tail_stub, verify_thunk};
+pub use self::thunks_state::{ThunkKind, ThunkTable, ThunkVm};
+
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use wasmos_aarch64::decode::{decode_word, Inst, Op};
 
-use self::state::State;
+use self::state::{Record, State};
 use super::buffer::{Blob, Trap};
 use super::{header, Host};
 
@@ -77,6 +95,9 @@ pub enum Why {
     Table,
     /// The code is shorter than its header, where other modules' code comes in.
     Header,
+    /// Records on the host stack do not match across paths, or `ret`/`bl`/`stp`/`ldp`
+    /// disagrees with whether this activation holds a record.
+    Record,
 }
 
 impl Why {
@@ -94,6 +115,7 @@ impl Why {
             Self::Stack => "stack",
             Self::Table => "table",
             Self::Header => "header",
+            Self::Record => "record",
         }
     }
 
@@ -111,6 +133,7 @@ impl Why {
             "stack" => Some(Self::Stack),
             "table" => Some(Self::Table),
             "header" => Some(Self::Header),
+            "record" => Some(Self::Record),
             _ => None,
         }
     }
@@ -154,6 +177,11 @@ struct Verifier<'a> {
     traps: HashMap<u32, Trap>,
     /// Words that are a call or jump to another function of the module.
     calls: HashSet<u32>,
+    /// External entry points (the header words and nonzero table entries) with the record
+    /// state each expects on entry.
+    seeds: Vec<(u32, Record)>,
+    /// Whether any entry of the table has bit 0 set (framed target).
+    has_framed_entries: bool,
 }
 
 /// How an instruction, or a sequence of them, goes on.
@@ -182,6 +210,8 @@ pub fn verify(blob: &Blob, owned: Owned, host: Host) -> Result<(), Refused> {
         marks: vec![0; code as usize],
         traps: blob.traps.iter().map(|&(at, trap)| (word(at), trap)).collect(),
         calls: blob.calls.iter().map(|&(at, _)| word(at)).collect(),
+        seeds: Vec::new(),
+        has_framed_entries: false,
     };
     verifier.mark()?;
     verifier.entered()?;
@@ -225,8 +255,10 @@ impl Verifier<'_> {
         if self.code < header::WORDS {
             return Err(Refused { at: 0, why: Why::Header });
         }
-        for at in 1..header::WORDS {
+        for at in 0..header::WORDS {
             self.set(at, TARGET | UNKNOWN);
+            let record = if at == header::FRAMED_JUMP / 4 { Record::Framed } else { Record::Unframed };
+            self.seeds.push((at, record));
         }
         let entries = self.words.get(self.code as usize..).unwrap_or_default();
         if !entries.is_empty() && !entries.len().is_power_of_two() {
@@ -236,56 +268,102 @@ impl Verifier<'_> {
             if entry == 0 {
                 continue;
             }
-            // How far the code is from the entry, in bytes; bit 0 is a flag.
+            // How far the code is from the entry, in bytes; bit 0 says the target needs a frame.
             let at = self.code.saturating_add(index as u32);
             let to = self.target(at, i64::from((entry & !1) as i32)).map_err(|_| Refused { at, why: Why::Table })?;
             self.set(to, TARGET | UNKNOWN);
+            let record = if entry & 1 != 0 {
+                self.has_framed_entries = true;
+                Record::Framed
+            } else {
+                Record::Unframed
+            };
+            self.seeds.push((to, record));
         }
         Ok(())
     }
 
-    /// Follows the code from its first word to its last.
-    fn run(&self) -> Result<(), Refused> {
-        // What forward branches found where they lead.
-        let mut arriving: HashMap<u32, State> = HashMap::new();
-        // The code is entered at its first word, with nothing known.
-        let mut falls = Some(State::default());
-        let mut at = 0;
-        while at < self.code {
-            let state = if self.marked(at, UNKNOWN) {
-                if falls.is_some_and(|falls| falls.drift != 0) {
-                    return Err(Refused { at, why: Why::Stack });
+    /// Merges `incoming` into `states[to]`. Returns `true` if `to` needs to be (re-)visited.
+    fn merge(&self, states: &mut [Option<State>], from: u32, to: u32, mut incoming: State, fallthrough: bool) -> Result<bool, Refused> {
+        if self.marked(to, UNKNOWN) {
+            if incoming.drift != 0 {
+                return Err(Refused { at: if fallthrough { to } else { from }, why: Why::Stack });
+            }
+            incoming = State::for_record(incoming.record);
+        }
+        let Some(slot) = states.get_mut(to as usize) else {
+            return Err(Refused { at: from, why: Why::Branch });
+        };
+        match *slot {
+            None => {
+                *slot = Some(incoming);
+                Ok(true)
+            }
+            Some(prev) => {
+                if prev.record != incoming.record {
+                    return Err(Refused { at: if fallthrough { to } else { from }, why: Why::Record });
                 }
-                State::default()
-            } else {
-                match (falls, arriving.remove(&at)) {
-                    (Some(falls), Some(arrives)) => falls.meet(arrives),
-                    (Some(only), None) | (None, Some(only)) => only,
-                    // Nothing leads here, so it never runs: no branch with a constant
-                    // target, no entry of the table, nothing before it. Those are all the
-                    // ways there are, since a return goes behind a call.
-                    (None, None) => {
-                        at = at.saturating_add(1);
-                        continue;
-                    }
-                }
-            };
-            let step = self.step(at, state)?;
-            if let Some((to, state)) = step.edge {
-                if self.marked(to, UNKNOWN) {
-                    if state.drift != 0 {
-                        return Err(Refused { at, why: Why::Stack });
-                    }
+                let joined = prev.meet(incoming);
+                if joined != prev {
+                    *slot = Some(joined);
+                    Ok(true)
                 } else {
-                    arriving.entry(to).and_modify(|known| *known = known.meet(state)).or_insert(state);
+                    Ok(false)
                 }
             }
-            falls = step.falls;
-            at = at.saturating_add(step.words.max(1));
         }
-        // The last instruction does not run into the table.
-        if falls.is_some() {
-            return Err(Refused { at: self.code, why: Why::Branch });
+    }
+
+    /// Follows every reachable path through the code until all states reach a fixed point.
+    fn run(&self) -> Result<(), Refused> {
+        let mut states: Vec<Option<State>> = vec![None; self.code as usize];
+        let mut pending: BTreeSet<u32> = BTreeSet::new();
+        for &(at, record) in &self.seeds {
+            if let Some(slot) = states.get_mut(at as usize) {
+                match *slot {
+                    Some(prev) if prev.record != record => return Err(Refused { at, why: Why::Record }),
+                    Some(_) => {}
+                    None => {
+                        *slot = Some(State::for_record(record));
+                        pending.insert(at);
+                    }
+                }
+            }
+        }
+        let mut cur: Option<u32> = None;
+        let pop = |cur: &mut Option<u32>, pending: &mut BTreeSet<u32>| -> Option<u32> {
+            match (*cur, pending.first().copied()) {
+                (Some(c), Some(p)) if p < c => {
+                    pending.insert(c);
+                    *cur = None;
+                    pending.pop_first()
+                }
+                (Some(c), Some(p)) if p == c => {
+                    *cur = None;
+                    pending.pop_first()
+                }
+                (Some(_), _) => cur.take(),
+                (None, Some(_)) => pending.pop_first(),
+                (None, None) => None,
+            }
+        };
+        while let Some(at) = pop(&mut cur, &mut pending) {
+            let Some(state) = states.get(at as usize).copied().flatten() else { continue };
+            let step = self.step(at, state)?;
+            if let Some((to, edge_state)) = step.edge {
+                if self.merge(&mut states, at, to, edge_state, false)? {
+                    pending.insert(to);
+                }
+            }
+            if let Some(fall_state) = step.falls {
+                let next = at.saturating_add(step.words.max(1));
+                if next >= self.code {
+                    return Err(Refused { at: self.code, why: Why::Branch });
+                }
+                if self.merge(&mut states, at, next, fall_state, true)? {
+                    cur = Some(next);
+                }
+            }
         }
         Ok(())
     }

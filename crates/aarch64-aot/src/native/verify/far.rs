@@ -11,7 +11,7 @@
 
 use wasmos_aarch64::decode::{Inst, Mode, Op};
 
-use super::state::State;
+use super::state::{Record, State};
 use super::{Owned, Refused, Step, Verifier, Why};
 use crate::native::header;
 use crate::native::{slot, FUNC_REF_CODE};
@@ -45,7 +45,11 @@ impl Verifier<'_> {
             let jump = next(2).filter(|jump| matches!(jump.op, Op::Br | Op::Blr) && jump.rn == t1);
             return match (offset, jump) {
                 (Some(_), Some(jump)) => {
-                    let falls = (jump.op == Op::Blr).then(State::default);
+                    let expected = if jump.op == Op::Blr { Record::Framed } else { Record::Unframed };
+                    if state.record != expected {
+                        return Self::refuse(at, Why::Record);
+                    }
+                    let falls = (jump.op == Op::Blr).then(|| State::for_record(Record::Framed));
                     Ok(Some(Step { words: 3, falls, edge: None }))
                 }
                 _ => Self::refuse(at, Why::Frame),
@@ -74,6 +78,9 @@ impl Verifier<'_> {
         let shifted = |inst: &Inst, op: Op, rd: u8, rn: u8, rm: u8, kind: u8, amount: u8| {
             (inst.op, inst.sf, inst.mode, inst.rd, inst.rn, inst.rm, inst.shift, inst.amount) == (op, true, Mode::Shifted, rd, rn, rm, kind, amount)
         };
+        let way = [header::JUMP, header::FRAMED_JUMP, header::CALL]
+            .into_iter()
+            .find(|&way| Self::imm(entry, Op::Add, t1, t1, u64::from(way)));
         let well_formed = shifted(sub, Op::Sub, t1, t1, t0, 1, shift)
             && (test.op, test.rd, test.amount) == (Op::Tbnz, t1, 63)
             // Past the end, the slot read is the first: `t1` is all ones there.
@@ -85,19 +92,23 @@ impl Verifier<'_> {
             && Self::imm(tag, Op::And, t1, t1, !1)
             && (null.op, null.rd, null.sf) == (Op::Cbz, t1, true)
             && Self::load(code, t1, t1, i64::from(FUNC_REF_CODE))
-            && [header::JUMP, header::FRAMED_JUMP, header::CALL].iter().any(|&way| Self::imm(entry, Op::Add, t1, t1, u64::from(way)))
-            && matches!(jump.op, Op::Br | Op::Blr)
             && jump.rn == t1;
-        if !well_formed || state.drift != 0 {
+        let Some(way) = way else { return refused() };
+        let expected_op = if way == header::CALL { Op::Blr } else { Op::Br };
+        if !well_formed || state.drift != 0 || jump.op != expected_op {
             return refused();
+        }
+        let expected_record = if way == header::JUMP { Record::Unframed } else { Record::Framed };
+        if state.record != expected_record {
+            return Self::refuse(at, Why::Record);
         }
         // Both tests go to the same place, with the address in `t0`.
         let missed = self.target(at.saturating_add(2), test.imm)?;
         if self.target(at.saturating_add(9), null.imm)? != missed {
             return refused();
         }
-        let falls = (jump.op == Op::Blr).then(State::default);
-        Ok(Step { words: 13, falls, edge: Some((missed, State::default())) })
+        let falls = (jump.op == Op::Blr).then(|| State::for_record(Record::Framed));
+        Ok(Step { words: 13, falls, edge: Some((missed, State::for_record(state.record))) })
     }
 
     /// The code is entered at its first word by the thunk that made the frame, which is a

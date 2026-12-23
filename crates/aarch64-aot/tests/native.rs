@@ -128,6 +128,40 @@ fn code_that_was_changed_is_refused() {
     let mut blob = native.blob.clone();
     blob.words.pop();
     assert_eq!(refused(blob).map(|(_, why)| why), Some(Why::Table));
+
+    // Mutating any reachable record push or pop, or flipping a table entry's framed bit, is
+    // refused with `Why::Record`.
+    let nop = 0x9100_0000_u32; // add x0, x0, #0
+    let svc = 0xd400_0001_u32;
+    let mut tested_push = 0_usize;
+    let mut tested_pop = 0_usize;
+    for (at, &word) in native.blob.words[..native.blob.code as usize].iter().enumerate() {
+        let inst = wasmos_aarch64::decode::decode_word(word);
+        let is_push = inst.op == wasmos_aarch64::decode::Op::Stp && inst.rn == wasmos_aarch64::decode::SP && inst.imm == -16;
+        let is_pop = inst.op == wasmos_aarch64::decode::Op::Ldp && inst.rn == wasmos_aarch64::decode::SP && inst.imm == 16;
+        if (!is_push || tested_push >= 20) && (!is_pop || tested_pop >= 20) {
+            continue;
+        }
+        // Skip unreachable stubs (e.g. an unused `leave` label in a leaf function).
+        let mut probe = native.blob.clone();
+        probe.words[at] = svc;
+        if refused(probe).is_none() {
+            continue;
+        }
+        let mut blob = native.blob.clone();
+        blob.words[at] = nop;
+        let kind = if is_push { "push" } else { "pop" };
+        assert_eq!(refused(blob).map(|(_, why)| why), Some(Why::Record), "removed {kind} at word {at}");
+        if is_push {
+            tested_push += 1;
+        } else {
+            tested_pop += 1;
+        }
+    }
+    assert_eq!((tested_push, tested_pop), (20, 20), "expected reachable pushes/pops in torture.elf");
+    let mut flipped = native.blob.clone();
+    flipped.words[table + entry] ^= 1;
+    assert_eq!(refused(flipped).map(|(_, why)| why), Some(Why::Record));
 }
 
 /// A static executable of one segment that is `code`, which starts at its first word.

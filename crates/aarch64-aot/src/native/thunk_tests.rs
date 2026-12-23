@@ -1,10 +1,10 @@
 //! The thunks, run on the reference executor as the host's processor runs them.
 //!
-//! `verify` reads the guest's code and not these, which are a few fixed sequences. What
-//! they are for is checked here instead: every register of the thread gets from the
-//! module's globals to where the guest's code has it and back, the registers the engine's
-//! convention has a callee keep come back as they were, and the host's stack is where it
-//! was.
+//! `verify::verify_thunk` proves their host-safety invariants independently of the emitter;
+//! this module tests their functional register-shuffling behaviour on the executor: every
+//! register of the thread gets from the module's globals to where the guest's code has it
+//! and back, the registers the engine's convention has a callee keep come back as they
+//! were, and the host's stack is where it was.
 #![allow(clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use std::collections::HashMap;

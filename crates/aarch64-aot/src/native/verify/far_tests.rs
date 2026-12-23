@@ -17,37 +17,62 @@ fn helper(offset: u16) -> [u32; 3] {
     [slot_load(T1, slot::HELPERS), asm::add_imm(T1, T1, offset, false), asm::blr(T1)]
 }
 
-/// A jump to the code of another module at the address in `t0`, entering it at `way`, and
-/// the place both tests go when there is none, which tail-calls the fallback.
+/// A jump or call to the code of another module at the address in `t0`, entering it at
+/// `way`, and the place both tests go when there is none, which falls back cleanly for the
+/// current record state.
 fn far(way: u32) -> Vec<u32> {
-    let mut words = vec![
+    let framed = way != header::JUMP;
+    let is_call = way == header::CALL;
+    let mut words = Vec::new();
+    if framed {
+        words.push(asm::stp(asm::Index::Pre, 30, 3, asm::SP, -16));
+    }
+    words.extend([
         asm::stur(T0, 29, slot::offset(slot::ARG)),
         slot_load(T1, slot::CODE_DIRECTORY_LAST),
         asm::sub_shift(T1, T1, T0, 1, 16),
-        asm::tbz(true, T1, 63, 11),
+        asm::tbz(true, T1, 63, if is_call { 13 } else { 11 }),
         asm::bic_shift(T1, T0, T1, 2, 63),
         asm::lsr(T1, T1, 16),
         slot_load(T0, slot::CODE_DIRECTORY),
         asm::ldr_index(T1, T0, T1),
         slot_load(T0, slot::ARG),
         asm::and_imm(T1, T1, !1).unwrap_or(asm::UDF),
-        asm::cbz(false, true, T1, 4),
+        asm::cbz(false, true, T1, if is_call { 6 } else { 4 }),
         asm::ldr(T1, T1, u16::from(FUNC_REF_CODE)),
         asm::add_imm(T1, T1, way as u16, false),
-        asm::br(T1),
-    ];
-    words.extend(helper(0).iter().take(2));
-    words.push(asm::br(T1));
+        if is_call { asm::blr(T1) } else { asm::br(T1) },
+    ]);
+    if is_call {
+        words.push(asm::ldp(asm::Index::Post, 30, T1, asm::SP, 16));
+        words.push(asm::RET);
+    }
+    if framed {
+        words.extend(helper(0));
+        words.push(asm::ldp(asm::Index::Post, 30, T1, asm::SP, 16));
+        words.push(asm::RET);
+    } else {
+        words.extend(helper(0).iter().take(2));
+        words.push(asm::br(T1));
+    }
     words
 }
 
 #[test]
 fn a_helper_is_called_through_the_stubs_the_frame_names() {
-    let mut call = helper(0).to_vec();
+    let mut call = vec![asm::stp(asm::Index::Pre, 30, asm::ZR, asm::SP, -16)];
+    call.extend(helper(0));
+    call.push(asm::ldp(asm::Index::Post, 30, T1, asm::SP, 16));
     call.push(asm::RET);
     assert_eq!(why(&call, &[]), None);
+    // Calling a helper with `blr` without a record on the host stack is refused.
+    let mut unframed_call = helper(0).to_vec();
+    unframed_call.push(asm::RET);
+    assert_eq!(why(&unframed_call, &[]), Some(Why::Record));
     let last = (header::STUBS as u16 - 1) * 4;
     assert_eq!(why(&[helper(last)[0], helper(last)[1], asm::br(T1)], &[]), None);
+    // Tail-calling a helper while holding a record leaks it.
+    assert_eq!(why(&[asm::stp(asm::Index::Pre, 30, asm::ZR, asm::SP, -16), helper(last)[0], helper(last)[1], asm::br(T1)], &[]), Some(Why::Record));
     // Past the stubs, into the middle of one, or through another register.
     assert_eq!(why(&[helper(last + 4)[0], helper(last + 4)[1], asm::br(T1)], &[]), Some(Why::Frame));
     assert_eq!(why(&[helper(2)[0], helper(2)[1], asm::br(T1)], &[]), Some(Why::Frame));
@@ -69,15 +94,16 @@ fn the_code_is_entered_where_the_frame_is_told_its_helpers() {
     code.push(asm::RET);
     assert_eq!(read_all(&code, Vec::new(), &[]), Ok(()));
     // Other stubs, or another slot.
+    let entry = header::WORDS as usize + 2;
     let mut other = code.clone();
-    other[header::WORDS as usize] = asm::adr(T1, header::HELPERS as i32 - header::WORDS as i32 * 4 + 4);
+    other[entry] = asm::adr(T1, header::HELPERS as i32 - entry as i32 * 4 + 4);
     assert_eq!(read_all(&other, Vec::new(), &[]), Err((0, Why::Header)));
     let mut slot = code.clone();
-    slot[header::WORDS as usize + 1] = asm::stur(T1, 29, slot::offset(slot::ARG));
+    slot[entry + 1] = asm::stur(T1, 29, slot::offset(slot::ARG));
     assert_eq!(read_all(&slot, Vec::new(), &[]), Err((0, Why::Header)));
     // Entered somewhere else.
     let mut elsewhere = code.clone();
-    elsewhere[0] = asm::b(header::WORDS as i32 + 2);
+    elsewhere[0] = asm::b(entry as i32 + 2);
     assert_eq!(read_all(&elsewhere, Vec::new(), &[]), Err((0, Why::Header)));
     // Shorter than a header.
     assert_eq!(read_all(&[asm::RET], Vec::new(), &[]), Err((0, Why::Header)));

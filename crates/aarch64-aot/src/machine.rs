@@ -10,7 +10,8 @@ use wasmtime_internal_cranelift::{ForeignMachineCode, ForeignMachineCx};
 
 use crate::lower::Layout;
 use crate::native::thunk::{self, Table, Vm};
-use crate::native::{Blob, Callee, Funcs, Host, Native, Role, CODE_ALIGNMENT};
+use crate::native::verify::{self, Owned, ThunkKind, ThunkTable, ThunkVm};
+use crate::native::{Blob, Callee, Funcs, Helper, Host, Native, Role, CODE_ALIGNMENT};
 
 /// What an access reaches past the address its base register holds, in either direction:
 /// the largest offset an instruction has. The engine's guard is to be longer.
@@ -18,6 +19,20 @@ const REACH: u64 = 1 << 16;
 
 fn unsupported(what: &str) -> WasmError {
     WasmError::Unsupported(format!("native AArch64 code: {what}"))
+}
+
+fn thunk_vm(vm: &Vm) -> ThunkVm<'_> {
+    ThunkVm {
+        globals: &vm.globals,
+        imported: vm.imported,
+        code_directory: vm.code_directory.map(|t| ThunkTable { at: t.at, imported: t.imported, base: t.base, length: t.length }),
+        memory: vm.memory,
+        memory_base: vm.memory_base,
+        store: vm.store,
+        epoch: vm.epoch,
+        deadline: vm.deadline,
+        stack_limit: vm.stack_limit,
+    }
 }
 
 /// The body of the native function with `role`, which is not one compiled from IR;
@@ -32,6 +47,7 @@ pub(crate) fn body(
     cx: &ForeignMachineCx<'_>,
 ) -> WasmResult<ForeignMachineCode> {
     let too_large = || unsupported("the context is too large");
+    let owned = Owned { mem: native.regs.mem, stack: native.regs.stack(), t0: native.regs.t0, t1: native.regs.t1 };
     let made;
     let (blob, alignment) = match role {
         // The code finds its table from the page it is in.
@@ -39,18 +55,29 @@ pub(crate) fn body(
         // Without code of the program there is nothing to move the registers for.
         Role::Enter | Role::Run if !native.is_built() => {
             made = thunk::enter_compiled();
+            verify::verify_tail_stub(&made, Callee::Compiled(Helper::Fallback))
+                .map_err(|refused| unsupported(&format!("tail stub verifier refused at {refused}")))?;
             (&made, None)
         }
         Role::Enter => {
-            made = thunk::enter(&native.regs, &vm(cx, code_directory)?, native.host).ok_or_else(too_large)?;
+            let layout = vm(cx, code_directory)?;
+            made = thunk::enter(&native.regs, &layout, native.host).ok_or_else(too_large)?;
+            verify::verify_thunk(&made, ThunkKind::Enter, owned, &thunk_vm(&layout), native.host)
+                .map_err(|refused| unsupported(&format!("entry thunk verifier refused at {refused}")))?;
             (&made, None)
         }
         Role::Run => {
-            made = thunk::run(&native.regs, &vm(cx, code_directory)?, native.host).ok_or_else(too_large)?;
+            let layout = vm(cx, code_directory)?;
+            made = thunk::run(&native.regs, &layout, native.host).ok_or_else(too_large)?;
+            verify::verify_thunk(&made, ThunkKind::Run, owned, &thunk_vm(&layout), native.host)
+                .map_err(|refused| unsupported(&format!("run thunk verifier refused at {refused}")))?;
             (&made, None)
         }
         Role::Callee(Callee::Thunk(helper) | Callee::Compiled(helper)) => {
-            made = thunk::helper(&native.regs, &vm(cx, code_directory)?, native.host, helper).ok_or_else(too_large)?;
+            let layout = vm(cx, code_directory)?;
+            made = thunk::helper(&native.regs, &layout, native.host, helper).ok_or_else(too_large)?;
+            verify::verify_thunk(&made, ThunkKind::Helper(helper), owned, &thunk_vm(&layout), native.host)
+                .map_err(|refused| unsupported(&format!("helper thunk verifier refused at {refused}")))?;
             (&made, None)
         }
     };
@@ -64,7 +91,10 @@ pub(crate) fn body(
 pub(crate) fn resume_stub(resume: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<ForeignMachineCode> {
     let mut names = PrimaryMap::new();
     let target = names.push(cx.func_name(resume));
-    let buffer = finish(&thunk::tail_stub(), &|_| None, &mut |_| target)?;
+    let stub = thunk::tail_stub();
+    verify::verify_tail_stub(&stub, Callee::Compiled(Helper::Fallback))
+        .map_err(|refused| unsupported(&format!("resume stub verifier refused at {refused}")))?;
+    let buffer = finish(&stub, &|_| None, &mut |_| target)?;
     Ok(ForeignMachineCode { buffer, names, alignment: None })
 }
 

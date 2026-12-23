@@ -1,0 +1,375 @@
+//! Abstract state for verifying the entry and helper thunks (`thunks`).
+//!
+//! Tracks pointer provenance (`VMContext`, `VMStoreContext`, linear memory, code directory,
+//! globals), stack-limit and guest-SP proofs, host frame slots, callee-saved registers,
+//! `FPCR` mode, and host stack discipline across the thunk's control-flow graph.
+
+use crate::native::{slot, Helper};
+
+/// Which thunk a finished blob is supposed to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThunkKind {
+    /// Entry thunk called by compiled guest code (`Role::Enter`).
+    Enter,
+    /// Top-level entry thunk that loops while deadline has not passed (`Role::Run`).
+    Run,
+    /// Helper thunk called by native code (`Callee::Thunk(helper)`).
+    Helper(Helper),
+}
+
+/// Where the engine keeps a table's definition (offsets in bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThunkTable {
+    pub at: u32,
+    pub imported: bool,
+    pub base: u32,
+    pub length: u32,
+}
+
+/// Where the engine keeps what a thunk reads and writes (offsets in bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThunkVm<'a> {
+    pub globals: &'a [u32],
+    pub imported: Option<u32>,
+    pub code_directory: Option<ThunkTable>,
+    pub memory: u32,
+    pub memory_base: u32,
+    pub store: u32,
+    pub epoch: u32,
+    pub deadline: u32,
+    pub stack_limit: u32,
+}
+
+/// Abstract value of a general-purpose host register (`x0`..`x30`) or frame slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Val {
+    #[default]
+    Any,
+    /// A known 64-bit constant (built by `movz`/`movk`).
+    Const(u64),
+    /// Trusted `VMContext` pointer.
+    VmCtx,
+    /// `VMContext + offset` (disambiguated on dereference or further addition).
+    VmCtxOff(u32),
+    /// Base address of the first defined global in the register file.
+    Globals,
+    /// `Globals + delta`, pointing at a single global.
+    GlobalPtr(u32),
+    /// Trusted `VMStoreContext` pointer (`*[VMContext + store]`).
+    StoreCtx,
+    /// Trusted `VMMemoryDefinition` pointer (`*[VMContext + memory]`).
+    MemDef,
+    /// Base address of linear memory (`*[MemDef + memory_base]`).
+    MemBase,
+    /// Address of the engine's epoch counter (`*[VMContext + epoch]`).
+    EpochPtr,
+    /// Trusted `VMTableDefinition` pointer for the code directory.
+    TableDef,
+    /// Code directory base pointer (`*[TableDef + base]`).
+    CodeDirBase,
+    /// Code directory length (`*[TableDef + length]`).
+    CodeDirLen,
+    /// `CodeDirLen - 1` (`u64::MAX` when empty).
+    CodeDirLast,
+    /// Engine epoch deadline (`*[StoreCtx + deadline]`).
+    Deadline,
+    /// Engine host stack limit (`*[StoreCtx + stack_limit]`).
+    StackLimit,
+    /// `StackLimit + reserve`: valid as `slot::LIMIT` once `sp - headroom >= StackLimit + reserve`.
+    ReserveLimit(u64),
+    /// Proven `>= StackLimit` and `<= sp - headroom` (with `headroom > 0`).
+    CheckedLimit,
+    /// `sp - StackLimit`.
+    StackRoom,
+    /// `sp - StackLimit - headroom` (bit 63 == 0 iff `sp - headroom >= StackLimit`).
+    HeadroomTest(u64),
+    /// `sp - StackLimit - headroom - reserve` (bit 63 == 0 iff `sp - headroom >= StackLimit + reserve`).
+    ReserveTest { headroom: u64, reserve: u64 },
+    /// Raw guest stack pointer read from the `SP` global.
+    GuestSp,
+    /// `GuestSp - NULL_PAGE`.
+    GuestSpLowered,
+    /// `(GuestSp - NULL_PAGE) >> address_bits` (0 iff `GuestSp` is in bounds).
+    GuestSpTest,
+    /// `(GuestSp - NULL_PAGE) & space` (after `GuestSp` was tested).
+    GuestSpCut,
+    /// `MemBase + ((GuestSp - NULL_PAGE) & space)`.
+    GuestSpBased,
+    /// `MemBase + ((GuestSp - NULL_PAGE) & space) + NULL_PAGE`.
+    ValidStack,
+    /// Host `FPCR` saved before switching to the guest floating-point model.
+    HostFpcr,
+    /// Address of word `target` in this thunk (`adr`).
+    CodeAddr(u32),
+    /// Frame pointer established by the entry thunk (`x29`).
+    FramePtr,
+    /// Untouched entry value of host register `reg`.
+    EntryReg(u8),
+    /// Immutable engine slot already populated when a helper thunk is entered.
+    EntrySlot,
+}
+
+/// Abstract value of a callee-saved double register (`d8`..`d15`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DVal {
+    #[default]
+    Any,
+    EntryD(u8),
+}
+
+/// Host stack discipline state within a thunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpState {
+    /// Entry thunk: `sp` at caller's entry value.
+    Entry,
+    /// Entry thunk: `stp x29, x30, [sp, #-16]!` executed; `x29` not yet moved.
+    PushedFpLr,
+    /// Entry thunk: `x29 == sp` (above the frame allocation).
+    FrameBase,
+    /// Entry thunk: `sp == x29 - slot::FRAME` (full frame allocated).
+    Framed,
+    /// Helper thunk: `sp` at native caller's value (no helper record pushed).
+    HelperEntry,
+    /// Helper thunk: 16-byte helper record pushed (`stp x30, xzr, [sp, #-16]!`).
+    HelperRecord,
+}
+
+/// Which `FPCR` value is currently loaded in the host processor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fpcr {
+    Host,
+    Guest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ThunkState {
+    pub x: [Val; 31],
+    pub d_saved: [DVal; 8],
+    pub slots: [Val; slot::COUNT as usize],
+    pub saved_x: [Val; 10],
+    pub saved_d: [DVal; 8],
+    pub sp: SpState,
+    pub fpcr: Fpcr,
+    pub guest_sp_checked: bool,
+    pub headroom_checked: Option<u64>,
+    pub called: bool,
+}
+
+impl ThunkState {
+    /// State at word 0 of `kind`.
+    pub fn initial(kind: ThunkKind, mem: u8, stack: u8, has_code_directory: bool) -> Self {
+        let mut x = [Val::Any; 31];
+        let mut d_saved = [DVal::Any; 8];
+        let mut slots = [Val::Any; slot::COUNT as usize];
+        match kind {
+            ThunkKind::Enter | ThunkKind::Run => {
+                x[2] = Val::VmCtx;
+                x[3] = Val::EntryReg(3);
+                x[4] = Val::EntryReg(4);
+                for r in 19..=28_u8 {
+                    if let Some(cell) = x.get_mut(usize::from(r)) {
+                        *cell = Val::EntryReg(r);
+                    }
+                }
+                x[29] = Val::EntryReg(29);
+                x[30] = Val::EntryReg(30);
+                for i in 0..8_u8 {
+                    if let Some(cell) = d_saved.get_mut(usize::from(i)) {
+                        *cell = DVal::EntryD(i.saturating_add(8));
+                    }
+                }
+                Self {
+                    x,
+                    d_saved,
+                    slots,
+                    saved_x: [Val::Any; 10],
+                    saved_d: [DVal::Any; 8],
+                    sp: SpState::Entry,
+                    fpcr: Fpcr::Host,
+                    guest_sp_checked: false,
+                    headroom_checked: None,
+                    called: false,
+                }
+            }
+            ThunkKind::Helper(_) => {
+                x[29] = Val::FramePtr;
+                x[30] = Val::EntryReg(30);
+                if let Some(cell) = x.get_mut(usize::from(mem)) {
+                    *cell = Val::MemBase;
+                }
+                if let Some(cell) = x.get_mut(usize::from(stack)) {
+                    *cell = Val::ValidStack;
+                }
+                let set = |slots: &mut [Val], s: u8, v: Val| {
+                    if let Some(cell) = slots.get_mut(usize::from(s)) {
+                        *cell = v;
+                    }
+                };
+                set(&mut slots, slot::VMCTX, Val::VmCtx);
+                set(&mut slots, slot::EPOCH, Val::EpochPtr);
+                set(&mut slots, slot::DEADLINE, Val::Deadline);
+                set(&mut slots, slot::LIMIT, Val::CheckedLimit);
+                set(&mut slots, slot::MEM, Val::MemBase);
+                set(&mut slots, slot::HOST_FPCR, Val::HostFpcr);
+                set(&mut slots, slot::RETURN, Val::EntrySlot);
+                set(&mut slots, slot::HELPERS, Val::EntrySlot);
+                if has_code_directory {
+                    set(&mut slots, slot::CODE_DIRECTORY, Val::CodeDirBase);
+                    set(&mut slots, slot::CODE_DIRECTORY_LAST, Val::CodeDirLast);
+                }
+                Self {
+                    x,
+                    d_saved,
+                    slots,
+                    saved_x: [Val::Any; 10],
+                    saved_d: [DVal::Any; 8],
+                    sp: SpState::HelperEntry,
+                    fpcr: Fpcr::Guest,
+                    guest_sp_checked: true,
+                    headroom_checked: None,
+                    called: false,
+                }
+            }
+        }
+    }
+
+    /// Joins two states at a control-flow merge. Returns `None` if `sp` or `fpcr` disagree.
+    pub fn join(self, other: Self) -> Option<Self> {
+        if self.sp != other.sp || self.fpcr != other.fpcr {
+            return None;
+        }
+        let join_val = |a: Val, b: Val| if a == b { a } else { Val::Any };
+        let join_d = |a: DVal, b: DVal| if a == b { a } else { DVal::Any };
+        let mut x = self.x;
+        for (a, &b) in x.iter_mut().zip(&other.x) {
+            *a = join_val(*a, b);
+        }
+        let mut d_saved = self.d_saved;
+        for (a, &b) in d_saved.iter_mut().zip(&other.d_saved) {
+            *a = join_d(*a, b);
+        }
+        let mut slots = self.slots;
+        for (a, &b) in slots.iter_mut().zip(&other.slots) {
+            *a = join_val(*a, b);
+        }
+        let mut saved_x = self.saved_x;
+        for (a, &b) in saved_x.iter_mut().zip(&other.saved_x) {
+            *a = join_val(*a, b);
+        }
+        let mut saved_d = self.saved_d;
+        for (a, &b) in saved_d.iter_mut().zip(&other.saved_d) {
+            *a = join_d(*a, b);
+        }
+        let headroom_checked = match (self.headroom_checked, other.headroom_checked) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+        };
+        Some(Self {
+            x,
+            d_saved,
+            slots,
+            saved_x,
+            saved_d,
+            sp: self.sp,
+            fpcr: self.fpcr,
+            guest_sp_checked: self.guest_sp_checked && other.guest_sp_checked,
+            headroom_checked,
+            called: self.called && other.called,
+        })
+    }
+
+    /// State after `bl Callee::Code` returns in an entry thunk.
+    pub fn after_code_call(&self, mem: u8, stack: u8) -> Self {
+        let mut x = [Val::Any; 31];
+        x[29] = Val::FramePtr;
+        if let Some(cell) = x.get_mut(usize::from(mem)) {
+            *cell = Val::MemBase;
+        }
+        if let Some(cell) = x.get_mut(usize::from(stack)) {
+            *cell = Val::ValidStack;
+        }
+        let mut slots = [Val::Any; slot::COUNT as usize];
+        for keep in [
+            slot::VMCTX,
+            slot::EPOCH,
+            slot::DEADLINE,
+            slot::LIMIT,
+            slot::MEM,
+            slot::HOST_FPCR,
+            slot::RETURN,
+            slot::CODE_DIRECTORY,
+            slot::CODE_DIRECTORY_LAST,
+        ] {
+            if let (Some(dst), Some(&src)) = (slots.get_mut(usize::from(keep)), self.slots.get(usize::from(keep))) {
+                *dst = src;
+            }
+        }
+        Self {
+            x,
+            d_saved: [DVal::Any; 8],
+            slots,
+            saved_x: self.saved_x,
+            saved_d: self.saved_d,
+            sp: SpState::Framed,
+            fpcr: Fpcr::Guest,
+            guest_sp_checked: self.guest_sp_checked,
+            headroom_checked: self.headroom_checked,
+            called: true,
+        }
+    }
+
+    /// State after `bl Callee::Compiled(helper)` returns in a helper thunk.
+    pub fn after_helper_call(&self) -> Self {
+        let mut x = [Val::Any; 31];
+        x[29] = Val::FramePtr;
+        let mut slots = [Val::Any; slot::COUNT as usize];
+        // The helper may move the deadline or grow the code directory, so those must be reloaded.
+        for keep in [slot::VMCTX, slot::EPOCH, slot::LIMIT, slot::MEM, slot::HOST_FPCR, slot::RETURN, slot::HELPERS] {
+            if let (Some(dst), Some(&src)) = (slots.get_mut(usize::from(keep)), self.slots.get(usize::from(keep))) {
+                *dst = src;
+            }
+        }
+        Self {
+            x,
+            d_saved: [DVal::Any; 8],
+            slots,
+            saved_x: [Val::Any; 10],
+            saved_d: [DVal::Any; 8],
+            sp: SpState::HelperRecord,
+            fpcr: Fpcr::Host,
+            guest_sp_checked: false,
+            headroom_checked: None,
+            called: true,
+        }
+    }
+
+    pub fn get_x(&self, reg: u8) -> Val {
+        self.x.get(usize::from(reg)).copied().unwrap_or(Val::Any)
+    }
+
+    pub fn set_x(&mut self, reg: u8, val: Val) {
+        if let Some(cell) = self.x.get_mut(usize::from(reg)) {
+            *cell = val;
+        }
+    }
+
+    pub fn get_slot(&self, idx: u8) -> Val {
+        self.slots.get(usize::from(idx)).copied().unwrap_or(Val::Any)
+    }
+
+    pub fn set_slot(&mut self, idx: u8, val: Val) {
+        if let Some(cell) = self.slots.get_mut(usize::from(idx)) {
+            *cell = val;
+        }
+    }
+
+    /// Promotes `ReserveLimit(reserve)` to `CheckedLimit` across all registers when the
+    /// reserve check succeeds.
+    pub fn promote_reserve(&mut self, reserve: u64) {
+        for val in &mut self.x {
+            if *val == Val::ReserveLimit(reserve) {
+                *val = Val::CheckedLimit;
+            }
+        }
+    }
+}
