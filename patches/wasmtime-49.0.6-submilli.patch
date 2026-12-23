@@ -1438,7 +1438,7 @@ index df0092a..fcc52cc 100644
      });
      unsafe {
 diff --git a/src/runtime/vm/sys/unix/signals.rs b/src/runtime/vm/sys/unix/signals.rs
-index 4f80189..4b6c3b8 100644
+index 4f80189..6211067 100644
 --- a/src/runtime/vm/sys/unix/signals.rs
 +++ b/src/runtime/vm/sys/unix/signals.rs
 @@ -1,7 +1,7 @@
@@ -1471,7 +1471,7 @@ index 4f80189..4b6c3b8 100644
              handler(signum, siginfo, context)
          });
  
-@@ -343,6 +346,91 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+@@ -343,6 +346,98 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
      }
  }
  
@@ -1488,10 +1488,17 @@ index 4f80189..4b6c3b8 100644
 +            x.copy_from_slice(&cx.uc_mcontext.regs);
 +            let mut v = [0_u128; 32];
 +            // Walk Linux's `_aarch64_ctx` records in `__reserved` for `FPSIMD_MAGIC` (0x46508001).
++            // `libc::mcontext_t.__reserved` is private on `aarch64-unknown-linux-gnu`; it sits
++            // at the 16-byte-aligned offset immediately after `pstate` in `struct sigcontext`.
 +            let reserved = unsafe {
++                let mc_start = core::ptr::addr_of!(cx.uc_mcontext).cast::<u8>();
++                let mc_size = core::mem::size_of_val(&cx.uc_mcontext);
++                let after_pstate = core::ptr::addr_of!(cx.uc_mcontext.pstate).add(1).cast::<u8>();
++                let rel = (after_pstate as usize).saturating_sub(mc_start as usize);
++                let reserved_off = (rel + 15) & !15;
 +                core::slice::from_raw_parts(
-+                    core::ptr::addr_of!(cx.uc_mcontext.__reserved).cast::<u8>(),
-+                    core::mem::size_of_val(&cx.uc_mcontext.__reserved),
++                    mc_start.add(reserved_off),
++                    mc_size.saturating_sub(reserved_off),
 +                )
 +            };
 +            let mut off = 0_usize;

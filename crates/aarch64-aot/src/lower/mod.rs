@@ -471,7 +471,8 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
                 self.materialize_flags();
                 return self.terminator(pc, &inst, block.term, dirty, flow);
             }
-            if flow::accesses(&inst) {
+            let is_access = flow::accesses(&inst);
+            if is_access {
                 if self.hart.is_some() {
                     // What a fault here is traced back to the instruction by, and the registers
                     // the interpreter needs to run it again (`region`).
@@ -485,6 +486,11 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
                 }
             }
             self.inst(pc, &inst)?;
+            if is_access {
+                // Prevent Cranelift's x86-64 backend from sinking a trapping load into a
+                // subsequent arithmetic/compare instruction with a different `srcloc`.
+                self.cx.builder.ins().sequence_point();
+            }
             self.dirty |= inst.uses_defs().1;
         }
         match block.term {
