@@ -59,6 +59,7 @@ pub(crate) struct LinkAbi {
     pub(crate) directory: &'static str,
     pub(crate) arrive: &'static str,
     pub(crate) bias: &'static str,
+    pub(crate) base_pc: &'static str,
     /// Where the modules' code of their own instructions is (`docs/arch.md` §8.17): the
     /// executable's second directory, which holds each module's function `code`.
     pub(crate) code_directory: &'static str,
@@ -97,6 +98,7 @@ static AARCH64: LinkAbi = {
         directory: link::DIRECTORY,
         arrive: link::ARRIVE,
         bias: link::BIAS,
+        base_pc: link::BASE_PC,
         code_directory: link::CODE_DIRECTORY,
         code: link::CODE,
         signal: Some(link::SIGNAL),

@@ -138,6 +138,36 @@ impl Regs {
         (local, loans)
     }
 
+    /// Reconstructs a [`Regs`] from serialized parts (`native::meta`).
+    #[must_use]
+    pub const fn from_parts(home: [Home; 32], mem: u8, t0: u8, t1: u8) -> Self {
+        Self { home, mem, t0, t1 }
+    }
+
+    /// Returns a copy of this canonical plan with borrowing-loop `loans` applied.
+    #[must_use]
+    pub fn apply_loans(&self, loans: &[Loan]) -> Self {
+        let mut local = self.clone();
+        for loan in loans {
+            for reg in 0..31_u8 {
+                match self.home(reg) {
+                    Home::Frame(slot) if slot == loan.slot => {
+                        if let Some(place) = local.home.get_mut(usize::from(reg)) {
+                            *place = Home::Reg(loan.host);
+                        }
+                    }
+                    Home::Reg(host) if host == loan.host => {
+                        if let Some(place) = local.home.get_mut(usize::from(reg)) {
+                            *place = Home::Frame(loan.park);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        local
+    }
+
     pub fn home(&self, reg: Reg) -> Home {
         let index = if reg == SP { 31 } else { usize::from(reg) };
         self.home.get(index).copied().unwrap_or(Home::Frame(0))

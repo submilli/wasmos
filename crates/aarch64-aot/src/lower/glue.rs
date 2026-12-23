@@ -300,3 +300,20 @@ pub fn poll_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRes
     cx.builder.seal_all_blocks();
     Ok(())
 }
+
+/// `__a64_fault_resume(pc)`: entry point for a replacement fiber after a trapping guest
+/// instruction whose fault signal was queued for a handler (`docs/abi.md` §18.6). Delivers
+/// the queued signal through `__a64_signal(pc)` and tail-calls `__a64_enter(handler)` so the
+/// fiber can later unwind for `fork` or exit identically to `_start`.
+pub fn fault_resume_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    let Some(&pc) = cx.params().first() else {
+        cx.trap_unreachable();
+        return Ok(());
+    };
+    let Some(handler) = cx.call(layout.signals.deliver_func, &[pc])?.and_then(|results| results.first().copied()) else {
+        return Ok(());
+    };
+    cx.return_call(layout.enter_func, &[handler])?;
+    cx.builder.seal_all_blocks();
+    Ok(())
+}

@@ -40,7 +40,7 @@ mod system;
 mod thread;
 
 pub use fault::{fault_function, resume_function, trap_function};
-pub use glue::{enter_function, poll_function, start_function, unknown_function};
+pub use glue::{enter_function, fault_resume_function, poll_function, start_function, unknown_function};
 pub use indirect::{arrive_function, fallback_function, route_function};
 pub use region::region_function;
 pub use signal::{deliver_function, sigreturn_function};
@@ -254,16 +254,9 @@ pub(crate) struct Lower<'l, 'a, 'f, 'e> {
     has_store_exclusive: bool,
     /// The address of the instruction being lowered.
     at: u64,
-    /// The registers changed since the register file was last written: what a fault in the
-    /// instruction being lowered stores (`fault`).
+    /// The registers changed since the register file was last written: flushed before every
+    /// memory access so a fault leaves the register file exact (`flow`).
     dirty: RegSet,
-    /// Whether the instruction being lowered stores them before its null test (`flow`).
-    sync: bool,
-    /// The block every null-pointer fault in the function jumps to (`fault`).
-    fault: Option<ir::Block>,
-    /// The registers whose value an access in this block has already tested for the null
-    /// page (`fault`).
-    checked: RegSet,
     /// Floating-point registers whose low bits are known as a scalar in this block (`fp`).
     scalars: [Option<Value>; 32],
     exits: exits::Exits,
@@ -325,9 +318,6 @@ pub fn guest_function(
         has_store_exclusive,
         at: 0,
         dirty: 0,
-        sync: false,
-        fault: None,
-        checked: 0,
         scalars: [None; 32],
         exits: exits::Exits::default(),
         bias: None,
@@ -341,7 +331,6 @@ pub fn guest_function(
         lower.block(i, block, &flow)?;
     }
     lower.polls()?;
-    lower.fault_exit()?;
     lower.fill_exits()?;
     lower.cx.builder.seal_all_blocks();
     Ok(())
@@ -370,7 +359,6 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
     }
 
     fn set_x(&mut self, reg: Reg, value: Value) {
-        self.checked &= !xbit(reg);
         if let Some(&var) = self.xv.get(usize::from(reg)).filter(|_| reg != ZR) {
             self.cx.builder.def_var(var, value);
         }
@@ -468,7 +456,6 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
         self.region_tick(block.insts.len());
         let dirty = flow.dirty_at_end(index);
         self.dirty = flow.dirty_in(index);
-        self.checked = 0;
         self.scalars = [None; 32];
         self.flags.enter_block();
         let mut insts = block.insts.iter().peekable();
@@ -477,21 +464,25 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
             let loc = self.region_loc;
             if self.hart.is_some() {
                 self.region_loc = loc.saturating_add(1);
-            } else if !self.twin {
-                // A twin reports no source locations: its function-level range in the debug
-                // address space is not the original function's.
+            } else {
                 self.cx.set_srcloc(self.layout.srcloc(pc));
             }
             if insts.peek().is_none() && !matches!(block.term, Term::Fall { .. }) {
                 self.materialize_flags();
                 return self.terminator(pc, &inst, block.term, dirty, flow);
             }
-            self.sync = flow.syncs_at(pc);
-            if self.hart.is_some() && flow::accesses(&inst) {
-                // What a fault here is traced back to the instruction by, and the registers
-                // the interpreter needs to run it again (`region`).
-                self.cx.set_srcloc(loc);
-                self.region_sync();
+            if flow::accesses(&inst) {
+                if self.hart.is_some() {
+                    // What a fault here is traced back to the instruction by, and the registers
+                    // the interpreter needs to run it again (`region`).
+                    self.cx.set_srcloc(loc);
+                    self.region_sync();
+                } else if self.dirty != 0 {
+                    // Keep the register file exact before every memory access so any trap can
+                    // deliver a fault signal to a guest handler (`docs/abi.md` §18.6).
+                    self.flush(self.dirty)?;
+                    self.dirty = 0;
+                }
             }
             self.inst(pc, &inst)?;
             self.dirty |= inst.uses_defs().1;

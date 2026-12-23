@@ -269,9 +269,10 @@ impl<'a> Emit<'a> {
         emit.ways_in(entries).ok_or(EmitError::LookupEncode)?;
         emit.shared();
         emit.table(&all);
-        let Self { canon, code, left, .. } = emit;
+        let Self { canon, code, left, lent, .. } = emit;
         let left = left.iter().enumerate().filter(|(_, blocks)| !blocks.is_empty()).map(|(index, _)| index);
-        let blob = code.finish().map_err(|_| EmitError::Fixup)?;
+        let mut blob = code.finish().map_err(|_| EmitError::Fixup)?;
+        blob.meta = super::meta::encode(&canon, &lent);
         Ok(Native { regs: canon, blob, host, stats, compiled: Some(compiled(program, left)), not_built: None })
     }
 

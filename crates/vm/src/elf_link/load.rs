@@ -168,7 +168,9 @@ impl Interp {
             linker.write(store, memory, base)?;
             let (module, bias) = object_module(os, interp.arch, &linker.bytes, &linker.layout, base, &linker.path)?;
             let code = code_at(&linker.layout, base);
-            linked.bind(os.linker(), store, memory, BoundObject { path: linker.path, module, bias, code }).await?;
+            linked
+                .bind(os.linker(), store, memory, BoundObject { path: linker.path, module, bias, base_pc: None, code })
+                .await?;
             linked.set_pc(store, base.wrapping_add(linker.layout.entry))?;
             described.push((AT_BASE, base));
         }
@@ -226,7 +228,7 @@ pub(crate) async fn map_code(
         if linked.has(&module, bias) {
             return Ok(());
         }
-        let object = BoundObject { path, module, bias, code: code_at(&layout, base) };
+        let object = BoundObject { path, module, bias, base_pc: None, code: code_at(&layout, base) };
         linked.bind(os.linker(), store, *memory, object).await
     };
     match bound.await {

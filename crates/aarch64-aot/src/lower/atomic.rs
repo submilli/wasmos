@@ -13,8 +13,9 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I16, I32, I64, I8};
-use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, MemFlagsData, TrapCode, Type, Value};
+use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, MemFlagsData, Type, Value};
 use wasmtime_environ::WasmResult;
+use wasmtime_internal_cranelift::TRAP_HEAP_MISALIGNED;
 
 use super::mem::Place;
 use super::{Layout, Lower};
@@ -49,7 +50,7 @@ impl Lower<'_, '_, '_, '_> {
         let place = Place { index: addr, offset: 0, back: None };
         let access = self.access(inst, &place, bytes)?;
         let misaligned = self.cx.builder.ins().band_imm_s(addr, i64::from(bytes).wrapping_sub(1));
-        self.cx.builder.ins().trapnz(misaligned, TrapCode::HEAP_OUT_OF_BOUNDS);
+        self.cx.builder.ins().trapnz(misaligned, TRAP_HEAP_MISALIGNED);
         Ok(access)
     }
 
@@ -147,7 +148,7 @@ impl Lower<'_, '_, '_, '_> {
         let total = if pair { bytes.wrapping_mul(2) } else { bytes };
         let (addr, flags) = self.native(guest, 0, total);
         let misaligned = self.cx.builder.ins().band_imm_s(guest, i64::from(total).wrapping_sub(1));
-        self.cx.builder.ins().trapnz(misaligned, TrapCode::HEAP_OUT_OF_BOUNDS);
+        self.cx.builder.ins().trapnz(misaligned, TRAP_HEAP_MISALIGNED);
         let failed = if pair && bytes == 8 {
             // The second word must still be what was read, then the first is exchanged, and
             // only then is the second stored.

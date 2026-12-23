@@ -491,6 +491,16 @@
       "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
     },
     {
+      "path": "aarch64/faults.elf",
+      "sha256": "3bf12c430e268ef639ba8da2b2d39030667eef297dadef3aecb96916c7157385",
+      "size": 38024,
+      "abi_major": 2,
+      "source": "aarch64/faults.c",
+      "expected": "aarch64/faults.expected",
+      "toolchain": "zig-0.16.0",
+      "toolchain_digest": "sha256:b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    {
       "path": "aarch64/records.elf",
       "sha256": "8ff15b3461e06c747b61106047bcec84cee5862f8af31abf8dd46a432fc1d315",
       "size": 27288,

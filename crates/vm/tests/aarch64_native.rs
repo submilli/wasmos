@@ -411,6 +411,43 @@ fn inspect_and_warm_cache_report_own_code_status() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
+#[test]
+fn fault_handlers_outside_the_null_page() {
+    assert_eq!(run(&["faults"], &["/bin/faults"], &[]), passes("faults"));
+    let repro = run(&["faults"], &["/bin/faults", "repro"], &[]);
+    assert!(repro.starts_with("recovered after ") && repro.ends_with(" calls\nstatus 0\n"), "{repro}");
+}
+
+#[test]
+fn stack_overflow_recovers_on_a_small_host_stack() {
+    ask();
+    let config = HostConfig { fiber_stack_size: 256 << 10, ..HostConfig::default() };
+    let host = Arc::new(Host::new(config).unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let repro = run_on(&host, &["faults"], &["/bin/faults", "repro"], &[]);
+    assert!(repro.starts_with("recovered after ") && repro.ends_with(" calls\nstatus 0\n"), "{repro}");
+}
+
+#[test]
+fn fault_handlers_work_from_warm_disk_cache() {
+    ask();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let cache_dir = std::env::temp_dir().join(format!("wasmos-a64-native-faults-{}-{nanos}", std::process::id()));
+    let elf = read("aarch64/faults.elf");
+    for (pass, expect_hits) in [(1_u8, 0_usize), (2, 1)] {
+        let host = Arc::new(
+            Host::new(HostConfig { cache_dir: Some(&cache_dir), ..HostConfig::default() })
+                .unwrap_or_else(|e| panic!("pass {pass}: {e:?}")),
+        );
+        host.compile(&elf).unwrap_or_else(|e| panic!("pass {pass}: compile: {e:?}"));
+        assert_eq!(host.cache_stats().map(|(hits, _)| hits), Some(expect_hits), "pass {pass}");
+        assert_eq!(run_on(&host, &["faults"], &["/bin/faults"], &[]), passes("faults"), "pass {pass}");
+    }
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
 /// Every vector. `A64_DIFF_PART=n/m` runs the `n`th of `m` parts.
 #[test]
 #[ignore = "about 170,000 vectors; run in release (CI, on the arm64 hosts)"]

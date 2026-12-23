@@ -110,6 +110,9 @@ pub struct Blob {
     /// built from, or `None` for code of its own. In order; the first is at 0, unless the
     /// code says nothing of it.
     pub pcs: Vec<(u32, Option<u64>)>,
+    /// Non-executable metadata appended after `words` in the module's text (`native::meta`).
+    /// Not part of `words`, so the verifier's power-of-two table check is unaffected.
+    pub meta: Vec<u32>,
 }
 
 impl Code {
@@ -289,7 +292,14 @@ impl Code {
             }
         }
         let code = self.data.unwrap_or(self.words.len() as u32);
-        Ok(Blob { words: self.words, code, traps: bytes(self.traps), calls: bytes(self.calls), pcs: bytes(self.pcs) })
+        Ok(Blob {
+            words: self.words,
+            code,
+            traps: bytes(self.traps),
+            calls: bytes(self.calls),
+            pcs: bytes(self.pcs),
+            meta: Vec::new(),
+        })
     }
 }
 

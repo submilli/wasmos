@@ -875,7 +875,7 @@ index 71c8883..662566e 100644
  
  #[derive(Clone)]
 diff --git a/src/runtime/trap.rs b/src/runtime/trap.rs
-index e7d79cb..47240be 100644
+index e7d79cb..7ccbb90 100644
 --- a/src/runtime/trap.rs
 +++ b/src/runtime/trap.rs
 @@ -303,7 +303,7 @@ impl WasmBacktrace {
@@ -907,12 +907,27 @@ index e7d79cb..47240be 100644
                  if wasm_trace.push(info).is_err() {
                      // Better to return a partial backtrace than none.
                      break;
-@@ -491,6 +493,61 @@ pub struct FrameInfo {
+@@ -491,6 +493,121 @@ pub struct FrameInfo {
      func_start: FilePos,
      instr: Option<FilePos>,
      symbols: Vec<FrameSymbol>,
 +    /// submilli: see [`FrameInfo::stack`].
 +    stack: Option<FrameStack>,
++}
++
++/// submilli: host arm64 CPU register state captured at a trap when
++/// [`Config::wasm_backtrace_frame_stack`](crate::Config::wasm_backtrace_frame_stack)
++/// is enabled.
++#[derive(Clone, Copy, Debug)]
++pub struct Arm64TrapRegs {
++    /// General-purpose registers `x0`..=`x30` (`x29` = fp, `x30` = lr).
++    pub x: [u64; 31],
++    /// Stack pointer `sp`.
++    pub sp: u64,
++    /// Condition flags / `PSTATE` (`NZCV` in bits 31..28).
++    pub pstate: u64,
++    /// Advanced SIMD / FP registers `v0`..=`v31` (128-bit little-endian).
++    pub v: [u128; 32],
 +}
 +
 +/// submilli: what a backtrace keeps of a frame's stack
@@ -923,15 +938,25 @@ index e7d79cb..47240be 100644
 +    fp: usize,
 +    words: Box<[usize]>,
 +    link: Option<usize>,
++    frame_top: Option<(usize, Box<[usize]>)>,
++    arm64_regs: Option<Box<Arm64TrapRegs>>,
 +}
 +
 +impl FrameStack {
-+    /// Copies the stack from `sp` up to `fp`, at most `bytes` of it.
++    /// Copies the stack from `sp` up to `fp`, at most `bytes` of it, and for
++    /// the trapping frame up to `top_bytes` directly below `fp` plus `regs`.
 +    ///
 +    /// # Safety
 +    ///
 +    /// `sp` to `fp` is the stack of a frame that is live.
-+    pub(crate) unsafe fn copy(sp: usize, fp: usize, link: Option<usize>, bytes: usize) -> Option<Self> {
++    pub(crate) unsafe fn copy(
++        sp: usize,
++        fp: usize,
++        link: Option<usize>,
++        bytes: usize,
++        top_bytes: usize,
++        regs: Option<Arm64TrapRegs>,
++    ) -> Option<Self> {
 +        let word = core::mem::size_of::<usize>();
 +        if sp % word != 0 || fp < sp {
 +            return None;
@@ -943,7 +968,31 @@ index e7d79cb..47240be 100644
 +            let value = unsafe { core::ptr::read((sp + index * word) as *const usize) };
 +            words.push(value).ok()?;
 +        }
-+        Some(FrameStack { sp, fp, words: words.into_boxed_slice().ok()?, link })
++        let frame_top = if top_bytes != 0 {
++            let top_len = (fp - sp).min(top_bytes) / word;
++            let top_start = fp - top_len * word;
++            let mut top_words = TryVec::with_capacity(top_len).ok()?;
++            for index in 0..top_len {
++                // SAFETY: `sp <= top_start <= fp` and aligned.
++                let value = unsafe { core::ptr::read((top_start + index * word) as *const usize) };
++                top_words.push(value).ok()?;
++            }
++            Some((top_start, top_words.into_boxed_slice().ok()?))
++        } else {
++            None
++        };
++        let arm64_regs = match regs {
++            Some(r) => Some(wasmtime_core::alloc::try_new(r).ok()?),
++            None => None,
++        };
++        Some(FrameStack {
++            sp,
++            fp,
++            words: words.into_boxed_slice().ok()?,
++            link,
++            frame_top,
++            arm64_regs,
++        })
 +    }
 +
 +    /// The frame's stack pointer: the address of the first of [`Self::words`].
@@ -966,10 +1015,21 @@ index e7d79cb..47240be 100644
 +    pub fn link(&self) -> Option<usize> {
 +        self.link
 +    }
++
++    /// The words at the top of the trapping frame directly below [`Self::fp`],
++    /// returned as `(base_addr, words)` where `base_addr + words.len() * size_of::<usize>() == fp`.
++    pub fn frame_top(&self) -> Option<(usize, &[usize])> {
++        self.frame_top.as_ref().map(|(base, words)| (*base, &**words))
++    }
++
++    /// The host arm64 CPU register state when this frame trapped, on an arm64 host.
++    pub fn arm64_regs(&self) -> Option<&Arm64TrapRegs> {
++        self.arm64_regs.as_deref()
++    }
  }
  
  impl FrameInfo {
-@@ -564,6 +621,7 @@ impl FrameInfo {
+@@ -564,6 +681,7 @@ impl FrameInfo {
              instr,
              func_start,
              symbols,
@@ -977,7 +1037,7 @@ index e7d79cb..47240be 100644
          })
      }
  
-@@ -629,7 +687,14 @@ impl FrameInfo {
+@@ -629,7 +747,14 @@ impl FrameInfo {
      /// configuration option.
      pub fn func_offset(&self) -> Option<usize> {
          let instr_offset = self.instr?.file_offset()?;
@@ -1239,7 +1299,7 @@ index e9d470a..3deb956 100644
 +    }
  }
 diff --git a/src/runtime/vm/sys/unix/machports.rs b/src/runtime/vm/sys/unix/machports.rs
-index df0092a..22e3938 100644
+index df0092a..fcc52cc 100644
 --- a/src/runtime/vm/sys/unix/machports.rs
 +++ b/src/runtime/vm/sys/unix/machports.rs
 @@ -43,7 +43,7 @@
@@ -1251,19 +1311,93 @@ index df0092a..22e3938 100644
  use mach2::exc::*;
  use mach2::exception_types::*;
  use mach2::kern_return::*;
-@@ -371,6 +371,11 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+@@ -55,6 +55,7 @@ use mach2::port::*;
+ use mach2::thread_act::*;
+ use mach2::thread_status::*;
+ use mach2::traps::*;
++use std::boxed::Box;
+ use std::io;
+ use std::mem;
+ use std::thread;
+@@ -325,7 +326,7 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+                 state.__rbp as usize,
              );
  
-             let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap| {
-+                // submilli: the stack pointer and LR at the trap, for the
-+                // backtrace (`Config::wasm_backtrace_frame_stack`).
+-            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap| {
++            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap, _regs_ptr: usize| {
+                 // The x86_64 ABI requires a 16-byte stack alignment for
+                 // functions, so typically we'll be 16-byte aligned. In this
+                 // case we simulate a `call` instruction by decrementing the
+@@ -370,7 +371,13 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+                 state.__fp as usize,
+             );
+ 
+-            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap| {
++            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap, regs_ptr: usize| {
++                // submilli: the stack pointer, LR, and captured CPU registers at
++                // the trap (`Config::wasm_backtrace_frame_stack`).
 +                state.__x[5] = state.__sp;
 +                state.__x[6] = state.__lr;
++                state.__x[7] = regs_ptr as u64;
 +
                  // Clobber LR with the faulting PC, so unwinding resumes at the
                  // faulting instruction. The previous value of LR has been saved
                  // by the callee (in Cranelift generated code), so no need to
-@@ -458,16 +463,29 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+@@ -439,7 +446,41 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+         None => (0, 0),
+         Some(addr) => (1, addr),
+     };
+-    resume(&mut thread_state, pc as usize, fp, fault1, fault2, trap);
++    #[cfg(target_arch = "aarch64")]
++    let regs_ptr: *mut crate::Arm64TrapRegs = {
++        const ARM_NEON_STATE64: thread_state_flavor_t = 17;
++        #[repr(C)]
++        struct ArmNeonState64 {
++            v: [u128; 32],
++            fpsr: u32,
++            fpcr: u32,
++        }
++        let mut neon = unsafe { mem::zeroed::<ArmNeonState64>() };
++        let mut neon_count =
++            (mem::size_of::<ArmNeonState64>() / mem::size_of::<u32>()) as mach_msg_type_number_t;
++        let _ = unsafe {
++            thread_get_state(
++                origin_thread,
++                ARM_NEON_STATE64,
++                &mut neon as *mut ArmNeonState64 as *mut u32,
++                &mut neon_count,
++            )
++        };
++        let mut x = [0_u64; 31];
++        x[..29].copy_from_slice(&thread_state.__x);
++        x[29] = thread_state.__fp;
++        x[30] = thread_state.__lr;
++        Box::into_raw(Box::new(crate::Arm64TrapRegs {
++            x,
++            sp: thread_state.__sp,
++            pstate: u64::from(thread_state.__cpsr),
++            v: neon.v,
++        }))
++    };
++    #[cfg(not(target_arch = "aarch64"))]
++    let regs_ptr: usize = 0;
++
++    resume(&mut thread_state, pc as usize, fp, fault1, fault2, trap, regs_ptr as usize);
+     let kret = unsafe {
+         thread_set_state(
+             origin_thread,
+@@ -448,6 +489,10 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+             thread_state_count,
+         )
+     };
++    #[cfg(target_arch = "aarch64")]
++    if kret != KERN_SUCCESS {
++        drop(unsafe { Box::from_raw(regs_ptr) });
++    }
+     kret == KERN_SUCCESS
+ }
+ 
+@@ -458,16 +503,37 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
  /// a native backtrace once we've switched back to the thread itself. After
  /// the backtrace is captured we can do the usual resumption back to the source
  /// of the wasm code.
@@ -1276,13 +1410,21 @@ index df0092a..22e3938 100644
 +    trap: u8,
 +    #[cfg(target_arch = "aarch64")] sp: usize,
 +    #[cfg(target_arch = "aarch64")] link: usize,
++    #[cfg(target_arch = "aarch64")] regs_ptr: *mut crate::Arm64TrapRegs,
 +) -> ! {
      let handler = tls::with(|state| {
          let state = state.unwrap();
          let regs = TrapRegisters { pc, fp };
-+        // submilli: what the backtrace keeps of the stack, on arm64.
++        // submilli: what the backtrace keeps of the stack and registers, on arm64.
 +        #[cfg(target_arch = "aarch64")]
-+        let stack = Some(TrapStack { sp, link: Some(link) });
++        let stack = {
++            let cpu = if regs_ptr.is_null() {
++                None
++            } else {
++                Some(*unsafe { Box::from_raw(regs_ptr) })
++            };
++            Some(TrapStack { sp, link: Some(link), regs: cpu })
++        };
 +        #[cfg(not(target_arch = "aarch64"))]
 +        let stack: Option<TrapStack> = None;
          let faulting_addr = match fault1 {
@@ -1296,7 +1438,7 @@ index df0092a..22e3938 100644
      });
      unsafe {
 diff --git a/src/runtime/vm/sys/unix/signals.rs b/src/runtime/vm/sys/unix/signals.rs
-index 4f80189..28c4e9c 100644
+index 4f80189..4b6c3b8 100644
 --- a/src/runtime/vm/sys/unix/signals.rs
 +++ b/src/runtime/vm/sys/unix/signals.rs
 @@ -1,7 +1,7 @@
@@ -1329,11 +1471,11 @@ index 4f80189..28c4e9c 100644
              handler(signum, siginfo, context)
          });
  
-@@ -343,6 +346,36 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+@@ -343,6 +346,91 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
      }
  }
  
-+/// submilli: the stack pointer and link register at a trap, on arm64.
++/// submilli: the stack pointer, link register, and host CPU registers at a trap, on arm64.
 +#[allow(
 +    clippy::cast_possible_truncation,
 +    reason = "too fiddly to handle and wouldn't help much anyway"
@@ -1342,17 +1484,72 @@ index 4f80189..28c4e9c 100644
 +    cfg_select! {
 +        all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64") => {
 +            let cx = unsafe { &*(cx as *const libc::ucontext_t) };
++            let mut x = [0_u64; 31];
++            x.copy_from_slice(&cx.uc_mcontext.regs);
++            let mut v = [0_u128; 32];
++            // Walk Linux's `_aarch64_ctx` records in `__reserved` for `FPSIMD_MAGIC` (0x46508001).
++            let reserved = unsafe {
++                core::slice::from_raw_parts(
++                    core::ptr::addr_of!(cx.uc_mcontext.__reserved).cast::<u8>(),
++                    core::mem::size_of_val(&cx.uc_mcontext.__reserved),
++                )
++            };
++            let mut off = 0_usize;
++            while off + 8 <= reserved.len() {
++                let magic = u32::from_ne_bytes([
++                    reserved[off],
++                    reserved[off + 1],
++                    reserved[off + 2],
++                    reserved[off + 3],
++                ]);
++                let size = u32::from_ne_bytes([
++                    reserved[off + 4],
++                    reserved[off + 5],
++                    reserved[off + 6],
++                    reserved[off + 7],
++                ]) as usize;
++                if magic == 0 || size < 8 || off + size > reserved.len() {
++                    break;
++                }
++                if magic == 0x4650_8001 && size >= 16 + 32 * 16 {
++                    for (i, slot) in v.iter_mut().enumerate() {
++                        let base = off + 16 + i * 16;
++                        let mut bytes = [0_u8; 16];
++                        bytes.copy_from_slice(&reserved[base..base + 16]);
++                        *slot = u128::from_le_bytes(bytes);
++                    }
++                    break;
++                }
++                off += size;
++            }
 +            Some(TrapStack {
 +                sp: cx.uc_mcontext.sp as usize,
 +                link: Some(cx.uc_mcontext.regs[30] as usize),
++                regs: Some(crate::Arm64TrapRegs {
++                    x,
++                    sp: cx.uc_mcontext.sp,
++                    pstate: cx.uc_mcontext.pstate,
++                    v,
++                }),
 +            })
 +        }
 +        all(target_vendor = "apple", target_arch = "aarch64") => {
 +            unsafe {
 +                let cx = &*(cx as *const libc::ucontext_t);
++                let mc = &*cx.uc_mcontext;
++                let mut x = [0_u64; 31];
++                x[..29].copy_from_slice(&mc.__ss.__x);
++                x[29] = mc.__ss.__fp;
++                x[30] = mc.__ss.__lr;
 +                Some(TrapStack {
-+                    sp: (*cx.uc_mcontext).__ss.__sp as usize,
-+                    link: Some((*cx.uc_mcontext).__ss.__lr as usize),
++                    sp: mc.__ss.__sp as usize,
++                    link: Some(mc.__ss.__lr as usize),
++                    regs: Some(crate::Arm64TrapRegs {
++                        x,
++                        sp: mc.__ss.__sp,
++                        pstate: u64::from(mc.__ss.__cpsr),
++                        v: mc.__ns.__v,
++                    }),
 +                })
 +            }
 +        }
@@ -1367,25 +1564,27 @@ index 4f80189..28c4e9c 100644
  /// resumption while returning from the signal handler.
  unsafe fn store_handler_in_ucontext(cx: *mut libc::c_void, handler: &Handler) {
 diff --git a/src/runtime/vm/traphandlers.rs b/src/runtime/vm/traphandlers.rs
-index 7ea34b1..af0207b 100644
+index 7ea34b1..ba573b5 100644
 --- a/src/runtime/vm/traphandlers.rs
 +++ b/src/runtime/vm/traphandlers.rs
-@@ -51,6 +51,14 @@ pub(crate) struct TrapRegisters {
+@@ -51,6 +51,16 @@ pub(crate) struct TrapRegisters {
      pub fp: usize,
  }
  
-+/// submilli: the stack pointer and the link register at a trap, where the
-+/// trap handler reads them (`Config::wasm_backtrace_frame_stack`).
++/// submilli: the stack pointer, link register, and (on arm64) host CPU
++/// registers at a trap, where the trap handler reads them
++/// (`Config::wasm_backtrace_frame_stack`).
 +#[derive(Clone, Copy, Debug)]
 +pub(crate) struct TrapStack {
 +    pub sp: usize,
 +    pub link: Option<usize>,
++    pub regs: Option<crate::Arm64TrapRegs>,
 +}
 +
  /// Return value from `test_if_trap`.
  pub(crate) enum TrapTest {
      /// Not a wasm trap, need to delegate to whatever process handler is next.
-@@ -515,6 +523,8 @@ mod call_thread_state {
+@@ -515,6 +525,8 @@ mod call_thread_state {
          #[cfg(all(has_native_signals))]
          pub(super) signal_handler: Option<*const SignalHandler>,
          pub(super) capture_backtrace: bool,
@@ -1394,7 +1593,7 @@ index 7ea34b1..af0207b 100644
          #[cfg(feature = "coredump")]
          pub(super) capture_coredump: bool,
  
-@@ -554,6 +564,7 @@ mod call_thread_state {
+@@ -554,6 +566,7 @@ mod call_thread_state {
                  #[cfg(all(has_native_signals))]
                  signal_handler: store.signal_handler(),
                  capture_backtrace: store.engine().config().wasm_backtrace_max_frames.is_some(),
@@ -1402,7 +1601,7 @@ index 7ea34b1..af0207b 100644
                  #[cfg(feature = "coredump")]
                  capture_coredump: store.engine().config().coredump_on_trap,
                  vm_store_context: Cell::new(store.vm_store_context_ptr()),
-@@ -889,7 +900,8 @@ impl CallThreadState {
+@@ -889,7 +902,8 @@ impl CallThreadState {
                  // If doesn't yet already have a backtrace, and one's not been
                  // captured yet, then assign one now.
                  if !has_backtrace {
@@ -1412,7 +1611,7 @@ index 7ea34b1..af0207b 100644
                      trap.coredumpstack = self.capture_coredump(store.vm_store_context_mut(), None);
                  }
              }
-@@ -937,12 +949,22 @@ impl CallThreadState {
+@@ -937,12 +951,22 @@ impl CallThreadState {
          &self,
          limits: *const VMStoreContext,
          trap_pc_and_fp: Option<(usize, usize)>,
@@ -1436,7 +1635,7 @@ index 7ea34b1..af0207b 100644
      }
  
      pub(crate) fn iter<'a>(&'a self) -> impl Iterator<Item = &'a Self> + 'a {
-@@ -973,11 +995,24 @@ impl CallThreadState {
+@@ -973,11 +997,24 @@ impl CallThreadState {
      ///   this signal, nothing else to do.
      /// * `TrapTest::Trap` - this is a wasm trap an the stack needs to be
      ///   unwound now.
@@ -1461,7 +1660,7 @@ index 7ea34b1..af0207b 100644
      ) -> TrapTest {
          // First up see if any instance registered has a custom trap handler,
          // in which case run them all. If anything handles the trap then we
-@@ -1005,14 +1040,27 @@ impl CallThreadState {
+@@ -1005,14 +1042,27 @@ impl CallThreadState {
  
          // If all that passed then this is indeed a wasm trap, so return the
          // `Handler` setup in the original wasm frame.
@@ -1490,7 +1689,7 @@ index 7ea34b1..af0207b 100644
          faulting_addr: Option<usize>,
          trap: wasmtime_environ::CompiledTrap,
      ) {
-@@ -1022,8 +1070,11 @@ impl CallThreadState {
+@@ -1022,8 +1072,11 @@ impl CallThreadState {
              trap,
          });
          if let UnwindReason::Trap(Ok(trap)) = &mut unwind {
@@ -1504,7 +1703,7 @@ index 7ea34b1..af0207b 100644
              trap.coredumpstack =
                  self.capture_coredump(self.vm_store_context.get().as_ptr(), Some((pc, fp)));
          }
-@@ -1119,9 +1170,9 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
+@@ -1119,9 +1172,9 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
  /// thread's current list pointed to by TLS is youngest-to-oldest links, while a
  /// suspended fiber stores oldest-to-youngest links.
  pub(crate) mod tls {
@@ -1516,7 +1715,7 @@ index 7ea34b1..af0207b 100644
      use crate::store::StoreOpaque;
  
      use super::CallThreadState;
-@@ -1200,7 +1251,26 @@ pub(crate) mod tls {
+@@ -1200,7 +1253,26 @@ pub(crate) mod tls {
      }
  
      pub use raw::initialize as tls_eager_initialize;
@@ -1544,7 +1743,7 @@ index 7ea34b1..af0207b 100644
      use wasmtime_unwinder::Unwind;
  
      /// Opaque state used to persist the state of the `CallThreadState`
-@@ -1308,7 +1378,7 @@ pub(crate) mod tls {
+@@ -1308,7 +1380,7 @@ pub(crate) mod tls {
              assert!(!range.contains(&p));
          }
  
@@ -1554,7 +1753,7 @@ index 7ea34b1..af0207b 100644
              &mut self,
              modules: &ModuleRegistry,
 diff --git a/src/runtime/vm/traphandlers/backtrace.rs b/src/runtime/vm/traphandlers/backtrace.rs
-index d2d530e..316a8af 100644
+index d2d530e..8e7c0f8 100644
 --- a/src/runtime/vm/traphandlers/backtrace.rs
 +++ b/src/runtime/vm/traphandlers/backtrace.rs
 @@ -26,8 +26,9 @@ use crate::runtime::store::StoreOpaque;
@@ -1609,7 +1808,7 @@ index d2d530e..316a8af 100644
          })
      }
  
-@@ -91,24 +102,51 @@ impl Backtrace {
+@@ -91,24 +102,59 @@ impl Backtrace {
          unwind: &dyn Unwind,
          state: &CallThreadState,
          trap_pc_and_fp: Option<(usize, usize)>,
@@ -1623,6 +1822,8 @@ index d2d530e..316a8af 100644
 +        // frame pointer of the one it called.
 +        let mut next_sp = trap_stack.map(|stack| stack.sp);
 +        let mut trap_link = trap_stack.and_then(|stack| stack.link);
++        let mut trap_regs = trap_stack.and_then(|stack| stack.regs);
++        let mut is_trap_frame = trap_stack.is_some();
          let f = |activation: Activation| unsafe {
 -            wasmtime_unwinder::visit_frames(
 +            let result = wasmtime_unwinder::visit_frames(
@@ -1636,7 +1837,11 @@ index d2d530e..316a8af 100644
 +                |frame| {
 +                    if frame_stack != 0 {
 +                        let link = trap_link.take();
-+                        let stack = next_sp.and_then(|sp| FrameStack::copy(sp, frame.fp(), link, frame_stack));
++                        let regs = trap_regs.take();
++                        let top_bytes = if core::mem::take(&mut is_trap_frame) { 256 } else { 0 };
++                        let stack = next_sp.and_then(|sp| {
++                            FrameStack::copy(sp, frame.fp(), link, frame_stack, top_bytes, regs)
++                        });
 +                        if stacks.push(stack).is_err() {
 +                            return ControlFlow::Break(());
 +                        }
@@ -1652,6 +1857,8 @@ index d2d530e..316a8af 100644
 +            // The youngest frame of the next activation called the host.
 +            next_sp = None;
 +            trap_link = None;
++            trap_regs = None;
++            is_trap_frame = false;
 +            result
          };
          unsafe {

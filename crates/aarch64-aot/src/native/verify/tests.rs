@@ -55,6 +55,7 @@ pub(super) fn read_all(code: &[u32], traps: Vec<(usize, Trap)>, table: &[u32]) -
         traps: traps.iter().map(|&(at, trap)| (at as u32 * 4, trap)).collect(),
         calls: Vec::new(),
         pcs: Vec::new(),
+        meta: Vec::new(),
     };
     verify(&blob, OWNED, HOST).map_err(|refused| (refused.at, refused.why))
 }

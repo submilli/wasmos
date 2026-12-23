@@ -19,6 +19,7 @@ mod funcs;
 mod inst;
 mod lend;
 mod memory;
+pub mod meta;
 mod plan;
 mod polls;
 mod region;

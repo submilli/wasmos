@@ -4,7 +4,9 @@
 
 #![forbid(unsafe_code)]
 
-use wasmos_abi::signal::{BUS_ADRALN, ILL_ILLOPC, SEGV_ACCERR, SEGV_MAPERR, TRAP_BRKPT};
+use wasmos_abi::signal::{
+    BUS_ADRALN, ILL_ILLOPC, SA_ONSTACK, SEGV_ACCERR, SEGV_MAPERR, SS_AUTODISARM, TRAP_BRKPT,
+};
 
 use super::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, sig_bit};
 use crate::state::KernelState;
@@ -40,6 +42,26 @@ impl KernelState {
         thread.sig_pending.push_fault(sig, code, addr, &budget);
         let _ = self.wake_thread(tid);
         true
+    }
+
+    /// Whether delivering `sig` to thread `tid` with stack pointer `sp` will switch onto an
+    /// alternate signal stack (`SA_ONSTACK` with an enabled `sigaltstack` not currently in use).
+    #[must_use]
+    pub fn will_use_altstack(&self, pid: i32, tid: i32, sig: u8, sp: u64) -> bool {
+        let act = self.signal_action(pid, sig);
+        if (act.flags & SA_ONSTACK) == 0 {
+            return false;
+        }
+        let Some(alt) = self.sig2.alt_stacks.get(&tid) else {
+            return false;
+        };
+        if alt.ss_size == 0 {
+            return false;
+        }
+        let on_alt = (alt.ss_flags & SS_AUTODISARM) == 0
+            && sp > alt.ss_sp
+            && sp.saturating_sub(alt.ss_sp) <= alt.ss_size;
+        !on_alt
     }
 
     /// The `si_code` of fault `sig` of process `pid` at `addr`: for `SIGSEGV`, `SEGV_ACCERR`

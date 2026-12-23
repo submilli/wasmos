@@ -53,11 +53,13 @@ pub const RESUME_DEFINED_FUNC: u32 = 10;
 /// Defined functions before the first guest function: `_start`, `__a64_enter`, the unknown
 /// target, the two that deliver signals (`lower::signal`), the two that make and start a
 /// thread (`lower::thread`), `__a64_route` and `__a64_arrive` (`lower::indirect`),
-/// `__a64_state` (`lower::slow`), `__a64_resume` (`lower::fault`), and `__a64_svc`
-/// (`lower::syscall`).
-pub const SYNTHETIC_FUNCS: u32 = 12;
+/// `__a64_state` (`lower::slow`), `__a64_resume` (`lower::fault`), `__a64_svc`
+/// (`lower::syscall`), and `__a64_fault_resume` (`lower::glue`).
+pub const SYNTHETIC_FUNCS: u32 = 13;
 /// Defined index of `__a64_svc`.
 const SVC_DEFINED_FUNC: u32 = 11;
+/// Defined index of `__a64_fault_resume`.
+const FAULT_RESUME_DEFINED_FUNC: u32 = 12;
 
 /// What kind of module a file becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +143,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     let func_state = func_start.saturating_add(9);
     let func_resume = func_start.saturating_add(RESUME_DEFINED_FUNC);
     let func_svc = func_start.saturating_add(SVC_DEFINED_FUNC);
+    let func_fault_resume = func_start.saturating_add(FAULT_RESUME_DEFINED_FUNC);
     let first_guest = func_start.saturating_add(SYNTHETIC_FUNCS);
     let first_twin = first_guest.saturating_add(program.functions.len() as u32);
     let native = native.then(|| Funcs { first: first_twin.saturating_add(program.twins.len() as u32), code_directory });
@@ -255,7 +258,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     functions.function(TYPE_START).function(TYPE_ENTER).function(TYPE_GUEST);
     functions.function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_GUEST);
     functions.function(TYPE_ENTER).function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_STATE).function(TYPE_GUEST);
-    functions.function(TYPE_GUEST);
+    functions.function(TYPE_GUEST).function(TYPE_ENTER);
     for _ in 0..guest_funcs {
         functions.function(TYPE_GUEST);
     }
@@ -318,6 +321,13 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     if svc_global.is_some() {
         globals.global(constant, &ConstExpr::i64_const(tables.svc_addr as i64));
     }
+    let base_pc_global = match flavor {
+        Flavor::Static => Layout::GLOBAL_END.saturating_add(1),
+        Flavor::Dynamic => Layout::SIGRETURN.saturating_add(2),
+        Flavor::Object => Layout::BIAS.saturating_add(1),
+    };
+    let base_pc = program.functions.first().map_or(0, |f| f.start);
+    globals.global(constant, &ConstExpr::i64_const(base_pc as i64));
 
     // The names the kernel looks for on a static image, plus the whole register file: `fork`
     // copies a process's exported mutable globals, and these are its registers.
@@ -335,15 +345,18 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     if let Some(global) = svc_global {
         exports.export(&linked(link::SVC), ExportKind::Global, global);
     }
+    exports.export(&linked(link::BASE_PC), ExportKind::Global, base_pc_global);
     // What the modules of a dynamically linked process are bound to each other by, and what
     // delivers a signal to generated code (`docs/abi.md` §18.12).
     match flavor {
         Flavor::Static => {
             exports.export(&linked(link::SIGNAL), ExportKind::Func, func_signal);
+            exports.export(&linked(link::FAULT_RESUME), ExportKind::Func, func_fault_resume);
         }
         Flavor::Dynamic => {
             exports.export(&linked(link::SIGRETURN), ExportKind::Global, Layout::SIGRETURN);
             exports.export(&linked(link::SIGNAL), ExportKind::Func, func_signal);
+            exports.export(&linked(link::FAULT_RESUME), ExportKind::Func, func_fault_resume);
             exports.export(&linked(link::DIRECTORY), ExportKind::Table, own_tables);
             exports.export(&linked(link::ARRIVE), ExportKind::Func, func_arrive);
         }
@@ -422,6 +435,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     func_names.append(func_state, "__a64_state");
     func_names.append(func_resume, "__a64_resume");
     func_names.append(func_svc, "__a64_svc");
+    func_names.append(func_fault_resume, "__a64_fault_resume");
     for (func, index) in program.functions.iter().zip(first_guest..) {
         func_names.append(index, &func.name);
     }

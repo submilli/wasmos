@@ -14,6 +14,7 @@ zig c++ $FLAGS -static -o exceptions.elf exceptions.cpp
 zig cc $FLAGS -static -o crash.elf crash.c
 zig cc $FLAGS -static -o signals.elf signals.c
 zig cc $FLAGS -static -o traps.elf traps.c
+zig cc $FLAGS -static -o faults.elf faults.c
 zig cc $FLAGS -static -o threads.elf threads.c
 zig cc $FLAGS -static -o goruntime.elf goruntime.c
 zig cc $FLAGS -static -o tables.elf tables.c

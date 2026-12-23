@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::await_holding_lock)]
 
+mod a64_fault;
 mod aarch64;
 pub mod aarch64_report;
 pub mod admission;

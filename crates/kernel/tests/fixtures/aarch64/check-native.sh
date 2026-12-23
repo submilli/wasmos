@@ -114,6 +114,7 @@ check tables "$(literal 'about to jump
 status 139')" -- wild
 check records "$(with_status records.expected)" --
 check traps "$(with_status traps.expected)" --
+check faults "$(with_status faults.expected)" --
 check traps "$(literal 'about to brk
 status 133')" -- brk
 check traps "$(literal 'about to udf

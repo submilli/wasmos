@@ -268,7 +268,7 @@ async fn handle_post_step(
         );
         (g_exit, t_exit, e_req, dl_req, c_req, f_req, s_req)
     };
-    if fork_req.is_none() {
+    if fork_req.is_none() && step_res.is_ok() {
         completed_fiber = None;
     }
 
@@ -323,6 +323,15 @@ async fn handle_post_step(
         Ok(FiberStep::Suspended) => Ok(PostStep::Keep(proc_vm)),
         Ok(FiberStep::Completed) => finish_single_thread(os, proc_vm, tid, 0).await,
         Err(err) => {
+            if crate::a64_fault::try_deliver(
+                os,
+                &mut proc_vm,
+                tid,
+                &err,
+                completed_fiber.take().map(ChargedFiber::into_guard),
+            )? {
+                return Ok(PostStep::Keep(proc_vm));
+            }
             let exe_path = os
                 .lock_kernel()?
                 .processes

@@ -8,7 +8,6 @@ use wasmtime_environ::WasmResult;
 
 use super::{Layout, Lower};
 use crate::decode::{Extend, Inst, Mode, Op};
-use crate::flow;
 
 /// Where an instruction accesses memory.
 pub(super) struct Place {
@@ -52,12 +51,8 @@ impl Lower<'_, '_, '_, '_> {
         }
     }
 
-    /// Native address and access flags for `size` bytes at `place`, after the null test of
-    /// `inst`'s base register if it is one that is tested (`fault`).
-    pub(super) fn access(&mut self, inst: &Inst, place: &Place, size: u8) -> WasmResult<(Value, MemFlagsData)> {
-        if let Some(base) = flow::fault_base(inst) {
-            self.null_check(base, place.index, place.offset)?;
-        }
+    /// Native address and access flags for `size` bytes at `place`.
+    pub(super) fn access(&mut self, _inst: &Inst, place: &Place, size: u8) -> WasmResult<(Value, MemFlagsData)> {
         Ok(self.native(place.index, place.offset, size))
     }
 

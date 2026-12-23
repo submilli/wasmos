@@ -23,7 +23,6 @@ use super::glue::call_import;
 use super::{Layout, Lower};
 use crate::decode::{vbit, xbit, Inst, Mode, Op, ZR};
 use crate::envelope::PAGE;
-use crate::flow;
 
 const PROT_READ_WRITE: i64 = 3;
 const MAP_PRIVATE_ANONYMOUS: i64 = 0x22;
@@ -117,11 +116,7 @@ impl Lower<'_, '_, '_, '_> {
             return Err(WasmError::Unsupported(format!("{:?} in a region of generated code", inst.op)));
         }
         let (uses, defs) = inst.uses_defs();
-        let base = flow::fault_base(inst);
-        if let Some(base) = base {
-            let addr = self.x(base);
-            self.null_check(base, addr, 0)?;
-        }
+        let is_mem = matches!(inst.op, Op::SimdLoad | Op::SimdStore);
         let zero = self.iconst(0);
         let x1 = if uses & xbit(inst.rn) != 0 { self.x(inst.rn) } else { zero };
         let x2 = if uses & xbit(inst.rm) != 0 { self.x(inst.rm) } else { zero };
@@ -143,11 +138,11 @@ impl Lower<'_, '_, '_, '_> {
             self.set_v(reg, value);
         }
         // A load or store of structures steps its base register itself.
-        if base.is_some() && inst.mode == Mode::Post {
+        if is_mem && inst.mode == Mode::Post {
             let step = if inst.rm == ZR { self.iconst(inst.imm as u64) } else { x2 };
             let stepped = self.cx.builder.ins().iadd(x1, step);
             self.set_x(inst.rn, stepped);
-        } else if defs & xbit(inst.rd) != 0 && !matches!(inst.op, Op::SimdLoad | Op::SimdStore) {
+        } else if defs & xbit(inst.rd) != 0 && !is_mem {
             self.set_x(inst.rd, out);
         }
         Ok(())

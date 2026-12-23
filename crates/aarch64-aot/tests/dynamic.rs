@@ -111,7 +111,7 @@ fn an_object_has_code_and_takes_everything_else_from_the_executable() {
         }
         assert_eq!(
             shape.exports.iter().filter(|export| export.starts_with("a64.")).collect::<Vec<_>>(),
-            [&linked(link::ARRIVE), &linked(link::BIAS)],
+            [&linked(link::ARRIVE), &linked(link::BASE_PC), &linked(link::BIAS)],
             "{name}"
         );
         // The linker writes the file's bytes to memory; the module has none of them.

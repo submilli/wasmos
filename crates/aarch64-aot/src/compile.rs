@@ -171,6 +171,7 @@ impl ForeignFunctionSource for GuestCode {
             9 => lower::state_function(cx, &self.layout),
             10 => lower::resume_function(cx, &self.layout),
             11 => self.of_executable(cx, |cx| lower::svc_function(cx, &self.layout)),
+            12 => self.of_executable(cx, |cx| lower::fault_resume_function(cx, &self.layout)),
             n => {
                 let guest = n.saturating_sub(SYNTHETIC_FUNCS as usize);
                 match guest.checked_sub(self.program.functions.len()) {
@@ -221,9 +222,16 @@ impl ForeignFunctionSource for GuestCode {
             return Some((self.layout.srcloc(start), self.layout.srcloc(end))).filter(|&(start, end)| start <= end && end != u32::MAX);
         }
         let guest = index.index().checked_sub(SYNTHETIC_FUNCS as usize);
-        match guest.and_then(|guest| self.program.functions.get(guest)) {
+        let func = guest.and_then(|guest| {
+            self.program.functions.get(guest).or_else(|| {
+                let ordinal = guest.checked_sub(self.program.functions.len())?;
+                let &twin = self.program.twins.get(ordinal)?;
+                self.program.functions.get(twin)
+            })
+        });
+        match func {
             Some(func) => Some((self.layout.srcloc(func.start), self.layout.srcloc(func.end))),
-            // A function that exists only in the module (the entry glue, a twin) takes one
+            // A function that exists only in the module (the entry glue) takes one
             // location from the top of the 32-bit space, which no executable's code reaches.
             // The engine's DWARF writer needs every function to have one.
             None => {

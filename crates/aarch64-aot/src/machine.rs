@@ -340,6 +340,9 @@ fn finish(
     if run {
         buffer.end_srcloc();
     }
+    for &word in &blob.meta {
+        buffer.put4(word);
+    }
     if traps.next().is_some() || calls.next().is_some() || pcs.next().is_some() {
         return Err(unsupported("a record is out of order"));
     }

@@ -1,0 +1,9 @@
+stack overflow: recovered=1 sig=11 on_alt=1 deep=1
+stack overflow no altstack: signaled=1 sig=11
+write barrier: faults=1 meta=1 regs=1 flags=1 simd=1 post=1 vpost=1 stored=0x1122334455667788
+guard skip+redirect: faults=2 codes_ok=2 got=0x4305
+probe 0: sig=11 maperr=1 addr_ok=1 far_ok=1
+probe 1: sig=11 maperr=1 addr_ok=1 far_ok=1
+misaligned atomic: sig=7 adraln=1 addr_ok=1 far_ok=1
+hot loop: faults=1 slot_ok=1 ret_ok=1
+fork after recovery: exited=1 code=42

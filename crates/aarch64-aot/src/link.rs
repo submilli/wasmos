@@ -21,6 +21,17 @@ pub const CODE: &str = "code";
 /// registers and `pc` in its frame, and returns the handler's address; `pc` if none is. What
 /// runs code the process generated calls it for that code (`docs/arch.md` §8.16).
 pub const SIGNAL: &str = "signal";
+/// `(pc) -> ()`, of the executable: delivers a queued fault signal for `pc` and enters the
+/// handler on a fresh fiber (`docs/abi.md` §18.6).
+pub const FAULT_RESUME: &str = "fault_resume";
+/// Immutable `i64` global exported by every translated module holding the guest virtual
+/// address of its first guest function (`program.functions[0].start`), before dynamic-object
+/// `bias`. Together with that function's `ModuleFunction::module_offset` it inverts `srcloc`
+/// back to a guest `pc` identically on cold compiles and warm `.cwasm` cache hits.
+pub const BASE_PC: &str = "base_pc";
+/// Defined function index of the first guest function (`program.functions[0]`), immediately
+/// after the module's synthetic runtime functions.
+pub const FIRST_GUEST_DEFINED: usize = crate::envelope::SYNTHETIC_FUNCS as usize;
 /// The address a signal handler returns to.
 pub const SIGRETURN: &str = "sigreturn";
 /// The address, of the executable, whose slot makes the `svc` at `a64.pc` with the registers

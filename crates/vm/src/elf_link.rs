@@ -45,6 +45,9 @@ pub(crate) struct BoundObject {
     /// What the module's `elf.bias` holds: where the file is loaded, less where it was
     /// translated for.
     pub(crate) bias: u64,
+    /// The guest virtual address of the object's first guest function as translated
+    /// (`a64.base_pc`), before adding `bias`.
+    pub(crate) base_pc: Option<u64>,
     /// The address ranges of its code, as loaded.
     pub(crate) code: Vec<(u64, u64)>,
 }
@@ -223,7 +226,7 @@ impl ElfLink {
         linker: &Linker<StoreData>,
         store: &mut Store<StoreData>,
         memory: Memory,
-        object: BoundObject,
+        mut object: BoundObject,
     ) -> VmResult<()> {
         let mut imports = Vec::with_capacity(object.module.imports().len());
         for import in object.module.imports() {
@@ -240,6 +243,10 @@ impl ElfLink {
         let name = self.export_name(self.abi.bias);
         let bias = instance.get_global(&mut *store, &name).ok_or_else(|| not_linkable(&name))?;
         bias.set(&mut *store, Val::I64(object.bias.cast_signed())).map_err(KernelBug::Engine)?;
+        object.base_pc = instance
+            .get_global(&mut *store, &self.export_name(self.abi.base_pc))
+            .and_then(|g| g.get(&mut *store).i64())
+            .map(i64::cast_unsigned);
         let entries = self.entries_of(store, instance)?;
 
         let overlaps = |other: &BoundObject| {

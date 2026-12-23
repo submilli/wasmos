@@ -330,3 +330,41 @@ fn executables_the_translator_refuses_are_enoexec() {
 
     host.compile(&good).unwrap_or_else(|e| panic!("the intact file: {e:?}"));
 }
+
+#[test]
+fn fault_handlers_outside_the_null_page() {
+    let actual = run(&[("faults", "aarch64/faults.elf")], &["/bin/faults"], &[]);
+    assert_eq!(actual, format!("{}status 0\n", expected("aarch64/faults.expected")));
+
+    let repro = run(&[("faults", "aarch64/faults.elf")], &["/bin/faults", "repro"], &[]);
+    assert!(repro.starts_with("recovered after ") && repro.ends_with(" calls\nstatus 0\n"), "{repro}");
+}
+
+#[test]
+fn host_stack_overflow_in_deep_recursion_delivers_sigsegv() {
+    support::a64_compiled();
+    let config = HostConfig { fiber_stack_size: 256 << 10, ..HostConfig::default() };
+    let host = Arc::new(Host::new(config).unwrap_or_else(|e| panic!("Host::new: {e:?}")));
+    let repro = run_on(&host, root_with(&[("faults", "aarch64/faults.elf")]), &["/bin/faults", "repro"], &[]);
+    assert!(repro.starts_with("recovered after ") && repro.ends_with(" calls\nstatus 0\n"), "{repro}");
+}
+
+#[test]
+fn fault_handlers_work_from_warm_disk_cache() {
+    support::a64_compiled();
+    let cache_dir = scratch_dir("faults-cache");
+    let want = format!("{}status 0\n", expected("aarch64/faults.expected"));
+    let faults = read("aarch64/faults.elf");
+    for (pass, expect_hits) in [(1_u8, 0_usize), (2, 1)] {
+        let host = Arc::new(
+            Host::new(HostConfig { cache_dir: Some(&cache_dir), ..HostConfig::default() })
+                .unwrap_or_else(|e| panic!("pass {pass}: {e:?}")),
+        );
+        host.compile(&faults).unwrap_or_else(|e| panic!("pass {pass}: compile: {e:?}"));
+        assert_eq!(host.cache_stats().map(|(hits, _)| hits), Some(expect_hits), "pass {pass}");
+        let mut rootfs = BaseImage::new();
+        rootfs.insert_file("/bin/faults", 0o755, faults.clone());
+        assert_eq!(run_on(&host, rootfs, &["/bin/faults"], &[]), want, "pass {pass}");
+    }
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

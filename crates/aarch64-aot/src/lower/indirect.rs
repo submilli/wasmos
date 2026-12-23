@@ -214,6 +214,7 @@ fn route(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
     if layout.native.is_some() {
         own_slots(cx, layout, page, pc)?;
     }
+    cx.global_set(Layout::PC, pc)?;
     cx.return_call_indirect(directory, layout.guest_type, page, &[pc])?;
     cx.builder.seal_all_blocks();
     Ok(())
