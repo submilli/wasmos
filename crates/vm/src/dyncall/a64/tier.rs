@@ -80,10 +80,11 @@ fn code_of(bus: &mut GuestBus<'_>, spans: &[(u64, u64)]) -> Option<Vec<(u64, Box
 }
 
 /// Everything the code of a region is generated from.
-fn key_of(found: &region::Region, code: &[(u64, Box<[u8]>)], target: &Target) -> [u8; 32] {
+fn key_of(found: &region::Region, code: &[(u64, Box<[u8]>)], target: &Target, native: bool) -> [u8; 32] {
     let mut hasher = Sha256::new();
     // The modules of both instruction sets are kept in one table.
     hasher.update(b"aarch64 region\0");
+    hasher.update([u8::from(native)]);
     hasher.update(wasmos_aarch64_aot::FINGERPRINT.as_bytes());
     let hart = &target.hart;
     let layout = [hart.x, hart.sp, hart.pc, hart.nzcv, hart.fpcr, hart.fpsr, hart.tpidr, hart.v, hart.instret];
@@ -152,6 +153,54 @@ fn link(caller: &mut Caller<'_, StoreData>, index: usize, func: Func) {
     }
 }
 
+/// Discovers and compiles a region at `pc` using either arm64 own code (`native == true`)
+/// or Cranelift (`native == false`).
+#[allow(clippy::type_complexity)]
+fn compile_region(
+    caller: &mut Caller<'_, StoreData>,
+    os: &Os,
+    pid: i32,
+    pc: u64,
+    target: Target,
+    native: bool,
+) -> Result<Option<(Module, Vec<(u64, Box<[u8]>)>, Vec<u64>, Box<[u64]>, bool)>, HostTrap> {
+    let (found, code) = {
+        let mut bus = bus(caller, os, pid)?;
+        let found = region::discover_with(pc, REGION_INSTS, native, &mut |addr, buf| bus.fetch(addr, buf).is_ok());
+        let Some(found) = found else { return Ok(None) };
+        let Some(code) = code_of(&mut bus, &found.spans) else { return Ok(None) };
+        (found, code)
+    };
+    let key = key_of(&found, &code, &target, native);
+    let entries = found.entries.clone();
+    let pcs = found.pcs.clone().into_boxed_slice();
+    let kept = os.host.region_modules().get(&key);
+    let shared = kept.is_some();
+    let module = match kept {
+        Some(module) => module,
+        None => {
+            let translation = region::translate_with(found, target, native);
+            let mut builder = CodeBuilder::new(caller.engine());
+            let compiled: wasmtime::Result<Module> = builder
+                .wasm_binary(&translation.envelope, None)
+                .and_then(|builder| builder.compile_module_with_foreign_code(&*translation.code));
+            let module = match compiled {
+                Ok(module) => module,
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("verifier refused") {
+                        eprintln!("wasmos: warning: a64-native region {pc:#x}: {msg}; falling back to compiled code");
+                    }
+                    return Ok(None);
+                }
+            };
+            os.host.region_modules().keep(key, &module);
+            module
+        }
+    };
+    Ok(Some((module, code, entries, pcs, shared)))
+}
+
 /// Translates the region around the hot block at `pc` and adds it to the process. `None`
 /// when there is nothing to translate there, or the engine would not take it; the block is
 /// then not reported again.
@@ -160,31 +209,13 @@ fn translate(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32, pc: u64) -> 
     let Some(memory) = os.process_memory(pid) else { return Ok(None) };
     let Some(Links { table, .. }) = links(caller, os) else { return Ok(None) };
     let target = Target { hart: Cpu::LAYOUT, shared_memory: false, table_slots: TABLE_SLOTS };
-    let (found, code) = {
-        let mut bus = bus(caller, os, pid)?;
-        let found = region::discover(pc, REGION_INSTS, &mut |addr, buf| bus.fetch(addr, buf).is_ok());
-        let Some(found) = found else { return Ok(None) };
-        let Some(code) = code_of(&mut bus, &found.spans) else { return Ok(None) };
-        (found, code)
+    let native = crate::aarch64::a64_native();
+    let compiled = match compile_region(caller, os, pid, pc, target, native)? {
+        Some(built) => Some(built),
+        None if native => compile_region(caller, os, pid, pc, target, false)?,
+        None => None,
     };
-    let key = key_of(&found, &code, &target);
-    let entries = found.entries.clone();
-    let pcs = found.pcs.clone().into_boxed_slice();
-    let kept = os.host.region_modules().get(&key);
-    let shared = kept.is_some();
-    let module = match kept {
-        Some(module) => module,
-        None => {
-            let translation = region::translate(found, target);
-            let mut builder = CodeBuilder::new(caller.engine());
-            let compiled: wasmtime::Result<Module> = builder
-                .wasm_binary(&translation.envelope, None)
-                .and_then(|builder| builder.compile_module_with_foreign_code(&*translation.code));
-            let Ok(module) = compiled else { return Ok(None) };
-            os.host.region_modules().keep(key, &module);
-            module
-        }
-    };
+    let Some((module, code, entries, pcs, shared)) = compiled else { return Ok(None) };
     let imports = [Extern::Memory(memory), Extern::Table(table)];
     let Some(instance) = instantiate_from_host(caller, &module, &imports) else { return Ok(None) };
     let Some(func) = instance.get_func(&mut *caller, region::EXPORT) else { return Ok(None) };

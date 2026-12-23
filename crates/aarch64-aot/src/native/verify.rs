@@ -44,6 +44,10 @@ mod far;
 mod far_tests;
 #[cfg(test)]
 mod record_tests;
+mod regions;
+mod regions_ops;
+#[cfg(test)]
+mod regions_tests;
 mod rules;
 mod state;
 #[cfg(test)]
@@ -54,6 +58,7 @@ mod thunks_state;
 #[cfg(test)]
 mod thunks_tests;
 
+pub use self::regions::verify_region;
 pub use self::thunks::{verify_tail_stub, verify_thunk};
 pub use self::thunks_state::{ThunkKind, ThunkTable, ThunkVm};
 

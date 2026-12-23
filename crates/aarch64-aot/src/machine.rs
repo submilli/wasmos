@@ -4,6 +4,8 @@
 //! which trap each trap site is, and which function each call is to. `native` itself knows
 //! none of it.
 
+use std::collections::HashMap;
+
 use cranelift_codegen::ir;
 use wasmtime_environ::{DefinedFuncIndex, EntityRef, GlobalIndex, Inlining, MemoryIndex, PrimaryMap, PtrSize, TableIndex, WasmError, WasmResult};
 use wasmtime_internal_cranelift::{ForeignMachineCode, ForeignMachineCx};
@@ -11,7 +13,8 @@ use wasmtime_internal_cranelift::{ForeignMachineCode, ForeignMachineCx};
 use crate::lower::Layout;
 use crate::native::thunk::{self, Table, Vm};
 use crate::native::verify::{self, Owned, ThunkKind, ThunkTable, ThunkVm};
-use crate::native::{Blob, Callee, Funcs, Helper, Host, Native, Role, CODE_ALIGNMENT};
+use crate::native::{Blob, Callee, Funcs, Helper, Host, Native, RegionNotBuilt, RegionVm, Role, CODE_ALIGNMENT};
+use crate::region::{Region, Target, SRCLOC_BASE};
 
 /// What an access reaches past the address its base register holds, in either direction:
 /// the largest offset an instruction has. The engine's guard is to be longer.
@@ -82,6 +85,81 @@ pub(crate) fn body(
         }
     };
     machine_code(blob, alignment, first, srcloc, cx)
+}
+
+/// Builds native arm64 own code for a generated-code [`Region`] (`docs/arch.md` §8.16, §8.17).
+///
+/// Returns `Ok(None)` to fall back to Cranelift when the host is not arm64 or when the region
+/// contains only Cranelift-supported instructions and own-code emission declined it. Returns
+/// `Err` if own code failed on a `native_only` region (one containing instructions Cranelift
+/// cannot lower) or if the independent verifier refused the emitted code.
+pub(crate) fn region_body(
+    region: &Region,
+    target: &Target,
+    cx: &ForeignMachineCx<'_>,
+) -> WasmResult<Option<ForeignMachineCode>> {
+    let Ok(host) = host(cx) else {
+        return if region.native_only {
+            Err(unsupported("region requires arm64 own code on a non-arm64 target"))
+        } else {
+            Ok(None)
+        };
+    };
+    let Some(vm) = region_vm(cx, target.table_slots) else {
+        return if region.native_only {
+            Err(unsupported("region module layout is incompatible with own code"))
+        } else {
+            Ok(None)
+        };
+    };
+    match crate::native::build_region(region, target.hart, vm, host) {
+        Ok(blob) => {
+            let locs: HashMap<u64, u32> = region
+                .pcs
+                .iter()
+                .enumerate()
+                .map(|(i, &pc)| (pc, SRCLOC_BASE.saturating_add(1).saturating_add(i as u32)))
+                .collect();
+            let mut names = PrimaryMap::new();
+            let mut name = |_: Callee| names.push(cx.func_name(DefinedFuncIndex::from_u32(0)));
+            let buffer = finish(&blob, &|pc| locs.get(&pc).copied(), &mut name)?;
+            Ok(Some(ForeignMachineCode { buffer, names, alignment: None }))
+        }
+        Err(RegionNotBuilt::Verifier(refused)) => {
+            Err(unsupported(&format!("region verifier refused at {refused}")))
+        }
+        Err(reason) if region.native_only => {
+            Err(unsupported(&format!("native-only region failed: {reason:?}")))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn region_vm(cx: &ForeignMachineCx<'_>, table_slots: u32) -> Option<RegionVm> {
+    let (module, offsets) = (cx.module(), cx.offsets());
+    let ptr = offsets.ptr;
+    if module.num_imported_memories == 0 || module.num_imported_tables == 0 {
+        return None;
+    }
+    Some(RegionVm {
+        table: offsets
+            .imported_tables()
+            .at(TableIndex::new(0))
+            .saturating_add(u32::from(ptr.vm_table_import().from())),
+        table_base: u32::from(ptr.vm_table_definition().base()),
+        table_slots,
+        memory: offsets
+            .imported_memories()
+            .at(MemoryIndex::new(0))
+            .saturating_add(u32::from(ptr.vm_memory_import().from())),
+        memory_base: u32::from(ptr.vm_memory_definition().base()),
+        store: u32::from(ptr.vmctx().store_context()),
+        epoch: u32::from(ptr.vmctx().epoch_ptr()),
+        deadline: u32::from(ptr.vm_store_context().epoch_deadline()),
+        stack_limit: u32::from(ptr.vm_store_context().stack_limit()),
+        func_ref_code: u32::from(ptr.vm_func_ref().wasm_call()),
+        func_ref_vmctx: u32::from(ptr.vm_func_ref().vmctx()),
+    })
 }
 
 /// The body of a guest function that compiled code runs nothing of (`Native::runs_compiled`):

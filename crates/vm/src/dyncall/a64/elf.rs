@@ -196,7 +196,11 @@ fn run(
         counts.instructions = counts.instructions.saturating_add(executed);
         budget = budget.saturating_sub(executed);
         match stopped {
-            tier::Stop::Poll => deliver(caller, thread, &mut cpu)?,
+            tier::Stop::Poll => {
+                host_yield_if_expired(caller)?;
+                deliver(caller, thread, &mut cpu)?;
+                budget = SLICE_BUDGET;
+            }
             tier::Stop::Event(Event::Budget) => {}
             tier::Stop::Event(Event::Svc) => {
                 counts.ecalls = counts.ecalls.saturating_add(1);

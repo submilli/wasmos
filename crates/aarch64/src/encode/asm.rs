@@ -27,6 +27,12 @@ pub const fn movz(rd: u8, imm: u16, hw: u8) -> u32 {
     0xd280_0000 | field(hw as u32, 21, 2) | field(imm as u32, 5, 16) | r(rd)
 }
 
+/// `movn rd, #imm, lsl #(16 * hw)`.
+#[must_use]
+pub const fn movn(rd: u8, imm: u16, hw: u8) -> u32 {
+    0x9280_0000 | field(hw as u32, 21, 2) | field(imm as u32, 5, 16) | r(rd)
+}
+
 /// `movk rd, #imm, lsl #(16 * hw)`.
 #[must_use]
 pub const fn movk(rd: u8, imm: u16, hw: u8) -> u32 {
@@ -89,6 +95,12 @@ pub const fn eor_reg(rd: u8, rn: u8, rm: u8) -> u32 {
     0xca00_0000 | r(rm) << 16 | r(rn) << 5 | r(rd)
 }
 
+/// `eor rd, rn, rm, <shift> #amount`, as [`sub_shift`].
+#[must_use]
+pub const fn eor_shift(rd: u8, rn: u8, rm: u8, shift: u8, amount: u8) -> u32 {
+    0xca00_0000 | field(shift as u32, 22, 2) | r(rm) << 16 | field(amount as u32, 10, 6) | r(rn) << 5 | r(rd)
+}
+
 /// `and rd, rn, rm`.
 #[must_use]
 pub const fn and_reg(rd: u8, rn: u8, rm: u8) -> u32 {
@@ -130,6 +142,25 @@ pub const fn ldr(rt: u8, rn: u8, offset: u16) -> u32 {
 #[must_use]
 pub const fn str(rt: u8, rn: u8, offset: u16) -> u32 {
     0xf900_0000 | field((offset >> 3) as u32, 10, 12) | r(rn) << 5 | r(rt)
+}
+
+/// `ldr w<rt>, [rn, #offset]`, 32 bits zero-extended; `offset` a multiple of 4 below 16384.
+#[must_use]
+pub const fn ldr_w(rt: u8, rn: u8, offset: u16) -> u32 {
+    0xb940_0000 | field((offset >> 2) as u32, 10, 12) | r(rn) << 5 | r(rt)
+}
+
+/// `str w<rt>, [rn, #offset]`, 32 bits, as [`ldr_w`].
+#[must_use]
+pub const fn str_w(rt: u8, rn: u8, offset: u16) -> u32 {
+    0xb900_0000 | field((offset >> 2) as u32, 10, 12) | r(rn) << 5 | r(rt)
+}
+
+/// `stsetb wzr, [rn]` (`ldsetb wzr, wzr, [rn]`): atomic byte OR with zero to probe writeability
+/// without modifying memory.
+#[must_use]
+pub const fn stsetb_zero(rn: u8) -> u32 {
+    0x383f_301f | r(rn) << 5
 }
 
 /// `ldur rt, [rn, #offset]`, 64 bits, `offset` in -256..=255.

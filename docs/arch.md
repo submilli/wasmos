@@ -1072,7 +1072,7 @@ Sections 8.1 to 8.13 are about RV64 code a process writes into executable memory
 
 **Regions.** A hot block is the head of a region, found and lowered as in [8.13](#813-generated-code-translated-when-hot): a function `(hart, pc) -> pc` over the `Cpu` the interpreter runs on (`Cpu::LAYOUT`), which goes on in the next region through the table of regions.
 
-- A region does not contain what the interpreter has to see or what translated executables run on the reference executor: `svc`, `brk`, `ic ivau`, the exclusive loads and stores, the counters, CRC32, Advanced SIMD that `simd::form` does not describe (8.15), and the rare floating-point conversions (`region::translates`, `lower::on_executor`). A block ends before one, and the interpreter runs it.
+- A region does not contain what the interpreter has to see (`svc`, `brk`, `ic ivau`, the exclusive loads and stores, and the counters). A Cranelift-compiled region also leaves out what translated executables run on the reference executor: CRC32, Advanced SIMD that `simd::form` does not describe (8.15), and the rare floating-point conversions (`region::translates`, `lower::on_executor`). On an arm64 host (unless `WASMOS_A64_NATIVE=0`) a region is built as machine code from its own instructions (`region::discover_with`, `native/region.rs`; [8.17](#817-aarch64-code-reused-on-arm64-hosts)), which includes those instructions directly (`Region::native_only`); if building or verifying own code fails, the tier falls back to a Cranelift region. A block ends before any instruction the region does not hold, and the interpreter runs it.
 - A `bl` is a jump that writes `x30`; a `blr`, a `br` and a `ret` leave with the address in their register, unless the region tests for it: its own head for a `blr`, and the addresses its calls return to for a `ret`.
 - A region returns the address to continue at. The value 2⁶⁴ − 1 means that the address is in the hart instead and the time slice is over; it is no instruction's address, so a `br` there says the same and the interpreter then reports the misaligned address.
 - **Faults are exact.** Every load and store in a region is preceded by a point where the hart holds what the interpreter would have at that instruction, and carries a source location that names it. When the access traps, the VM finds the instruction from the trap's location (`Tier::fault_pc`) and runs that one instruction on the interpreter, which reports the fault as it always does. A store that crosses into a page it may not write traps before it writes any of it, as the interpreter faults on the whole instruction and writes nothing: a store of up to 16 bytes, a pair of general, `s` or `d` registers included, is one host store, and a processor writes nothing of an instruction that faults; `stp` of `q` registers and `st1` of more than one register are several, so when one crosses a page it first writes to its first and its last byte an atomic `or` of zero, which changes nothing (`Lower::whole_store`). Translated code of an executable leaves that test out, because a fault there that is not through a null pointer ends the process.
@@ -1276,6 +1276,36 @@ A dynamically linked program, Alpine 3.22's BusyBox with musl, on a 40 MB text f
 | a call back from it | 6.2 | 2.0 |
 
 Before every module was own code, the executable alone ran `wc` and `sort` in four times the time of compiled code, and a call into a library took 46 ns.
+
+**Regions of generated code** ([8.16](#816-generated-aarch64-code)) are built the same way on an arm64 host unless `WASMOS_A64_NATIVE=0` (`native/region_plan.rs`, `region.rs`, `region_emit.rs`, `region_mem.rs`, wired through `machine::region_body` and `dyncall/a64/tier.rs`):
+
+- Each region's `(hart, pc) -> pc` body is emitted directly as A64 machine code and handed to Wasmtime via `ForeignFunctionSource::machine_code`, skipping Cranelift entirely while keeping Wasmtime's trap handler, `WasmBacktrace` address map (`Tier::fault_pc`), and `regions` funcref table.
+- A per-region allocator (`RegionPlan::build`) maps hot guest general registers into caller-saved host registers first (`x0`–`x17`, skipping `x18`), spills excess guest registers directly into `[hart, #off]` rather than a separate stack frame, and saves only the callee-saved pairs (`x19`–`x28`, `d8`–`d15`) the region actually uses.
+- Entry checks `pc` against the region's entry addresses before pushing a host frame, returning `pc` immediately on a table-slot collision. Exiting to another address tail-calls straight through the imported `regions` table (`VMFuncRef::vmctx` + `VMFuncRef::wasm_call`) with no host frame left behind.
+- Unlike an executable's own code, guest `sp` stays a plain 64-bit guest register (not a host pointer), because generated code may hold arbitrary values in `sp`. Before every memory access, dirty registers are synced to `hart`, and multi-register stores (`stp`, `stp` of vectors, `st1`–`st4`) emit a 64 KiB page-crossing test with a cold dual-page `stsetb` probe of zero so a faulting store leaves memory untouched.
+- Because the instructions run directly on the processor, Advanced SIMD (every form, including floating-point, saturating, and rounding), CRC32, and the scalar floating-point conversions that `lower::on_executor` leaves out of Cranelift regions execute inside own-code regions without leaving for the interpreter.
+- Every region body is checked before the engine sees it by an independent verifier (`verify::verify_region` in `verify/regions.rs` and `verify/regions_ops.rs`) that shares only the decoder with the emitter: it proves `x18` is untouched, host stack-limit and frame balance hold, callee-saved registers and `FPCR` are restored on every exit, memory accesses target only verified `Cpu::LAYOUT` hart offsets, frame slots, Wasmtime VM structs, or bounds-checked guest memory at `Trap::Memory` sites, and indirect tail-calls target only non-null `VMFuncRef::wasm_call` entries loaded from the masked `regions` table. If building or verification fails, the tier falls back to Cranelift (logging a warning on verifier refusal).
+
+Measured on Apple silicon, release build, best of 3 (`tests/bench/aarch64_exe.py`, `jit.elf`):
+
+*Region build and publish*, µs each, by the instructions of the loop:
+
+| loop | compiled and published | own code, built and published | compiled, already built | own code, already built |
+|---|---:|---:|---:|---:|
+| 8 | 271 | 155 | 6 | 6 |
+| 32 | 278 | 129 | 4 | 4 |
+| 128 | 441 | 207 | 13 | 12 |
+| 256 | 632 | 222 | 24 | 25 |
+
+*One instruction, one call*, ns:
+
+| | interpreted | translated | own code | translated / own code |
+|---|---:|---:|---:|---:|
+| an instruction of a loop | 6.35 | 0.36 | 0.37 | 1.0× |
+| `bl` and `ret` | 90.90 | 5.39 | 3.94 | 1.4× |
+| `blr` and `ret` | 84.17 | 5.33 | 4.13 | 1.3× |
+| `blr` and `ret`, far | 89.25 | 5.12 | 3.88 | 1.3× |
+| `br` | 63.08 | 3.21 | 2.26 | 1.4× |
 
 ## 9. Threads
 

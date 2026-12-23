@@ -128,9 +128,25 @@ fn advanced_simd_that_is_compiled_is_in_a_region() {
         assert!(!lower::on_executor(&inst), "{word:#010x} is {:?}", inst.op);
         assert_eq!(region(&[word, RET], BASE).insts, 2, "{word:#010x}");
     }
-    // `fadd v0.4s, v1.4s, v2.4s` is not.
+    // `fadd v0.4s, v1.4s, v2.4s` is not in Cranelift regions, but is in arm64 own-code regions.
     let fadd = decode::decode_word(0x4e22_d420);
     assert!(lower::on_executor(&fadd));
+    assert!(!translates(&fadd));
+    assert!(translates_native(&fadd));
+    let bytes: Vec<u8> = [0x4e22_d420_u32, RET].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native_region = discover_with(BASE, 256, true, &mut |addr, buf| {
+        let Some(at) = addr.checked_sub(BASE).and_then(|at| usize::try_from(at).ok()) else { return false };
+        match bytes.get(at..at + buf.len()) {
+            Some(src) => {
+                buf.copy_from_slice(src);
+                true
+            }
+            None => false,
+        }
+    })
+    .unwrap_or_else(|| panic!("native region should accept fadd"));
+    assert_eq!(native_region.insts, 2);
+    assert!(native_region.native_only);
 }
 
 #[test]

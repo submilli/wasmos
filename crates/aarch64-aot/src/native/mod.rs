@@ -21,6 +21,12 @@ mod lend;
 mod memory;
 mod plan;
 mod polls;
+mod region;
+mod region_emit;
+mod region_mem;
+mod region_plan;
+#[cfg(test)]
+mod region_tests;
 mod stats;
 mod table;
 pub mod thunk;
@@ -32,7 +38,9 @@ mod window;
 pub use buffer::{Blob, Callee, Helper, Trap};
 pub use funcs::{Funcs, Role};
 pub use plan::{Home, Loan, Regs};
+pub use region_plan::RegionNotBuilt;
 pub use stats::{EmitError, Skip, SkipCounts, Stats};
+pub use verify::Refused;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -247,6 +255,55 @@ pub mod header {
 /// calls it at (`VMFuncRef::wasm_call`); `machine::host` checks that it is so.
 pub const FUNC_REF_CODE: u8 = 8;
 
+/// Engine offsets a native own-code region reads from its `VMContext` and `VMFuncRef`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionVm {
+    /// Offset in `VMContext` of `VMTableImport::from` for the imported `regions` table.
+    pub table: u32,
+    /// Offset of `base` in `VMTableDefinition`.
+    pub table_base: u32,
+    /// Number of slots in `regions` (power of two).
+    pub table_slots: u32,
+    /// Offset in `VMContext` of `VMMemoryImport::from` for the imported linear memory.
+    pub memory: u32,
+    /// Offset of `base` in `VMMemoryDefinition`.
+    pub memory_base: u32,
+    /// Offset in `VMContext` of `*mut VMStoreContext`.
+    pub store: u32,
+    /// Offset in `VMContext` of `*const AtomicU64` epoch pointer.
+    pub epoch: u32,
+    /// Offset in `VMStoreContext` of `epoch_deadline`.
+    pub deadline: u32,
+    /// Offset in `VMStoreContext` of `stack_limit`.
+    pub stack_limit: u32,
+    /// Offset in `VMFuncRef` of `wasm_call`.
+    pub func_ref_code: u32,
+    /// Offset in `VMFuncRef` of `vmctx`.
+    pub func_ref_vmctx: u32,
+}
+
+/// Frame slots below `x29` used by a native own-code region (`native::region`).
+pub mod region_slot {
+    /// The region instance's `VMContext`.
+    pub const VMCTX: u8 = 0;
+    /// Pointer to the engine's epoch counter.
+    pub const EPOCH: u8 = 1;
+    /// The epoch deadline cached at region entry.
+    pub const DEADLINE: u8 = 2;
+    /// Saved host `FPCR` (when the region executes floating-point instructions).
+    pub const HOST_FPCR: u8 = 3;
+    pub const COUNT: u8 = 4;
+    /// Fixed bytes below `x29` reserved for these slots (multiple of 16).
+    pub const HEADER: u16 = COUNT as u16 * 8;
+
+    #[must_use]
+    pub const fn offset(slot: u8) -> i16 {
+        (slot as i16).saturating_add(1).saturating_mul(-8)
+    }
+
+    const _: () = assert!(HEADER.is_multiple_of(16));
+}
+
 /// The null page: no address in it is ever mapped (`docs/abi.md` §18.6).
 pub const NULL_PAGE: u64 = wasmos_abi::PAGE_SIZE;
 /// The same in units of 4 KiB, which is what an instruction adds and subtracts it in.
@@ -366,6 +423,24 @@ fn built(program: &Program, host: Host) -> Result<Native, NotBuilt> {
     let owned = verify::Owned { mem: native.regs.mem, stack: native.regs.stack(), t0: native.regs.t0, t1: native.regs.t1 };
     verify::verify(&native.blob, owned, host).map_err(NotBuilt::Verifier)?;
     Ok(native)
+}
+
+/// Builds and verifies native arm64 own code for a generated-code [`crate::region::Region`]
+/// (`docs/arch.md` §8.16, §8.17).
+///
+/// # Errors
+///
+/// Returns [`RegionNotBuilt`] if the region cannot be emitted or if the independent verifier
+/// refuses the finished machine code.
+pub fn build_region(
+    region: &crate::region::Region,
+    hart: wasmos_aarch64::HartLayout,
+    vm: RegionVm,
+    host: Host,
+) -> Result<Blob, RegionNotBuilt> {
+    let blob = region::emit_region(region, hart, vm, host)?;
+    verify::verify_region(&blob, vm, hart, host).map_err(RegionNotBuilt::Verifier)?;
+    Ok(blob)
 }
 
 #[cfg(test)]

@@ -258,8 +258,10 @@ def measure(bench: Bench, native: dict[str, list[str]], runs: int, has_go: bool)
             if "gobench" in native:
                 bench.run("native", native["gobench"] + [mode], {"GOMAXPROCS": "1"})
         bench.in_guest("tier", "jit.elf", "publish")
+        bench.in_guest_as_own_code("tier-own", "jit.elf", "publish")
         for mode in ("steady", "branches"):
             bench.in_guest("tier", "jit.elf", mode)
+            bench.in_guest_as_own_code("tier-own", "jit.elf", mode)
             bench.in_guest("interp", "jit.elf", mode, INTERPRETED[mode], tier=False)
             if "jit" in native:
                 bench.run("native", native["jit"] + [mode])
@@ -361,19 +363,32 @@ def report(result: dict) -> str:
     lines += ["**Generated code: a region**, µs each, by the instructions of the loop it was made from", ""]
     sizes = sorted(int(c.split("-")[1]) for c in best.get("tier", {}) if c.startswith("publish-"))
 
-    def region(kind: str, size: int) -> str:
-        got = get("tier", f"{kind}-{size}")
+    def region(col: str, kind: str, size: int) -> str:
+        got = get(col, f"{kind}-{size}")
         return f"{got['translate_us'] / got['regions']:.0f}" if got and got["regions"] else "-"
-    lines += table(["loop", "translated, compiled and published", "published, already compiled"],
-                   [[str(size), region("publish", size), region("republish", size)] for size in sizes])
+    if best.get("tier-own"):
+        lines += table(
+            ["loop", "compiled and published", "own code, built and published", "compiled, already built", "own code, already built"],
+            [[str(size), region("tier", "publish", size), region("tier-own", "publish", size),
+              region("tier", "republish", size), region("tier-own", "republish", size)] for size in sizes])
+    else:
+        lines += table(["loop", "translated, compiled and published", "published, already compiled"],
+                       [[str(size), region("tier", "publish", size), region("tier", "republish", size)] for size in sizes])
 
     lines += ["**Generated code: one instruction, one call**, ns", ""]
     names = {"steady": "an instruction of a loop", "call-bl": "`bl` and `ret`", "call-blr": "`blr` and `ret`",
              "call-blr-far": "`blr` and `ret`, far", "jump-br": "`br`"}
-    lines += table(["", "interpreted", "translated", "native", "interpreted / translated", "translated / native"], [
-        [label, each(get("interp", c)), each(get("tier", c)), each(get("native", c)),
-         ratio(get("interp", c), get("tier", c), per=True), ratio(get("tier", c), get("native", c), per=True)]
-        for c, label in names.items()])
+    if best.get("tier-own"):
+        lines += table(
+            ["", "interpreted", "translated", "own code", "native", "translated / own code", "own code / native"],
+            [[label, each(get("interp", c)), each(get("tier", c)), each(get("tier-own", c)), each(get("native", c)),
+              ratio(get("tier", c), get("tier-own", c), per=True), ratio(get("tier-own", c), get("native", c), per=True)]
+             for c, label in names.items()])
+    else:
+        lines += table(["", "interpreted", "translated", "native", "interpreted / translated", "translated / native"], [
+            [label, each(get("interp", c)), each(get("tier", c)), each(get("native", c)),
+             ratio(get("interp", c), get("tier", c), per=True), ratio(get("tier", c), get("native", c), per=True)]
+            for c, label in names.items()])
 
     comp = result["compile"]
     lines += ["**Getting machine code**", ""]

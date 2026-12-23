@@ -276,3 +276,37 @@ fn indirect_self_recursion_stays_inside_one_region() {
     assert_eq!(counts["translated"], counts["instructions"], "{counts:?}");
     assert!(counts["region_calls"] < 5, "{counts:?}");
 }
+
+/// Advanced SIMD (`fadd v0.4s`) and CRC32 (`crc32x`) that Cranelift regions leave to the
+/// interpreter run directly inside own-code regions on arm64 hosts (`docs/arch.md` §8.16, §8.17).
+#[test]
+fn advanced_simd_and_crc32_run_in_own_code_regions_on_arm64() {
+    let mut code = Code::default();
+    // long f(long n): runs a loop with `fadd v0.4s, v0.4s, v1.4s` and `crc32x w9, w9, x0`,
+    // then combines the vector lane 0 bits with the crc32 result.
+    let f = code.func(&[
+        movz(9, 0x1234, 0),
+        0x4f00_f401, // fmov v1.4s, #2.0 (imm8=0x00 -> 2.0f)
+        0x4f00_0400, // movi v0.4s, #0
+        // loop:
+        0x4e21_d400, // fadd v0.4s, v0.4s, v1.4s (lower::on_executor == true)
+        0x9ac0_4d29, // crc32x w9, w9, x0 (lower::on_executor == true)
+        subsi(0, 0, 1),
+        cbnz(0, -12),
+        0x0e04_3c00, // umov w0, v0.s[0]
+        0xca09_0000, // eor x0, x0, x9
+        RET,
+    ]);
+    let make = || {
+        let mut guest = Guest::new(&code);
+        guest.call("j_j", &[V::I64(2_000)], f);
+        guest
+    };
+    let (interp_res, _) = counted(make(), 1, INTERPRETED);
+    let (tier_res, counts) = counted(make(), 1, TRANSLATED);
+    assert_eq!(tier_res, interp_res, "own-code SIMD+CRC32 must match interpreter bit-for-bit");
+    if wasmos_vm::a64_native() {
+        assert_eq!(counts["regions"], 1, "{counts:?}");
+        assert_eq!(counts["translated"], counts["instructions"], "{counts:?}");
+    }
+}

@@ -116,10 +116,13 @@ fn interpret(
         counts.instructions = counts.instructions.saturating_add(executed);
         budget = budget.saturating_sub(executed);
         let exit = match stopped {
-            // A region left for a signal: the handlers run as they do at the end of a budget.
+            // A region left because its epoch deadline expired or a signal poll was requested:
+            // yield the fiber if expired (advancing the deadline) and deliver any waiting signal.
             tier::Stop::Poll => {
+                host_yield_if_expired(caller)?;
                 signals::deliver(caller, os, task, &cpu)?;
-                Some(Exit::Done)
+                budget = SLICE_BUDGET;
+                None
             }
             tier::Stop::Event(Event::Budget) => None,
             tier::Stop::Event(Event::Outside { target }) if target == DYN_RETURN_SENTINEL => return Ok(Some(cpu)),

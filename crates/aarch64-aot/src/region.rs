@@ -34,7 +34,7 @@ use wasm_encoder::{
 use wasmos_aarch64::decode::sysreg::{self, SysReg};
 use wasmos_aarch64::HartLayout;
 use wasmtime_environ::{DefinedFuncIndex, WasmResult};
-use wasmtime_internal_cranelift::{ForeignCode, ForeignCx, ForeignFunctionSource};
+use wasmtime_internal_cranelift::{ForeignCode, ForeignCx, ForeignFunctionSource, ForeignMachineCode, ForeignMachineCx};
 
 use crate::decode::{self, Inst, Op, INST_BYTES};
 use crate::lower;
@@ -129,6 +129,9 @@ pub struct Region {
     pub insts: usize,
     /// Instruction addresses in lowering order: what a source location names.
     pub pcs: Vec<u64>,
+    /// Whether this region includes instructions that only native arm64 own code can run
+    /// (such as Advanced SIMD or CRC32 that `lower::on_executor` rejects for Cranelift).
+    pub native_only: bool,
     pub(crate) func: Function,
     pub(crate) blocks: Vec<Block>,
 }
@@ -140,10 +143,17 @@ pub struct Region {
 /// clock, and the instructions translated code runs on the reference executor (CRC32,
 /// Advanced SIMD and a few rare floating-point conversions: `lower::on_executor`).
 pub fn translates(inst: &Inst) -> bool {
-    use Op::*;
     if lower::on_executor(inst) {
         return false;
     }
+    translates_native(inst)
+}
+
+/// Whether a native arm64 own-code region can contain `inst` (`docs/arch.md` §8.16, §8.17).
+/// Includes Advanced SIMD, CRC32, and all scalar floating-point instructions that Cranelift
+/// regions leave to the interpreter (`lower::on_executor`).
+pub fn translates_native(inst: &Inst) -> bool {
+    use Op::*;
     match inst.op {
         Svc | Brk | Illegal | IcIvau | Ldxr | Stxr | Ldxp | Stxp | Clrex => false,
         Msr => matches!(inst.imm, SysReg::NZCV | SysReg::FPCR | SysReg::FPSR | SysReg::TPIDR_EL0),
@@ -156,12 +166,12 @@ pub fn translates(inst: &Inst) -> bool {
 }
 
 /// Reads and decodes the instruction at `pc`, if it is one a region can contain.
-fn fetch(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, pc: u64) -> Option<Inst> {
+fn fetch(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, pc: u64, native: bool) -> Option<Inst> {
     let mut bytes = [0_u8; 4];
     if pc & 3 != 0 || !read(pc, &mut bytes) {
         return None;
     }
-    decode::decode(&bytes).filter(translates)
+    decode::decode(&bytes).filter(|inst| if native { translates_native(inst) } else { translates(inst) })
 }
 
 /// How `inst` ends a block of a region. Nothing is called from a region: a `bl` is a jump
@@ -182,6 +192,17 @@ fn term(pc: u64, inst: &Inst) -> Term {
 /// The address a call returns to is followed too, and is an entry. `None` when the instruction at
 /// `head` is not one a region can contain.
 pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Option<Region> {
+    discover_with(head, max_insts, false, read)
+}
+
+/// [`discover`], with `native` enabling instructions that run as arm64 own code
+/// ([`translates_native`]).
+pub fn discover_with(
+    head: u64,
+    max_insts: usize,
+    native: bool,
+    read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+) -> Option<Region> {
     let mut insts: BTreeMap<u64, Inst> = BTreeMap::new();
     let mut leaders = BTreeSet::from([head]);
     let mut returns = BTreeSet::new();
@@ -191,7 +212,7 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
         let mut pc = start;
         let mut ended = false;
         while insts.len() < max_insts && !insts.contains_key(&pc) {
-            let Some(inst) = fetch(read, pc) else { break };
+            let Some(inst) = fetch(read, pc, native) else { break };
             insts.insert(pc, inst);
             let mut follow = |addr: u64| {
                 if leaders.insert(addr) {
@@ -307,6 +328,7 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
     let start = spans.first().map_or(head, |span| span.0);
     let end = spans.last().map_or(head, |span| span.1);
     let pcs = blocks.iter().flat_map(|b| b.insts.iter().map(|&(pc, _)| pc)).collect();
+    let native_only = insts.values().any(lower::on_executor);
     Some(Region {
         head,
         entries,
@@ -315,6 +337,7 @@ pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]
         spans,
         insts: insts.len(),
         pcs,
+        native_only,
         func: Function { start, end, name: format!("region_{head:x}") },
         blocks,
     })
@@ -347,11 +370,19 @@ pub struct Target {
 struct RegionCode {
     region: Region,
     target: Target,
+    native: bool,
 }
 
 impl ForeignFunctionSource for RegionCode {
     fn translate(&self, _index: DefinedFuncIndex, cx: &mut ForeignCx<'_, '_, '_>) -> WasmResult<()> {
         lower::region_function(cx, &self.region, &self.target)
+    }
+
+    fn machine_code(&self, _index: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<Option<ForeignMachineCode>> {
+        if !self.native {
+            return Ok(None);
+        }
+        crate::machine::region_body(&self.region, &self.target, cx)
     }
 
     /// A region has no `__submilli_signal_poll` to call: it returns [`POLL`] to whoever
@@ -369,6 +400,11 @@ impl ForeignFunctionSource for RegionCode {
 
 /// Describes `region` to the engine. No native code is generated here.
 pub fn translate(region: Region, target: Target) -> Translation {
+    translate_with(region, target, false)
+}
+
+/// [`translate`], with `native` requesting arm64 own code (`docs/arch.md` §8.16, §8.17).
+pub fn translate_with(region: Region, target: Target, native: bool) -> Translation {
     let mut types = TypeSection::new();
     types.ty().function([ValType::I64, ValType::I64], [ValType::I64]);
     let mut imports = ImportSection::new();
@@ -389,7 +425,7 @@ pub fn translate(region: Region, target: Target) -> Translation {
 
     let mut module = Module::new();
     module.section(&types).section(&imports).section(&functions).section(&exports).section(&code);
-    let code = RegionCode { region, target };
+    let code = RegionCode { region, target, native };
     Translation { envelope: module.finish(), code: Box::new(ForeignCode(Arc::new(code))) }
 }
 
