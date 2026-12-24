@@ -72,9 +72,19 @@ fn sidecar_round_trips_every_reason_and_skip_counts() {
             borrowing: 0,
         },
         A64NativeInfo {
-            reason: Some(A64CompiledReason::Translator(NotBuilt::SpanTooLarge {
+            reason: Some(A64CompiledReason::Translator(NotBuilt::TableTooLarge {
                 bytes: 300 << 20,
             })),
+            functions: 100,
+            compiled_functions: 100,
+            blocks_built: 0,
+            blocks_left: 0,
+            skip_reasons: SkipCounts::default(),
+            framed: 0,
+            borrowing: 0,
+        },
+        A64NativeInfo {
+            reason: Some(A64CompiledReason::Translator(NotBuilt::TooManySpans { count: 33 })),
             functions: 100,
             compiled_functions: 100,
             blocks_built: 0,

@@ -284,46 +284,120 @@ fn the_benchmark_programs_become_code_that_is_accepted() {
     }
 }
 
-/// A static executable with two executable segments at `at1` and `at2`.
-fn two_segment_executable(at1: u64, at2: u64) -> Vec<u8> {
-    const HEADERS: u64 = 64 + 56 * 2;
-    let code = [0xd65f_03c0_u32]; // ret
-    let seg_off = 0x1000_u64;
+/// A static executable with one 4-byte `ret` segment at each address in `addrs`.
+fn multi_segment_executable(addrs: &[u64]) -> Vec<u8> {
+    let n = addrs.len() as u64;
+    let headers = 64 + 56 * n;
+    let seg_off = headers.next_multiple_of(0x1000);
     let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     for half in [2_u16, 183] {
         elf.extend(half.to_le_bytes());
     }
     elf.extend(1_u32.to_le_bytes());
-    for word in [at1, 64, 0] {
+    for word in [addrs[0], 64, 0] {
         elf.extend(word.to_le_bytes());
     }
     elf.extend(0_u32.to_le_bytes());
-    for half in [64_u16, 56, 2, 64, 0, 0] {
+    for half in [64_u16, 56, n as u16, 64, 0, 0] {
         elf.extend(half.to_le_bytes());
     }
-    for at in [at1, at2] {
+    for (i, &at) in addrs.iter().enumerate() {
         for word in [1_u32, 5] {
             elf.extend(word.to_le_bytes());
         }
-        for word in [seg_off, at, at, 4, 4, 0x1_0000] {
+        let off = seg_off + 4 * i as u64;
+        for word in [off, at, at, 4, 4, 0x1_0000] {
             elf.extend(word.to_le_bytes());
         }
     }
-    assert_eq!(elf.len() as u64, HEADERS);
+    assert_eq!(elf.len() as u64, headers);
     elf.resize(seg_off as usize, 0);
-    elf.extend(code[0].to_le_bytes());
+    for _ in addrs {
+        elf.extend(0xd65f_03c0_u32.to_le_bytes()); // ret
+    }
     elf
+}
+
+/// A static executable with two executable segments at `at1` and `at2`.
+fn two_segment_executable(at1: u64, at2: u64) -> Vec<u8> {
+    multi_segment_executable(&[at1, at2])
+}
+
+/// Holes between executable segments cost nothing in the table (`SUB-2745`): `tablesfar.elf`
+/// (64 MiB hole) produces a blob about the size of `tables.elf`, a 300 MiB hole still builds
+/// own code, and a multi-span shared object exercises `multi_far_ways` and passes the verifier.
+#[test]
+fn holes_between_segments_cost_nothing_in_the_table() {
+    let near = built("tables");
+    let far = built("tablesfar");
+    assert!(far.is_built(), "{:?}", far.not_built());
+    assert_eq!(verify(&far.blob, owned(&far), HOST), Ok(()));
+    assert!(
+        far.blob.words.len() < near.blob.words.len() * 2,
+        "tablesfar blob ({} words) should be near tables ({} words)",
+        far.blob.words.len(),
+        near.blob.words.len(),
+    );
+
+    // Code spanning > 256 MiB across a hole builds own code with a tiny table.
+    let wide = two_segment_executable(0x40_0000, 0x40_0000 + (300 << 20));
+    let built_wide = native_code(&wide, HOST).unwrap_or_else(|e| panic!("wide: {e}"));
+    assert!(built_wide.is_built(), "{:?}", built_wide.not_built());
+    assert_eq!(verify(&built_wide.blob, owned(&built_wide), HOST), Ok(()));
+    let table_words = built_wide.blob.words.len() - built_wide.blob.code as usize;
+    assert_eq!(table_words, 4, "expected 2 + 2 table entries for two 1-inst segments, got {table_words}");
+
+    // A linked (`ET_DYN` object) binary with two far-apart segments containing indirect
+    // calls (`blr x0`) and indirect jumps (`br x1`) builds `multi_far_ways` and passes the
+    // verifier.
+    let seg_off = 0x1000_u64;
+    let body = [
+        0xd63f_0000_u32, // blr x0
+        0xd61f_0020_u32, // br x1
+        0xd65f_03c0_u32, // ret
+    ];
+    let body_bytes = 4 * body.len() as u64;
+    let mut dso = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for half in [3_u16, 183] {
+        dso.extend(half.to_le_bytes()); // ET_DYN, EM_AARCH64
+    }
+    dso.extend(1_u32.to_le_bytes());
+    for word in [0x1_0000_u64, 64, 0] {
+        dso.extend(word.to_le_bytes());
+    }
+    dso.extend(0_u32.to_le_bytes());
+    for half in [64_u16, 56, 2, 64, 0, 0] {
+        dso.extend(half.to_le_bytes());
+    }
+    for (i, at) in [0x1_0000_u64, 0x501_0000_u64].into_iter().enumerate() {
+        for word in [1_u32, 5] {
+            dso.extend(word.to_le_bytes());
+        }
+        let off = seg_off + body_bytes * i as u64;
+        for word in [off, at, at, body_bytes, body_bytes, 0x1_0000] {
+            dso.extend(word.to_le_bytes());
+        }
+    }
+    dso.resize(seg_off as usize, 0);
+    for _ in 0..2 {
+        dso.extend(body.iter().flat_map(|w| w.to_le_bytes()));
+    }
+    let dso_code = wasmos_aarch64_aot::native_object_code(&dso, 0x2000_0000, HOST)
+        .unwrap_or_else(|e| panic!("dso: {e}"));
+    assert!(dso_code.is_built(), "{:?}", dso_code.not_built());
+    assert_eq!(verify(&dso_code.blob, owned(&dso_code), HOST), Ok(()));
 }
 
 /// When own code cannot be built, `Native::not_built` and `NativeReport` name the reason,
 /// and per-reason `SkipCounts` track why individual blocks are left to compiled code.
 #[test]
 fn not_built_and_skip_reasons_are_reported() {
-    // Code span > 256 MiB -> `SpanTooLarge`.
-    let far = two_segment_executable(0x40_0000, 0x40_0000 + (300 << 20));
-    let report = native_report(&far, HOST).unwrap_or_else(|e| panic!("far: {e}"));
+    // More than 32 disjoint executable segments -> `TooManySpans`.
+    let addrs: Vec<u64> = (0..33_u64).map(|i| 0x40_0000 + i * 0x10_0000).collect();
+    let fragmented = multi_segment_executable(&addrs);
+    let report = native_report(&fragmented, HOST).unwrap_or_else(|e| panic!("fragmented: {e}"));
     assert!(!report.is_built());
-    assert!(matches!(report.not_built(), Some(NotBuilt::SpanTooLarge { .. })), "{report:?}");
+    assert!(matches!(report.not_built(), Some(NotBuilt::TooManySpans { .. })), "{report:?}");
     assert_eq!(report.compiled_functions, report.functions);
 
     // Code extending past a 32-bit address space (with a small span) -> `OutsideAddressSpace`.

@@ -34,19 +34,38 @@ impl Emit<'_> {
         }
     }
 
-    /// The label of the block that starts at `pc`.
-    pub(super) fn block_label(&self, pc: u64) -> Option<Label> {
-        let index = pc.checked_sub(self.base)? / 4;
+    /// The span containing `pc`, if any.
+    pub(super) fn span_of(&self, pc: u64) -> Option<usize> {
+        if self.spans.len() == 1 {
+            let s = self.spans.first()?;
+            return (pc >= s.base && pc.saturating_sub(s.base) < s.words.saturating_mul(4)).then_some(0);
+        }
+        let idx = self.spans.partition_point(|s| s.base <= pc).checked_sub(1)?;
+        let s = self.spans.get(idx)?;
+        (pc.saturating_sub(s.base) < s.words.saturating_mul(4)).then_some(idx)
+    }
+
+    /// `(span_index, slot_index)` for instruction address `pc`.
+    pub(super) fn locate(&self, pc: u64) -> Option<(usize, usize)> {
         if pc & 3 != 0 {
             return None;
         }
-        self.blocks.get(usize::try_from(index).ok()?).copied().flatten()
+        let si = self.span_of(pc)?;
+        let base = self.spans.get(si)?.base;
+        let at = usize::try_from(pc.checked_sub(base)? / 4).ok()?;
+        Some((si, at))
+    }
+
+    /// The label of the block that starts at `pc`.
+    pub(super) fn block_label(&self, pc: u64) -> Option<Label> {
+        let (si, at) = self.locate(pc)?;
+        self.spans.get(si)?.blocks.get(at).copied().flatten()
     }
 
     /// Where the block that starts at `pc` is entered from outside its function.
     pub(super) fn outer_label(&self, pc: u64) -> Option<Label> {
-        let index = pc.checked_sub(self.base)? / 4;
-        self.outer.get(usize::try_from(index).ok()?).copied().flatten()
+        let (si, at) = self.locate(pc)?;
+        self.spans.get(si)?.outer.get(at).copied().flatten()
     }
 
     pub(super) fn target(&self, pc: u64) -> Target {

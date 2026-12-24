@@ -155,9 +155,29 @@ impl Emit<'_> {
                 }
                 self.code.b(self.f.exit);
             }
+            Stub::CallMiss { range, entry, back } if self.spans.len() > 1 => {
+                let home = self.f.span;
+                let (label, base) = self.spans.get(home).map_or((self.f.exit, 0), |s| (s.label, s.base));
+                // Entry miss in `home`: disjoint span windows guarantee no other span holds it.
+                self.code.bind(entry);
+                self.code.address(t0, label);
+                self.code.emit(asm::sub_reg(t0, t1, t0));
+                self.add_const(t0, t0, base, t1);
+                self.give_back();
+                self.code.bl(self.shared.call_out);
+                self.borrow();
+                self.code.b(back);
+                // Range miss in `home`: check the module's other spans (and `far` if linked).
+                self.code.bind(range);
+                self.add_const(t0, t0, base, t1);
+                self.give_back();
+                self.code.bl(if self.linked { self.shared.multi_call } else { self.shared.ways_call });
+                self.borrow();
+                self.code.b(back);
+            }
             Stub::CallMiss { range, entry, back } if self.linked => {
                 let nofar = self.code.label();
-                self.missed_far(range, entry, From::Call, nofar);
+                self.missed_far(self.f.span, range, entry, From::Call, nofar);
                 self.borrow();
                 self.code.b(back);
                 self.code.bind(nofar);
@@ -166,21 +186,41 @@ impl Emit<'_> {
                 self.code.b(back);
             }
             Stub::CallMiss { range, entry, back } => {
-                self.missed(range, entry);
+                self.missed(self.f.span, range, entry);
                 self.give_back();
                 self.code.bl(self.shared.call_out);
                 self.borrow();
                 self.code.b(back);
             }
+            Stub::JumpMiss { range, entry } if self.spans.len() > 1 => {
+                let home = self.f.span;
+                let (label, base) = self.spans.get(home).map_or((self.f.exit, 0), |s| (s.label, s.base));
+                self.code.bind(entry);
+                self.code.address(t0, label);
+                self.code.emit(asm::sub_reg(t0, t1, t0));
+                self.add_const(t0, t0, base, t1);
+                self.give_back();
+                self.code.b(self.f.leave);
+                self.code.bind(range);
+                self.add_const(t0, t0, base, t1);
+                self.give_back();
+                let to = match (self.linked, self.f.framed) {
+                    (true, true) => self.shared.multi_framed_jump,
+                    (true, false) => self.shared.multi_jump,
+                    (false, true) => self.shared.ways_framed_jump,
+                    (false, false) => self.shared.ways_jump,
+                };
+                self.code.b(to);
+            }
             Stub::JumpMiss { range, entry } if self.linked => {
                 let nofar = self.code.label();
                 let from = if self.f.framed { From::FramedJump } else { From::Jump };
-                self.missed_far(range, entry, from, nofar);
+                self.missed_far(self.f.span, range, entry, from, nofar);
                 self.code.bind(nofar);
                 self.code.b(self.f.leave);
             }
             Stub::JumpMiss { range, entry } => {
-                self.missed(range, entry);
+                self.missed(self.f.span, range, entry);
                 self.give_back();
                 self.code.b(self.f.leave);
             }

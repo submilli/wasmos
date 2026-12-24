@@ -216,12 +216,17 @@ fn fault_handler_can_fix_and_retry_faulting_instructions() {
     );
 }
 
-/// Calls and jumps through pointers go through the code's own table, which has an entry
-/// for every instruction; `tablesfar` has 64 MiB between two parts of its code.
+/// Calls and jumps through pointers go through the code's own tables, one per contiguous
+/// code span; `tablesfar` has 64 MiB between two parts of its code, and the hole costs
+/// nothing (`SUB-2745`).
 #[test]
 fn calls_through_pointers_reach_their_functions() {
-    assert_eq!(run(&["tables"], &["/bin/tables"], &[]), passes("tables"));
-    assert_eq!(run(&["tablesfar"], &["/bin/tablesfar"], &[]), format!("{}status 0\n", expected("tables")));
+    let h = host();
+    assert_eq!(run_on(&h, &["tables"], &["/bin/tables"], &[]), passes("tables"));
+    assert_eq!(run_on(&h, &["tablesfar"], &["/bin/tablesfar"], &[]), format!("{}status 0\n", expected("tables")));
+    let near = h.compile(&read("aarch64/tables.elf")).expect("compile tables").0.serialize().expect("serialize");
+    let far = h.compile(&read("aarch64/tablesfar.elf")).expect("compile tablesfar").0.serialize().expect("serialize");
+    assert!(far.len() < near.len() * 2, "tablesfar ({} B) should be near tables ({} B)", far.len(), near.len());
 }
 
 /// The record a function keeps on the host's stack is taken off when it returns: 25.6

@@ -76,8 +76,10 @@ pub enum NotBuilt {
     AddressSpace { bits: u32 },
     /// The module has no executable instructions.
     NoCode,
-    /// The executable text spans more than 256 MiB (`MAX_TEXT_WORDS`).
-    SpanTooLarge { bytes: u64 },
+    /// Total table bytes across all code spans exceed 256 MiB (`MAX_TABLE_WORDS`).
+    TableTooLarge { bytes: u64 },
+    /// Executable code is split across more disjoint table spans than `MAX_SPANS`.
+    TooManySpans { count: usize },
     /// The executable text extends past the process's address space.
     OutsideAddressSpace { end: u64, bits: u32 },
     /// The emitter could not build the code (for example, a branch out of range).
@@ -91,7 +93,8 @@ impl fmt::Display for NotBuilt {
         match self {
             Self::AddressSpace { bits } => write!(f, "address space is {bits} bits (must be 32..=47)"),
             Self::NoCode => f.write_str("module has no executable code"),
-            Self::SpanTooLarge { bytes } => write!(f, "code span {bytes} bytes exceeds 256 MiB"),
+            Self::TableTooLarge { bytes } => write!(f, "table size {bytes} bytes exceeds 256 MiB"),
+            Self::TooManySpans { count } => write!(f, "code split across {count} spans exceeds limit"),
             Self::OutsideAddressSpace { end, bits } => write!(f, "code end {end:#x} exceeds {bits}-bit address space"),
             Self::Emit(err) => write!(f, "emitter failed: {err}"),
             Self::Verifier(refused) => write!(f, "verifier refused at {refused}"),
@@ -380,9 +383,6 @@ pub mod slot {
     const _: () = assert!(FRAME.is_multiple_of(16));
 }
 
-/// The most text a module's table is made for: 256 MiB.
-const MAX_TEXT_WORDS: u64 = 1 << 26;
-
 /// Whether `program` is one of the modules of a process of several: an executable that
 /// names a dynamic linker or is one, or what a linker maps. Code of such a module goes to
 /// the others' through the code directory, and has the registers where all of them do
@@ -414,20 +414,12 @@ fn built(program: &Program, host: Host) -> Result<Native, NotBuilt> {
     if !(32..=47).contains(&host.address_bits) {
         return Err(NotBuilt::AddressSpace { bits: host.address_bits });
     }
-    let (start, end) = program.image.text_span();
-    // A table entry for every instruction from the page the text starts in.
-    let base = start & !0xfff;
-    let words = end.checked_sub(base).ok_or(NotBuilt::NoCode)? / 4;
-    if words == 0 {
-        return Err(NotBuilt::NoCode);
-    }
-    if words > MAX_TEXT_WORDS {
-        return Err(NotBuilt::SpanTooLarge { bytes: end.saturating_sub(base) });
-    }
+    let (_, end) = program.image.text_span();
     if end >= 1_u64 << host.address_bits {
         return Err(NotBuilt::OutsideAddressSpace { end, bits: host.address_bits });
     }
-    let native = emit::Emit::run(program, host, base, words).map_err(NotBuilt::Emit)?;
+    let spans = table::plan_spans(&program.image.exec_ranges)?;
+    let native = emit::Emit::run(program, host, &spans).map_err(NotBuilt::Emit)?;
     // What is not accepted does not run: compiled code does.
     let owned = verify::Owned { mem: native.regs.mem, stack: native.regs.stack(), t0: native.regs.t0, t1: native.regs.t1 };
     verify::verify(&native.blob, owned, host).map_err(NotBuilt::Verifier)?;

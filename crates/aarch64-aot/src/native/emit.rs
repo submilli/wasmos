@@ -7,6 +7,7 @@ use super::buffer::{Code, Helper, Label};
 use super::polls;
 use super::plan::{Loan, Regs};
 use super::stats::{EmitError, Skip, Stats};
+use super::table::TableSpan;
 use super::weigh::{needs_frame, total, weigh, Weight};
 use super::window::Windows;
 use super::{Host, Native};
@@ -53,6 +54,8 @@ pub(super) struct Func {
     pub index: usize,
     pub start: u64,
     pub end: u64,
+    /// Index of the table span containing `start` (used for the inlined hot lookup).
+    pub span: usize,
     /// Whether it keeps a record on the host stack: the host's return address and the guest
     /// address its caller expects it to return to.
     pub framed: bool,
@@ -93,7 +96,6 @@ pub(super) struct Region {
 /// Places every function uses.
 #[derive(Clone, Copy)]
 pub(super) struct Shared {
-    pub table: Label,
     /// Puts a frame under code that needs one, then jumps to it.
     pub mid: Label,
     /// Calls compiled code at `t0`, as a function of this code would be called.
@@ -111,6 +113,14 @@ pub(super) struct Shared {
     pub bail_unframed: Label,
     /// The first of the helpers' stubs (`header`).
     pub helpers: Label,
+    /// Multi-span dispatch targets (for `spans.len() > 1`): `ways_*` search every span of
+    /// this module and fall back; `multi_*` (when `linked`) also check the code directory.
+    pub ways_jump: Label,
+    pub ways_framed_jump: Label,
+    pub ways_call: Label,
+    pub multi_jump: Label,
+    pub multi_framed_jump: Label,
+    pub multi_call: Label,
 }
 
 pub(super) struct Emit<'a> {
@@ -125,14 +135,8 @@ pub(super) struct Emit<'a> {
     lent: Vec<Vec<Region>>,
     pub host: Host,
     pub code: Code,
-    /// The address the table's first entry stands for, and log2 of its entries.
-    pub base: u64,
-    pub bits: u32,
-    /// The label of the block that starts at each instruction from `base`.
-    pub blocks: Vec<Option<Label>>,
-    /// The same for whoever comes from outside the block's function: another label where
-    /// the function borrows registers.
-    pub outer: Vec<Option<Label>>,
+    /// Disjoint table spans covering the module's executable code, in ascending address order.
+    pub spans: Vec<TableSpan>,
     /// Where a call enters each function.
     pub entries: Vec<Label>,
     pub framed: Vec<bool>,
@@ -193,7 +197,7 @@ pub(super) enum Target {
 }
 
 impl<'a> Emit<'a> {
-    pub fn run(program: &'a Program, host: Host, base: u64, words: u64) -> Result<Native, EmitError> {
+    pub fn run(program: &'a Program, host: Host, specs: &[super::table::SpanSpec]) -> Result<Native, EmitError> {
         let all: Vec<Vec<Block>> = (0..program.functions.len()).map(|index| program.blocks(index, false)).collect();
         let weights: Vec<_> = all.iter().map(|function| weigh(function)).collect();
         let linked = super::linked(program);
@@ -202,30 +206,49 @@ impl<'a> Emit<'a> {
         let lent: Vec<Vec<Region>> = weights.iter().zip(&all).map(|(weight, function)| regions(&canon, weight, function)).collect();
         let mut code = Code::default();
         let shared = Shared {
-            table: code.label(),
             mid: code.label(),
             call_out: code.label(),
             reset: code.label(),
             bail_framed: code.label(),
             bail_unframed: code.label(),
             helpers: code.label(),
+            ways_jump: code.label(),
+            ways_framed_jump: code.label(),
+            ways_call: code.label(),
+            multi_jump: code.label(),
+            multi_framed_jump: code.label(),
+            multi_call: code.label(),
         };
-        let bits = words.next_power_of_two().trailing_zeros();
-        let mut blocks = vec![None; words as usize];
-        let mut outer = blocks.clone();
+        let mut spans: Vec<TableSpan> = specs
+            .iter()
+            .map(|spec| TableSpan {
+                base: spec.base,
+                words: spec.words,
+                bits: spec.bits,
+                label: code.label(),
+                blocks: vec![None; spec.words as usize],
+                outer: vec![None; spec.words as usize],
+            })
+            .collect();
         let mut entries = Vec::with_capacity(all.len());
         for (function, regions) in all.iter().zip(&lent) {
             entries.push(code.label());
             for block in function {
-                let index = block.start.checked_sub(base).ok_or(EmitError::BlockOutOfSpan)? / 4;
+                let si = spans
+                    .partition_point(|s| s.base <= block.start)
+                    .checked_sub(1)
+                    .ok_or(EmitError::BlockOutOfSpan)?;
+                let span = spans.get_mut(si).ok_or(EmitError::BlockOutOfSpan)?;
+                let index = usize::try_from(block.start.checked_sub(span.base).ok_or(EmitError::BlockOutOfSpan)? / 4)
+                    .map_err(|_| EmitError::BlockOutOfSpan)?;
                 let inner = code.label();
                 let own = regions.iter().any(|region| region.from <= block.start && block.start <= region.to);
-                *blocks.get_mut(index as usize).ok_or(EmitError::BlockOutOfSpan)? = Some(inner);
-                *outer.get_mut(index as usize).ok_or(EmitError::BlockOutOfSpan)? = Some(if own { code.label() } else { inner });
+                *span.blocks.get_mut(index).ok_or(EmitError::BlockOutOfSpan)? = Some(inner);
+                *span.outer.get_mut(index).ok_or(EmitError::BlockOutOfSpan)? = Some(if own { code.label() } else { inner });
             }
         }
         let none = code.label();
-        let f = Func::new(&mut code, 0, 0, 0, false, none);
+        let f = Func::new(&mut code, 0, 0, 0, 0, false, none);
         let framed = all.iter().map(|function| needs_frame(function)).collect();
         let sizes = vec![u32::MAX; all.len()];
         let polled = polls::polled(program, &all);
@@ -238,10 +261,7 @@ impl<'a> Emit<'a> {
             lent,
             host,
             code,
-            base,
-            bits,
-            blocks,
-            outer,
+            spans,
             entries,
             framed,
             left: vec![BTreeMap::new(); all.len()],
@@ -257,7 +277,7 @@ impl<'a> Emit<'a> {
         emit.measure(&all);
         emit.regs = emit.canon.clone();
         let none = emit.code.label();
-        emit.f = Func::new(&mut emit.code, 0, 0, 0, false, none);
+        emit.f = Func::new(&mut emit.code, 0, 0, 0, 0, false, none);
         (emit.f.near, emit.f.very_near) = (true, true);
         let entries = emit.header();
         emit.code.bind(entries.entry);
@@ -281,9 +301,12 @@ impl<'a> Emit<'a> {
         let none = emit.code.label();
         emit.enter(None);
         emit.code.at(None);
-        emit.f = Func::new(&mut emit.code, 0, 0, 0, false, none);
+        emit.f = Func::new(&mut emit.code, 0, 0, 0, 0, false, none);
         (emit.f.near, emit.f.very_near) = (true, true);
         emit.ways_in(entries).ok_or(EmitError::LookupEncode)?;
+        if emit.linked && emit.spans.len() > 1 {
+            emit.multi_far_ways().ok_or(EmitError::LookupEncode)?;
+        }
         emit.shared();
         emit.table(&all);
         let Self { canon, code, left, lent, .. } = emit;
@@ -329,7 +352,8 @@ impl<'a> Emit<'a> {
         let Some(func) = self.program.functions.get(index) else { return 0 };
         let framed = self.framed.get(index).copied().unwrap_or(true);
         let entry = self.entries.get(index).copied().unwrap_or(self.f.entry);
-        self.f = Func::new(&mut self.code, index, func.start, func.end, framed, entry);
+        let span = self.span_of(func.start).unwrap_or(0);
+        self.f = Func::new(&mut self.code, index, func.start, func.end, span, framed, entry);
         self.f.regions = self.lent.get(index).cloned().unwrap_or_default();
         self.enter(None);
         // Twice the measured size: what a jump to another function takes depends on
@@ -429,11 +453,12 @@ impl<'a> Emit<'a> {
 }
 
 impl Func {
-    fn new(code: &mut Code, index: usize, start: u64, end: u64, framed: bool, entry: Label) -> Self {
+    fn new(code: &mut Code, index: usize, start: u64, end: u64, span: usize, framed: bool, entry: Label) -> Self {
         Self {
             index,
             start,
             end,
+            span,
             framed,
             entry,
             exit: code.label(),

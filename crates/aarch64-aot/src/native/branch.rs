@@ -199,11 +199,13 @@ impl Emit<'_> {
             }
             None => {
                 let (range, entry, mid, back) = (self.code.label(), self.code.label(), self.code.label(), self.code.label());
+                let home = self.f.span;
+                let base = self.spans.get(home).ok_or(Skip::Control)?.base;
                 // The address first: it may be in the link register.
                 let callee = self.read(inst.rn, t0);
-                self.sub_const(t0, callee, self.base, t1);
+                self.sub_const(t0, callee, base, t1);
                 self.set(LR, ret, t1);
-                self.lookup(range, entry).ok_or(Skip::Control)?;
+                self.lookup_span(home, range, entry).ok_or(Skip::Control)?;
                 self.jump_if_bit0(mid);
                 self.code.emit(asm::add_reg(t0, t1, t0));
                 self.give_back();
@@ -254,9 +256,11 @@ impl Emit<'_> {
     fn indirect_jump(&mut self, inst: &Inst) -> Result<(), Skip> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
         let (range, entry, mid) = (self.code.label(), self.code.label(), self.code.label());
+        let home = self.f.span;
+        let base = self.spans.get(home).ok_or(Skip::Control)?.base;
         let to = self.read(inst.rn, t0);
-        self.sub_const(t0, to, self.base, t1);
-        self.lookup(range, entry).ok_or(Skip::Control)?;
+        self.sub_const(t0, to, base, t1);
+        self.lookup_span(home, range, entry).ok_or(Skip::Control)?;
         self.later(Stub::JumpMiss { range, entry });
         self.jump_if_bit0(mid);
         self.code.emit(asm::add_reg(t0, t1, t0));

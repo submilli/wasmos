@@ -99,21 +99,31 @@ impl Verifier<'_> {
         let space = self.host.space();
         let done = |words: u32, state: State| Ok(Some(Step { words, falls: Some(state), edge: None }));
         let next = |ahead: u32| self.next(at, ahead);
-        // An entry of the table: the index cut to the table, the table's address, the load.
-        let entries = (self.words.len() as u64).saturating_sub(u64::from(self.code));
-        let index = entries.saturating_sub(1) << 2;
-        if entries != 0 && Self::imm(inst, Op::And, t0, t0, index) {
-            if let (Some(page), Some(low), Some(add), Some(load)) = (next(1), next(2), next(3), next(4)) {
-                let table = (u64::from(at.saturating_add(1)) << 2 & !0xfff).wrapping_add(page.imm as u64).wrapping_add(low.imm as u64);
-                let found = page.op == Op::Adrp
-                    && page.rd == t1
-                    && Self::imm(&low, Op::Add, t1, t1, low.imm as u64)
-                    && table == u64::from(self.code) << 2
-                    && Self::reg(&add, Op::Add, t1, t1, t0)
-                    && load.op == Op::Ldrs
-                    && (load.size, load.mode, load.rd, load.rn, load.imm) == (2, Mode::Imm, t0, t1, 0);
-                if found {
-                    return done(5, State { first: First::EntryRaw, second: Second::Slot, ..state });
+        // An entry of one of the tables in `words[code..]`: the index cut to a power-of-two
+        // table of at least two entries, the table's address inside `words[code..]`, and the load.
+        if inst.op == Op::And && inst.sf && inst.mode == Mode::Imm && inst.rd == t0 && inst.rn == t0 {
+            let mask = inst.imm as u64;
+            let count = (mask >> 2).wrapping_add(1);
+            if mask >= 4 && mask & 3 == 0 && count.is_power_of_two() {
+                if let (Some(page), Some(low), Some(add), Some(load)) = (next(1), next(2), next(3), next(4)) {
+                    let table = (u64::from(at.saturating_add(1)) << 2 & !0xfff)
+                        .wrapping_add(page.imm as u64)
+                        .wrapping_add(low.imm as u64);
+                    let table_start = u64::from(self.code) << 2;
+                    let table_end = (self.words.len() as u64) << 2;
+                    let in_tables = table & 3 == 0
+                        && table >= table_start
+                        && table.checked_add(mask).and_then(|end| end.checked_add(4)).is_some_and(|end| end <= table_end);
+                    let found = page.op == Op::Adrp
+                        && page.rd == t1
+                        && Self::imm(&low, Op::Add, t1, t1, low.imm as u64)
+                        && in_tables
+                        && Self::reg(&add, Op::Add, t1, t1, t0)
+                        && load.op == Op::Ldrs
+                        && (load.size, load.mode, load.rd, load.rn, load.imm) == (2, Mode::Imm, t0, t1, 0);
+                    if found {
+                        return done(5, State { first: First::EntryRaw, second: Second::Slot, ..state });
+                    }
                 }
             }
         }

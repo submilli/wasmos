@@ -299,8 +299,11 @@ pub(crate) fn encode_sidecar(info: &A64NativeInfo) -> String {
             format!("addr_space:{bits}")
         }
         Some(A64CompiledReason::Translator(NotBuilt::NoCode)) => "no_code".to_string(),
-        Some(A64CompiledReason::Translator(NotBuilt::SpanTooLarge { bytes })) => {
-            format!("span_too_large:{bytes}")
+        Some(A64CompiledReason::Translator(NotBuilt::TableTooLarge { bytes })) => {
+            format!("table_too_large:{bytes}")
+        }
+        Some(A64CompiledReason::Translator(NotBuilt::TooManySpans { count })) => {
+            format!("too_many_spans:{count}")
         }
         Some(A64CompiledReason::Translator(NotBuilt::OutsideAddressSpace { end, bits })) => {
             format!("outside_addr_space:{end}:{bits}")
@@ -344,9 +347,14 @@ fn parse_reason(token: &str) -> Option<Option<A64CompiledReason>> {
             bits: bits.parse().ok()?,
         })));
     }
-    if let Some(bytes) = token.strip_prefix("span_too_large:") {
-        return Some(Some(A64CompiledReason::Translator(NotBuilt::SpanTooLarge {
+    if let Some(bytes) = token.strip_prefix("table_too_large:") {
+        return Some(Some(A64CompiledReason::Translator(NotBuilt::TableTooLarge {
             bytes: bytes.parse().ok()?,
+        })));
+    }
+    if let Some(count) = token.strip_prefix("too_many_spans:") {
+        return Some(Some(A64CompiledReason::Translator(NotBuilt::TooManySpans {
+            count: count.parse().ok()?,
         })));
     }
     if let Some(rest) = token.strip_prefix("outside_addr_space:") {

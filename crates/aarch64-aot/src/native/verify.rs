@@ -266,7 +266,8 @@ impl Verifier<'_> {
             self.seeds.push((at, record));
         }
         let entries = self.words.get(self.code as usize..).unwrap_or_default();
-        if !entries.is_empty() && !entries.len().is_power_of_two() {
+        // Every table span has a power-of-two size >= 2, so the concatenated tables are even-length.
+        if !entries.len().is_multiple_of(2) {
             return Err(Refused { at: self.code, why: Why::Table });
         }
         for (index, &entry) in entries.iter().enumerate() {

@@ -358,3 +358,34 @@ fn a_jump_through_a_register_is_through_the_table() {
     relies[9] = asm::ldr(2, T0, 0);
     assert_eq!(read(&relies, &[(9, Trap::Memory)], &[entry(0, 9), 0, 0, 0]), Err((9, Why::Access)));
 }
+
+#[test]
+fn multiple_tables_are_accepted_only_within_their_bounds() {
+    // Two contiguous tables after `words`: 4 entries + 2 entries = 6 entries total (not a single power of two).
+    let (mut words, mut table) = dispatch([entry(0, 9), 0, entry(2, 8), 0]);
+    let second_offset = (FIRST as u16 + words.len() as u16 + 4) * 4;
+    table.extend([entry(4, 9), 0]);
+
+    // Dispatch into the second table (2 entries -> mask `1 << 2`).
+    words[0] = and(T0, T0, 1 << 2);
+    words[2] = asm::add_imm(T1, T1, second_offset, false);
+    assert_eq!(read(&words, &[], &table), Ok(()));
+
+    // A mask that overruns past the end of the second table is refused.
+    let mut overrun = words.clone();
+    overrun[0] = and(T0, T0, 3 << 2);
+    assert_eq!(read(&overrun, &[], &table).map_err(|(_, why)| why), Err(Why::Access));
+
+    // An unaligned table address is refused.
+    let mut unaligned = words.clone();
+    unaligned[2] = asm::add_imm(T1, T1, second_offset + 2, false);
+    assert_eq!(read(&unaligned, &[], &table).map_err(|(_, why)| why), Err(Why::Access));
+
+    // A mask that does not align to 4-byte words is refused.
+    let mut bad_mask = words.clone();
+    bad_mask[0] = and(T0, T0, 3);
+    assert_eq!(read(&bad_mask, &[], &table).map_err(|(_, why)| why), Err(Why::Access));
+
+    // Cutting two entries off the table so the lookup now overruns is refused.
+    assert_eq!(read(&words, &[], &table[..4]).map_err(|(_, why)| why), Err(Why::Access));
+}
