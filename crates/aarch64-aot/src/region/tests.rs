@@ -147,6 +147,26 @@ fn advanced_simd_that_is_compiled_is_in_a_region() {
     .unwrap_or_else(|| panic!("native region should accept fadd"));
     assert_eq!(native_region.insts, 2);
     assert!(native_region.native_only);
+
+    // Without Armv8.1 LSE, `discover_native` stops before an LSE atomic while keeping earlier SIMD.
+    let ldadd = decode::decode_word(0xf821_0002);
+    assert!(translates(&ldadd));
+    assert!(translates_native_with(&ldadd, true));
+    assert!(!translates_native_with(&ldadd, false));
+    let mixed: Vec<u8> = [0x4e22_d420_u32, 0xf821_0002, RET].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let no_lse_region = discover_native(BASE, 256, false, &mut |addr, buf| {
+        let Some(at) = addr.checked_sub(BASE).and_then(|at| usize::try_from(at).ok()) else { return false };
+        match mixed.get(at..at + buf.len()) {
+            Some(src) => {
+                buf.copy_from_slice(src);
+                true
+            }
+            None => false,
+        }
+    })
+    .unwrap_or_else(|| panic!("native region without LSE should still discover fadd"));
+    assert_eq!(no_lse_region.insts, 1);
+    assert!(no_lse_region.native_only);
 }
 
 #[test]

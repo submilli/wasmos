@@ -55,6 +55,10 @@ pub struct Host {
     /// log2 of the bytes of a process's address space, which is the engine's reservation
     /// for a linear memory.
     pub address_bits: u32,
+    /// Whether the host processor has the atomic instructions of Armv8.1 (`FEAT_LSE`).
+    /// Without them, blocks with LSE instructions are left to compiled code and regions
+    /// leave LSE instructions out of own code.
+    pub lse: bool,
 }
 
 impl Host {
@@ -458,6 +462,7 @@ mod far_tests {
     fn nothing_of_a_linked_program_is_accepted() {
         let regs = Regs::linked();
         let owned = verify::Owned { mem: regs.mem, stack: regs.stack(), t0: regs.t0, t1: regs.t1 };
-        assert_eq!(verify::verify(&far::nothing(&regs), owned, Host { address_bits: 38 }), Ok(()));
+        assert_eq!(verify::verify(&far::nothing(&regs), owned, Host { address_bits: 38, lse: true }), Ok(()));
+        assert_eq!(verify::verify(&far::nothing(&regs), owned, Host { address_bits: 38, lse: false }), Ok(()));
     }
 }

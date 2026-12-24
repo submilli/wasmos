@@ -154,7 +154,8 @@ impl RegionEmit<'_> {
     }
 
     /// Before a multi-element store (`Stp`, `StpV`, `SimdStore`): if `[t0 + offset, t0 + offset + bytes)`
-    /// crosses a 64 KiB page boundary, jump to a cold stub that probes both pages with `stsetb wzr`.
+    /// crosses a 64 KiB page boundary, jump to a cold stub that probes both pages with `stsetb wzr`
+    /// (when the host has Armv8.1 LSE) or traps to the interpreter (without LSE).
     fn emit_whole_store_check(&mut self, pc: u64, offset: i64, bytes: u16) -> Result<(), RegionNotBuilt> {
         let (t0, t1) = (self.plan.t0, self.plan.t1);
         if offset.abs() > MAX_PROBE_OFFSET || !(2..=64).contains(&bytes) {
@@ -171,10 +172,16 @@ impl RegionEmit<'_> {
             self.code.emit(mask);
         }
         self.code.emit(asm::add_imm(t1, t1, bytes.saturating_sub(1), false));
-        let (at, back) = (self.code.label(), self.code.label());
-        self.emit_tbz(true, t1, 16, at);
-        self.code.bind(back);
-        self.stubs.push(RegionStub::Probe { at, back, pc, offset, bytes });
+        if self.host.lse {
+            let (at, back) = (self.code.label(), self.code.label());
+            self.emit_tbz(true, t1, 16, at);
+            self.code.bind(back);
+            self.stubs.push(RegionStub::Probe { at, back, pc, offset, bytes });
+        } else {
+            let at = self.code.label();
+            self.emit_tbz(true, t1, 16, at);
+            self.stubs.push(RegionStub::Trap { at, pc });
+        }
         Ok(())
     }
 }

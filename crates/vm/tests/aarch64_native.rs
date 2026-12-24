@@ -75,14 +75,68 @@ fn passes(name: &str) -> String {
     format!("{}status 0\n", expected(name))
 }
 
-/// The code runs where it can: an arm64 host with the atomic instructions of Armv8.1.
+/// The code runs on any arm64 host, with or without Armv8.1 LSE atomics (`SUB-2744`).
 #[test]
 fn native_code_is_what_runs_on_an_arm64_host() {
     ask();
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(a64_native(), std::arch::is_aarch64_feature_detected!("lse"));
+    assert!(a64_native());
     #[cfg(not(target_arch = "aarch64"))]
     assert!(!a64_native());
+}
+
+/// Compiling through Wasmtime for a baseline Armv8.0 target (`has_lse=false`) builds own
+/// code for programs without LSE and leaves only LSE blocks to compiled code (`SUB-2744`).
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn wasmtime_arm64_without_lse_builds_own_code_per_program() {
+    use wasmos_aarch64_aot::{Options, native::Skip, translate_with};
+    use wasmtime::{CodeBuilder, Config, Engine, Inlining, OptLevel};
+
+    let mut cfg = Config::new();
+    cfg.cranelift_opt_level(OptLevel::Speed)
+        .memory_reservation(wasmos_vm::DEFAULT_TASK_SIZE)
+        .memory_guard_size(1 << 20)
+        .memory_may_move(false)
+        .compiler_inlining(Inlining::No)
+        .epoch_interruption(true);
+    // An explicit triple uses Cranelift's baseline Armv8.0 flags (`has_lse = false`)
+    // instead of probing the host CPU's features.
+    let triple = if cfg!(target_os = "macos") {
+        "aarch64-apple-darwin"
+    } else {
+        "aarch64-unknown-linux-gnu"
+    };
+    cfg.target(triple).expect("target");
+    let engine = Engine::new(&cfg).expect("Engine::new");
+    let compile_with = |engine: &Engine, name: &str| {
+        let elf = read(&format!("aarch64/{name}.elf"));
+        let tr = translate_with(&elf, Options { native: true }).expect("translate_with");
+        let mut b = CodeBuilder::new(engine);
+        b.wasm_binary(&tr.envelope, None).expect("wasm_binary");
+        let _ = b.compile_module_with_foreign_code(&*tr.code).expect("compile");
+        tr.native_report()
+    };
+    let torture = compile_with(&engine, "torture");
+    assert!(torture.is_built(), "{torture:?}");
+    assert_eq!(torture.skip_reasons.get(Skip::LseAtomics), 0, "{torture:?}");
+    let threads = compile_with(&engine, "threads");
+    assert!(threads.is_built(), "{threads:?}");
+    assert!(threads.skip_reasons.get(Skip::LseAtomics) > 0, "{threads:?}");
+    if wasmos_vm::a64_host_lse() {
+        let mut native_cfg = Config::new();
+        native_cfg
+            .cranelift_opt_level(OptLevel::Speed)
+            .memory_reservation(wasmos_vm::DEFAULT_TASK_SIZE)
+            .memory_guard_size(1 << 20)
+            .memory_may_move(false)
+            .compiler_inlining(Inlining::No)
+            .epoch_interruption(true);
+        let native_engine = Engine::new(&native_cfg).expect("native Engine::new");
+        let threads_lse = compile_with(&native_engine, "threads");
+        assert!(threads_lse.is_built(), "{threads_lse:?}");
+        assert_eq!(threads_lse.skip_reasons.get(Skip::LseAtomics), 0, "{threads_lse:?}");
+    }
 }
 
 #[test]
@@ -347,7 +401,7 @@ fn millions_of_crossings_between_compiled_and_own_code_finish() {
     elf.extend(words.iter().flat_map(|word| word.to_le_bytes()));
 
     // Confirm the binary really mixes own code (`own`) and skipped/compiled blocks.
-    let built = native_code(&elf, NativeHost { address_bits: 38 }).unwrap_or_else(|e| panic!("native_code: {e}"));
+    let built = native_code(&elf, NativeHost { address_bits: 38, lse: true }).unwrap_or_else(|e| panic!("native_code: {e}"));
     assert!(built.is_built(), "expected own code to be built");
     assert!(built.stats.skipped >= 2 && built.stats.blocks > built.stats.skipped, "{:?}", built.stats);
 

@@ -364,9 +364,10 @@ impl Verifier<'_> {
     fn accesses(&self, inst: &Inst) -> bool {
         use Op::*;
         let pairs = matches!(inst.op, Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV);
-        let atomic = matches!(inst.op, Ldxr | Stxr | Ldxp | Stxp | Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset)
+        let exclusive = matches!(inst.op, Ldxr | Stxr | Ldxp | Stxp);
+        let lse = matches!(inst.op, Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset)
             || matches!(inst.op, Ldsmax | Ldsmin | Ldumax | Ldumin);
-        pairs || atomic || matches!(inst.op, SimdLoad | SimdStore)
+        pairs || exclusive || (self.host.lse && lse) || matches!(inst.op, SimdLoad | SimdStore)
     }
 
     /// What is known of the code's two registers after `inst` wrote what it writes.

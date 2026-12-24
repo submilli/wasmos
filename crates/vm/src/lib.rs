@@ -70,7 +70,7 @@ pub(crate) mod validate;
 pub(crate) mod vm_handles;
 pub mod vnet;
 
-pub use aarch64::{A64_NATIVE_ENV, a64_host_reason, a64_native};
+pub use aarch64::{A64_NATIVE_ENV, a64_host_lse, a64_host_reason, a64_hwcap, a64_native};
 pub use aarch64_report::{
     A64_NATIVE_LOG_ENV, A64CompiledReason, A64HostReason, A64NativeInfo, A64NativeInspection,
 };

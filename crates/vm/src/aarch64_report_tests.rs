@@ -8,6 +8,7 @@ fn sidecar_round_trips_every_reason_and_skip_counts() {
     skips.add(Skip::IcIvau, 2);
     skips.add(Skip::SysReg, 4);
     skips.add(Skip::ExclusiveWindow, 7);
+    skips.add(Skip::LseAtomics, 3);
 
     let cases = [
         A64NativeInfo {
@@ -15,23 +16,13 @@ fn sidecar_round_trips_every_reason_and_skip_counts() {
             functions: 120,
             compiled_functions: 3,
             blocks_built: 1000,
-            blocks_left: 13,
+            blocks_left: 16,
             skip_reasons: skips,
             framed: 80,
             borrowing: 5,
         },
         A64NativeInfo {
             reason: Some(A64CompiledReason::Host(A64HostReason::NotArm64)),
-            functions: 12,
-            compiled_functions: 12,
-            blocks_built: 0,
-            blocks_left: 0,
-            skip_reasons: SkipCounts::default(),
-            framed: 0,
-            borrowing: 0,
-        },
-        A64NativeInfo {
-            reason: Some(A64CompiledReason::Host(A64HostReason::NoArmv81Atomics)),
             functions: 12,
             compiled_functions: 12,
             blocks_built: 0,

@@ -214,7 +214,8 @@ pub(crate) fn host(cx: &ForeignMachineCx<'_>) -> WasmResult<Host> {
     if tunables.inlining != Inlining::No {
         return Err(unsupported("the engine inlines functions"));
     }
-    Ok(Host { address_bits: tunables.memory_reservation.trailing_zeros() })
+    let lse = cx.isa().isa_flags().iter().any(|flag| flag.name == "has_lse" && flag.as_bool() == Some(true));
+    Ok(Host { address_bits: tunables.memory_reservation.trailing_zeros(), lse })
 }
 
 /// Where the engine keeps what the thunks use. `code_directory` is the index of the code

@@ -12,7 +12,7 @@ use super::buffer::Blob;
 use super::{build_region, Host, RegionVm};
 use crate::region::{discover_with, POLL};
 
-const HOST: Host = Host { address_bits: 38 };
+const HOST: Host = Host { address_bits: 38, lse: true };
 const CODE: u64 = 0x10_0000;
 const GUEST_BASE: u64 = 0x0200_0000;
 const RETURN: u64 = 0x7777_0000;

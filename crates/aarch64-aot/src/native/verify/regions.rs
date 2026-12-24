@@ -363,7 +363,13 @@ impl RegionChecker<'_> {
             Op::Ldr | Op::Ldrs | Op::Str | Op::LdrV | Op::StrV => self.single_mem(at, inst, state),
             Op::Stp | Op::Ldp | Op::Ldpsw | Op::StpV | Op::LdpV => self.pair_mem(at, inst, state),
             Op::Cas | Op::Casp | Op::Swp | Op::Ldadd | Op::Ldclr | Op::Ldeor | Op::Ldset | Op::Ldsmax | Op::Ldsmin
-            | Op::Ldumax | Op::Ldumin | Op::SimdLoad | Op::SimdStore => self.guest_mem(at, inst, state),
+            | Op::Ldumax | Op::Ldumin => {
+                if !self.host.lse {
+                    return Self::refuse(at, Why::Instruction);
+                }
+                self.guest_mem(at, inst, state)
+            }
+            Op::SimdLoad | Op::SimdStore => self.guest_mem(at, inst, state),
             Op::Mrs if inst.rd < 29 || inst.rd == ZR => match inst.imm {
                 SysReg::NZCV => {
                     if inst.rd < 29 {

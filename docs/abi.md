@@ -1483,6 +1483,7 @@ An AArch64 program, dynamically or statically linked, may write AArch64 instruct
 On an arm64 host the kernel can run an executable's code as the processor's own instructions instead of compiling it again ([`arch.md` 8.17](arch.md#817-aarch64-code-reused-on-arm64-hosts)). It does so for every executable and every library and dynamic linker it maps, unless its environment has `WASMOS_A64_NATIVE=0`. Everything in this section 18 holds either way: the same instructions are accepted, with the same results, and system calls, signals, threads, `fork`, out-of-range stack pointers (SUB-2743) and generated code are as described. What differs:
 
 - **Exclusive loads and stores** are the host processor's. A store may fail where the kernel's own would not, because the processor lost its reservation, as it may on any arm64 machine; a program that tries again sees nothing of it.
+- **`AT_HWCAP` on Armv8.0 hosts.** When running as own code on an arm64 processor without Armv8.1 LSE atomics, `AT_HWCAP` clears `HWCAP_ATOMICS` (`0x083`) so programs built with outline atomics use their Armv8.0 exclusive-pair path in own code; any LSE instruction executed directly still runs via compiled fallback.
 
 ## Appendix A: Changes from version 1
 

@@ -151,11 +151,18 @@ pub fn translates(inst: &Inst) -> bool {
 
 /// Whether a native arm64 own-code region can contain `inst` (`docs/arch.md` §8.16, §8.17).
 /// Includes Advanced SIMD, CRC32, and all scalar floating-point instructions that Cranelift
-/// regions leave to the interpreter (`lower::on_executor`).
+/// regions leave to the interpreter (`lower::on_executor`). Assumes Armv8.1 LSE atomics; use
+/// [`translates_native_with`] to check for a host without LSE.
 pub fn translates_native(inst: &Inst) -> bool {
+    translates_native_with(inst, true)
+}
+
+/// [`translates_native`], parameterized by whether the host supports Armv8.1 LSE atomics.
+pub fn translates_native_with(inst: &Inst, lse: bool) -> bool {
     use Op::*;
     match inst.op {
         Svc | Brk | Illegal | IcIvau | Ldxr | Stxr | Ldxp | Stxp | Clrex => false,
+        Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => lse,
         Msr => matches!(inst.imm, SysReg::NZCV | SysReg::FPCR | SysReg::FPSR | SysReg::TPIDR_EL0),
         Mrs => {
             matches!(inst.imm, SysReg::NZCV | SysReg::FPCR | SysReg::FPSR | SysReg::TPIDR_EL0)
@@ -166,12 +173,15 @@ pub fn translates_native(inst: &Inst) -> bool {
 }
 
 /// Reads and decodes the instruction at `pc`, if it is one a region can contain.
-fn fetch(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, pc: u64, native: bool) -> Option<Inst> {
+fn fetch(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, pc: u64, native_lse: Option<bool>) -> Option<Inst> {
     let mut bytes = [0_u8; 4];
     if pc & 3 != 0 || !read(pc, &mut bytes) {
         return None;
     }
-    decode::decode(&bytes).filter(|inst| if native { translates_native(inst) } else { translates(inst) })
+    decode::decode(&bytes).filter(|inst| match native_lse {
+        Some(lse) => translates_native_with(inst, lse),
+        None => translates(inst),
+    })
 }
 
 /// How `inst` ends a block of a region. Nothing is called from a region: a `bl` is a jump
@@ -192,7 +202,7 @@ fn term(pc: u64, inst: &Inst) -> Term {
 /// The address a call returns to is followed too, and is an entry. `None` when the instruction at
 /// `head` is not one a region can contain.
 pub fn discover(head: u64, max_insts: usize, read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Option<Region> {
-    discover_with(head, max_insts, false, read)
+    discover_for(head, max_insts, None, read)
 }
 
 /// [`discover`], with `native` enabling instructions that run as arm64 own code
@@ -201,6 +211,26 @@ pub fn discover_with(
     head: u64,
     max_insts: usize,
     native: bool,
+    read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+) -> Option<Region> {
+    discover_for(head, max_insts, native.then_some(true), read)
+}
+
+/// [`discover`], for arm64 own-code regions on a host with or without Armv8.1 LSE atomics
+/// ([`translates_native_with`]).
+pub fn discover_native(
+    head: u64,
+    max_insts: usize,
+    lse: bool,
+    read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+) -> Option<Region> {
+    discover_for(head, max_insts, Some(lse), read)
+}
+
+fn discover_for(
+    head: u64,
+    max_insts: usize,
+    native_lse: Option<bool>,
     read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
 ) -> Option<Region> {
     let mut insts: BTreeMap<u64, Inst> = BTreeMap::new();
@@ -212,7 +242,7 @@ pub fn discover_with(
         let mut pc = start;
         let mut ended = false;
         while insts.len() < max_insts && !insts.contains_key(&pc) {
-            let Some(inst) = fetch(read, pc, native) else { break };
+            let Some(inst) = fetch(read, pc, native_lse) else { break };
             insts.insert(pc, inst);
             let mut follow = |addr: u64| {
                 if leaders.insert(addr) {

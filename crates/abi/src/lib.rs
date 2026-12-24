@@ -45,6 +45,9 @@ pub const ARG_MAX_BYTES: usize = 2 << 20;
 /// Maximum length of a single `execve` argument or environment string (128 KiB, `docs/abi.md` §4).
 pub const ARG_SINGLE_MAX_BYTES: usize = 128 << 10;
 
+/// `HWCAP_ATOMICS` bit of AArch64 `AT_HWCAP` (Armv8.1 LSE atomics).
+pub const AT_HWCAP_AARCH64_ATOMICS: u64 = 1 << 8;
+
 /// `AT_HWCAP` of an AArch64 executable or dynamic-code guest: `FP`, `ASIMD`, `CRC32` and
 /// `ATOMICS` (`docs/abi.md` §18.4).
 pub const AT_HWCAP_AARCH64: u64 = 0x183;

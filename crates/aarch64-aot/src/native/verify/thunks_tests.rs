@@ -11,7 +11,7 @@ use crate::native::plan::Regs;
 use crate::native::thunk::{self, Table, Vm};
 use crate::native::Host;
 
-const HOST: Host = Host { address_bits: 38 };
+const HOST: Host = Host { address_bits: 38, lse: true };
 
 fn regs() -> Regs {
     Regs::assign(&std::array::from_fn(|reg| 1000 - reg as u64))

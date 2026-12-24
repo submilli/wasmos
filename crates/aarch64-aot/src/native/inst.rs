@@ -57,8 +57,13 @@ impl Emit<'_> {
             }
             Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV => self.access(pc, inst),
             Ldxr | Stxr | Ldxp | Stxp => self.exclusive(pc, inst),
-            Cas | Casp => self.access(pc, inst),
-            Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => self.access(pc, inst),
+            Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => {
+                if self.host.lse {
+                    self.access(pc, inst)
+                } else {
+                    Err(Skip::LseAtomics)
+                }
+            }
             SimdLoad | SimdStore => self.access(pc, inst),
             // The host is told that code changed.
             IcIvau => Err(Skip::IcIvau),

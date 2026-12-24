@@ -80,11 +80,21 @@ fn code_of(bus: &mut GuestBus<'_>, spans: &[(u64, u64)]) -> Option<Vec<(u64, Box
 }
 
 /// Everything the code of a region is generated from.
-fn key_of(found: &region::Region, code: &[(u64, Box<[u8]>)], target: &Target, native: bool) -> [u8; 32] {
+fn key_of(
+    found: &region::Region,
+    code: &[(u64, Box<[u8]>)],
+    target: &Target,
+    native_lse: Option<bool>,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
     // The modules of both instruction sets are kept in one table.
     hasher.update(b"aarch64 region\0");
-    hasher.update([u8::from(native)]);
+    let mode = match native_lse {
+        None => 0_u8,
+        Some(false) => 1_u8,
+        Some(true) => 2_u8,
+    };
+    hasher.update([mode]);
     hasher.update(wasmos_aarch64_aot::FINGERPRINT.as_bytes());
     let hart = &target.hart;
     let layout = [hart.x, hart.sp, hart.pc, hart.nzcv, hart.fpcr, hart.fpsr, hart.tpidr, hart.v, hart.instret];
@@ -153,8 +163,8 @@ fn link(caller: &mut Caller<'_, StoreData>, index: usize, func: Func) {
     }
 }
 
-/// Discovers and compiles a region at `pc` using either arm64 own code (`native == true`)
-/// or Cranelift (`native == false`).
+/// Discovers and compiles a region at `pc` using either arm64 own code (`native_lse == Some(lse)`)
+/// or Cranelift (`native_lse == None`).
 #[allow(clippy::type_complexity)]
 fn compile_region(
     caller: &mut Caller<'_, StoreData>,
@@ -162,16 +172,19 @@ fn compile_region(
     pid: i32,
     pc: u64,
     target: Target,
-    native: bool,
+    native_lse: Option<bool>,
 ) -> Result<Option<(Module, Vec<(u64, Box<[u8]>)>, Vec<u64>, Box<[u64]>, bool)>, HostTrap> {
     let (found, code) = {
         let mut bus = bus(caller, os, pid)?;
-        let found = region::discover_with(pc, REGION_INSTS, native, &mut |addr, buf| bus.fetch(addr, buf).is_ok());
+        let found = match native_lse {
+            Some(lse) => region::discover_native(pc, REGION_INSTS, lse, &mut |addr, buf| bus.fetch(addr, buf).is_ok()),
+            None => region::discover(pc, REGION_INSTS, &mut |addr, buf| bus.fetch(addr, buf).is_ok()),
+        };
         let Some(found) = found else { return Ok(None) };
         let Some(code) = code_of(&mut bus, &found.spans) else { return Ok(None) };
         (found, code)
     };
-    let key = key_of(&found, &code, &target, native);
+    let key = key_of(&found, &code, &target, native_lse);
     let entries = found.entries.clone();
     let pcs = found.pcs.clone().into_boxed_slice();
     let kept = os.host.region_modules().get(&key);
@@ -179,7 +192,7 @@ fn compile_region(
     let module = match kept {
         Some(module) => module,
         None => {
-            let translation = region::translate_with(found, target, native);
+            let translation = region::translate_with(found, target, native_lse.is_some());
             let mut builder = CodeBuilder::new(caller.engine());
             let compiled: wasmtime::Result<Module> = builder
                 .wasm_binary(&translation.envelope, None)
@@ -209,10 +222,10 @@ fn translate(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32, pc: u64) -> 
     let Some(memory) = os.process_memory(pid) else { return Ok(None) };
     let Some(Links { table, .. }) = links(caller, os) else { return Ok(None) };
     let target = Target { hart: Cpu::LAYOUT, shared_memory: false, table_slots: TABLE_SLOTS };
-    let native = crate::aarch64::a64_native();
-    let compiled = match compile_region(caller, os, pid, pc, target, native)? {
+    let native_lse = crate::aarch64::a64_native().then(crate::aarch64::a64_host_lse);
+    let compiled = match compile_region(caller, os, pid, pc, target, native_lse)? {
         Some(built) => Some(built),
-        None if native => compile_region(caller, os, pid, pc, target, false)?,
+        None if native_lse.is_some() => compile_region(caller, os, pid, pc, target, None)?,
         None => None,
     };
     let Some((module, code, entries, pcs, shared)) = compiled else { return Ok(None) };

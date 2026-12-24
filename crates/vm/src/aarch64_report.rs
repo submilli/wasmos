@@ -25,8 +25,6 @@ pub enum A64HostReason {
     DisabledByEnv,
     /// The host CPU architecture is not arm64.
     NotArm64,
-    /// The arm64 host lacks Armv8.1 atomics (`lse`).
-    NoArmv81Atomics,
 }
 
 impl A64HostReason {
@@ -35,7 +33,6 @@ impl A64HostReason {
         match self {
             Self::DisabledByEnv => "disabled_by_env",
             Self::NotArm64 => "not_arm64",
-            Self::NoArmv81Atomics => "no_armv81_atomics",
         }
     }
 
@@ -44,7 +41,6 @@ impl A64HostReason {
         match tag {
             "disabled_by_env" => Some(Self::DisabledByEnv),
             "not_arm64" => Some(Self::NotArm64),
-            "no_armv81_atomics" => Some(Self::NoArmv81Atomics),
             _ => None,
         }
     }
@@ -55,7 +51,6 @@ impl fmt::Display for A64HostReason {
         match self {
             Self::DisabledByEnv => f.write_str("disabled by WASMOS_A64_NATIVE=0"),
             Self::NotArm64 => f.write_str("host is not arm64"),
-            Self::NoArmv81Atomics => f.write_str("host lacks Armv8.1 atomics"),
         }
     }
 }

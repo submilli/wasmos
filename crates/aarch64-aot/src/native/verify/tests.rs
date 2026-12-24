@@ -8,7 +8,8 @@ use crate::native::buffer::{Blob, Trap};
 use crate::native::{header, slot, Host};
 
 pub(super) const OWNED: Owned = Owned { mem: 23, stack: 22, t0: 26, t1: 28 };
-pub(super) const HOST: Host = Host { address_bits: 38 };
+pub(super) const HOST: Host = Host { address_bits: 38, lse: true };
+const HOST_NO_LSE: Host = Host { address_bits: 38, lse: false };
 pub(super) const SPACE: u64 = (1 << 38) - 1;
 pub(super) const MEM: u8 = OWNED.mem;
 pub(super) const STACK: u8 = OWNED.stack;
@@ -200,6 +201,41 @@ fn only_the_listed_instructions() {
     assert_eq!(ends(0xd51b_4200), None);
     // An address of the code in a guest register.
     assert_eq!(ends(asm::adrp(3, 0)), Some(Why::Instruction));
+
+    // All 11 Armv8.1 LSE atomic ops are accepted when `host.lse` is true and refused when false.
+    let lse_words: [u32; 11] = [
+        0xc8a1_7c02 | u32::from(T0) << 5, // cas x1, x2, [t0]
+        0x4822_7c04 | u32::from(T0) << 5, // casp x2, x3, x4, x5, [t0]
+        0xf821_8002 | u32::from(T0) << 5, // swp x1, x2, [t0]
+        0xf821_0002 | u32::from(T0) << 5, // ldadd x1, x2, [t0]
+        0xf821_1002 | u32::from(T0) << 5, // ldclr x1, x2, [t0]
+        0xf821_2002 | u32::from(T0) << 5, // ldeor x1, x2, [t0]
+        0xf821_3002 | u32::from(T0) << 5, // ldset x1, x2, [t0]
+        0xf821_4002 | u32::from(T0) << 5, // ldsmax x1, x2, [t0]
+        0xf821_5002 | u32::from(T0) << 5, // ldsmin x1, x2, [t0]
+        0xf821_6002 | u32::from(T0) << 5, // ldumax x1, x2, [t0]
+        0xf821_7002 | u32::from(T0) << 5, // ldumin x1, x2, [t0]
+    ];
+    for word in lse_words {
+        let code: Vec<u32> = header()
+            .into_iter()
+            .chain([and(T0, 1, SPACE), asm::add_reg(T0, MEM, T0), word, asm::RET])
+            .collect();
+        let blob = Blob {
+            words: code.clone(),
+            code: code.len() as u32,
+            traps: vec![((FIRST + 2) * 4, Trap::Memory)],
+            calls: Vec::new(),
+            pcs: Vec::new(),
+            meta: Vec::new(),
+        };
+        assert_eq!(verify(&blob, OWNED, HOST), Ok(()), "with lse: {word:#010x}");
+        assert_eq!(
+            verify(&blob, OWNED, HOST_NO_LSE).map_err(|r| (r.at - FIRST, r.why)),
+            Err((2, Why::Instruction)),
+            "without lse: {word:#010x}"
+        );
+    }
 }
 
 #[test]

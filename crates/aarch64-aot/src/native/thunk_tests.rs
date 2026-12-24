@@ -19,7 +19,7 @@ use crate::native::buffer::{Blob, Callee, Helper, Trap};
 use crate::native::plan::{Home, Regs};
 use crate::native::{slot, Host};
 
-pub(super) const HOST: Host = Host { address_bits: 38 };
+pub(super) const HOST: Host = Host { address_bits: 38, lse: true };
 /// Where the thunk returns to.
 pub(super) const RETURN: u64 = 0x7777_0000;
 pub(super) const CODE: u64 = 0x10_0000;

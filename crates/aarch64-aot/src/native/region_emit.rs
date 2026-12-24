@@ -119,6 +119,9 @@ impl RegionEmit<'_> {
             }
             Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV => self.emit_access(pc, inst)?,
             Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => {
+                if !self.host.lse {
+                    return Err(RegionNotBuilt::Skip(Skip::LseAtomics));
+                }
                 self.emit_access(pc, inst)?
             }
             SimdLoad | SimdStore => self.emit_access(pc, inst)?,

@@ -11,7 +11,8 @@ use crate::native::buffer::Blob;
 use crate::native::{build_region, Host, RegionVm};
 use crate::region::discover;
 
-const HOST: Host = Host { address_bits: 38 };
+const HOST: Host = Host { address_bits: 38, lse: true };
+const HOST_NO_LSE: Host = Host { address_bits: 38, lse: false };
 const BASE: u64 = 0x100_0000;
 
 fn vm() -> RegionVm {
@@ -161,4 +162,57 @@ fn verifier_refuses_corrupted_region_blobs() {
     let mut bad = base;
     bad.words[0] = asm::br(5);
     assert_eq!(verify_region(&bad, vm(), Cpu::LAYOUT, HOST).map_err(|r| r.why), Err(Why::Indirect));
+}
+
+#[test]
+fn region_without_lse_avoids_stsetb_and_refuses_lse_ops() {
+    use crate::native::{RegionNotBuilt, Skip};
+
+    // Multi-element store (`stp`) builds on both LSE and non-LSE hosts.
+    let stp_words = [
+        0xa9bf_07e0_u32, // stp x0, x1, [sp, #-16]!
+        0xa8c1_07e0,     // ldp x0, x1, [sp], #16
+        0xd65f_03c0,     // ret
+    ];
+    let bytes: Vec<u8> = stp_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let region = discover(BASE, 256, &mut |addr, buf| {
+        let Some(off) = addr.checked_sub(BASE).and_then(|o| usize::try_from(o).ok()) else { return false };
+        match bytes.get(off..off + buf.len()) {
+            Some(src) => {
+                buf.copy_from_slice(src);
+                true
+            }
+            None => false,
+        }
+    })
+    .unwrap_or_else(|| panic!("discover failed"));
+
+    let with_lse = build_region(&region, Cpu::LAYOUT, vm(), HOST).unwrap_or_else(|e| panic!("+lse: {e:?}"));
+    let without_lse = build_region(&region, Cpu::LAYOUT, vm(), HOST_NO_LSE).unwrap_or_else(|e| panic!("-lse: {e:?}"));
+    assert!(with_lse.words.iter().any(|&w| decode_word(w).op == Op::Ldset), "expected stsetb probe with LSE");
+    assert!(without_lse.words.iter().all(|&w| decode_word(w).op != Op::Ldset), "unexpected stsetb probe without LSE");
+    assert_eq!(verify_region(&without_lse, vm(), Cpu::LAYOUT, HOST_NO_LSE), Ok(()));
+    assert_eq!(verify_region(&with_lse, vm(), Cpu::LAYOUT, HOST_NO_LSE).map_err(|r| r.why), Err(Why::Instruction));
+
+    // A region with a guest LSE atomic (`ldadd x1, x2, [x0]`) is declined when `lse` is false.
+    let lse_words = [0xf821_0002_u32, 0xd65f_03c0];
+    let lse_bytes: Vec<u8> = lse_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let lse_region = discover(BASE, 256, &mut |addr, buf| {
+        let Some(off) = addr.checked_sub(BASE).and_then(|o| usize::try_from(o).ok()) else { return false };
+        match lse_bytes.get(off..off + buf.len()) {
+            Some(src) => {
+                buf.copy_from_slice(src);
+                true
+            }
+            None => false,
+        }
+    })
+    .unwrap_or_else(|| panic!("discover lse failed"));
+    let built_lse = build_region(&lse_region, Cpu::LAYOUT, vm(), HOST).unwrap_or_else(|e| panic!("+lse: {e:?}"));
+    assert_eq!(verify_region(&built_lse, vm(), Cpu::LAYOUT, HOST), Ok(()));
+    assert_eq!(verify_region(&built_lse, vm(), Cpu::LAYOUT, HOST_NO_LSE).map_err(|r| r.why), Err(Why::Instruction));
+    assert_eq!(
+        build_region(&lse_region, Cpu::LAYOUT, vm(), HOST_NO_LSE),
+        Err(RegionNotBuilt::Skip(Skip::LseAtomics))
+    );
 }

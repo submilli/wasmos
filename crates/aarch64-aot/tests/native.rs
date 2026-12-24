@@ -16,7 +16,8 @@ use wasmos_aarch64_aot::{native_code, native_report};
 const FIXTURES: [&str; 12] =
     ["crash", "exceptions", "goruntime", "process", "records", "signals", "simd", "tables", "tablesfar", "threads", "torture", "traps"];
 /// An address space of 256 GiB, as the kernel reserves for a process.
-const HOST: Host = Host { address_bits: 38 };
+const HOST: Host = Host { address_bits: 38, lse: true };
+const HOST_NO_LSE: Host = Host { address_bits: 38, lse: false };
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kernel/tests/fixtures/aarch64").join(format!("{name}.elf"));
@@ -67,7 +68,7 @@ fn the_code_of_a_file_is_always_the_same() {
 #[test]
 fn the_code_is_for_one_size_of_address_space() {
     let elf = fixture("torture");
-    let build = |address_bits| native_code(&elf, Host { address_bits }).unwrap_or_else(|e| panic!("{address_bits}: {e}"));
+    let build = |address_bits| native_code(&elf, Host { address_bits, lse: true }).unwrap_or_else(|e| panic!("{address_bits}: {e}"));
     assert_ne!(build(36).blob, build(38).blob);
     assert!(!(0..121).all(|function| build(38).runs_compiled(function)));
     for bits in [0, 16, 48, 64] {
@@ -327,7 +328,7 @@ fn not_built_and_skip_reasons_are_reported() {
 
     // Code extending past a 32-bit address space (with a small span) -> `OutsideAddressSpace`.
     let high = two_segment_executable(1_u64 << 32, (1_u64 << 32) + 0x1_0000);
-    let report = native_report(&high, Host { address_bits: 32 }).unwrap_or_else(|e| panic!("high: {e}"));
+    let report = native_report(&high, Host { address_bits: 32, lse: true }).unwrap_or_else(|e| panic!("high: {e}"));
     assert!(matches!(report.not_built(), Some(NotBuilt::OutsideAddressSpace { .. })), "{report:?}");
 
     // A block containing `ic ivau x0` (`0xd50b_7520`) is left with `Skip::IcIvau`.
@@ -337,4 +338,50 @@ fn not_built_and_skip_reasons_are_reported() {
     assert_eq!(report.blocks_left, 1, "{report:?}");
     assert_eq!(report.skip_reasons.get(Skip::IcIvau), 1, "{report:?}");
     assert_eq!(report.compiled_functions, 1, "{report:?}");
+}
+
+/// On an arm64 host without Armv8.1 LSE atomics (`Host { lse: false }`), programs without
+/// LSE instructions build full own code, and programs containing LSE instructions still
+/// build own code while leaving only the LSE blocks to compiled code (`SUB-2744`).
+#[test]
+fn arm64_host_without_lse_builds_own_code_and_skips_only_lse_blocks() {
+    // 1. A program with no LSE instructions produces identical own code with and without LSE.
+    let pure = executable(&[0x9100_0400, 0xd65f_03c0]); // add x0, x0, #1; ret
+    let with_lse = native_code(&pure, HOST).unwrap_or_else(|e| panic!("pure+lse: {e}"));
+    let without_lse = native_code(&pure, HOST_NO_LSE).unwrap_or_else(|e| panic!("pure-lse: {e}"));
+    assert!(without_lse.is_built());
+    assert_eq!(without_lse.stats.skipped, 0);
+    assert_eq!(without_lse.blob, with_lse.blob);
+    assert_eq!(verify(&without_lse.blob, owned(&without_lse), HOST_NO_LSE), Ok(()));
+
+    // 2. A program mixing non-LSE blocks and an LSE block (`ldadd x1, x2, [x0]`).
+    //    `cbz x3, +8; add x0, x0, #1; ret; ldadd x1, x2, [x0]; ret`
+    let mixed = executable(&[0xb400_0063, 0x9100_0400, 0xd65f_03c0, 0xf821_0002, 0xd65f_03c0]);
+    let mixed_lse = native_code(&mixed, HOST).unwrap_or_else(|e| panic!("mixed+lse: {e}"));
+    let mixed_no_lse = native_code(&mixed, HOST_NO_LSE).unwrap_or_else(|e| panic!("mixed-lse: {e}"));
+    assert!(mixed_lse.is_built() && mixed_lse.stats.skipped == 0, "{:?}", mixed_lse.stats);
+    assert!(mixed_no_lse.is_built(), "{:?}", mixed_no_lse.not_built());
+    assert_eq!(mixed_no_lse.stats.blocks, mixed_lse.stats.blocks, "{:?}", mixed_no_lse.stats);
+    assert!(mixed_no_lse.stats.blocks >= 3, "{:?}", mixed_no_lse.stats);
+    assert_eq!(mixed_no_lse.stats.skipped, 1, "{:?}", mixed_no_lse.stats);
+    assert_eq!(mixed_no_lse.stats.skip_reasons.get(Skip::LseAtomics), 1, "{:?}", mixed_no_lse.stats);
+    assert_eq!(verify(&mixed_no_lse.blob, owned(&mixed_no_lse), HOST_NO_LSE), Ok(()));
+    // The LSE-enabled blob is refused by the verifier for a non-LSE host.
+    assert_eq!(verify(&mixed_lse.blob, owned(&mixed_lse), HOST_NO_LSE).map_err(|r| r.why), Err(Why::Instruction));
+
+    // 3. Every fixture builds own code and passes verification for a host without LSE.
+    for name in FIXTURES {
+        let elf = fixture(name);
+        let native = native_code(&elf, HOST_NO_LSE).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(native.is_built(), "{name}: own code not built without LSE: {:?}", native.not_built());
+        assert!(native.stats.blocks > native.stats.skipped, "{name}: {:?}", native.stats);
+        assert_eq!(verify(&native.blob, owned(&native), HOST_NO_LSE), Ok(()), "{name}");
+    }
+    // `threads.elf` has `hammer_lse` (LSE blocks skipped without LSE, built with LSE).
+    let threads_elf = fixture("threads");
+    let threads_lse = native_code(&threads_elf, HOST).unwrap_or_else(|e| panic!("threads+lse: {e}"));
+    let threads_no_lse = native_code(&threads_elf, HOST_NO_LSE).unwrap_or_else(|e| panic!("threads-lse: {e}"));
+    assert_eq!(threads_lse.stats.skip_reasons.get(Skip::LseAtomics), 0);
+    assert!(threads_no_lse.stats.skip_reasons.get(Skip::LseAtomics) > 0, "{:?}", threads_no_lse.stats);
+    assert_eq!(verify(&threads_lse.blob, owned(&threads_lse), HOST_NO_LSE).map_err(|r| r.why), Err(Why::Instruction));
 }

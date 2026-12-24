@@ -8,7 +8,7 @@ use wasmos_abi::linux::{
     AT_EGID, AT_EUID, AT_GID, AT_HWCAP, AT_NULL, AT_PAGESZ, AT_RANDOM, AT_SECURE, AT_UID,
 };
 use wasmos_abi::{
-    ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, AT_HWCAP_AARCH64, Errno, SUBMILLI_A64_EXEC_IMPORT,
+    ARG_MAX_BYTES, ARG_SINGLE_MAX_BYTES, Errno, SUBMILLI_A64_EXEC_IMPORT,
     SUBMILLI_A64_GENERATED_IMPORT, SUBMILLI_A64_RESUME_IMPORT, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT,
     SUBMILLI_MODULE, TargetHeader,
 };
@@ -260,10 +260,11 @@ pub(crate) fn write_initial_stack(
     words.push(0);
     words.extend_from_slice(&env_ptrs);
     words.push(0);
+    let hwcap = crate::aarch64::a64_hwcap();
     #[rustfmt::skip]
     let auxv = [
         (AT_PAGESZ, WASM_PAGE_SIZE), (AT_UID, 0), (AT_EUID, 0), (AT_GID, 0), (AT_EGID, 0),
-        (AT_HWCAP, AT_HWCAP_AARCH64), (AT_SECURE, 0), (AT_RANDOM, random_ptr),
+        (AT_HWCAP, hwcap), (AT_SECURE, 0), (AT_RANDOM, random_ptr),
     ];
     // What the loader knows about this image (an AArch64 executable's `AT_HWCAP`) goes first, and replaces what is said of any.
     let general = auxv.iter().filter(|(key, _)| !described.iter().any(|(given, _)| given == key));
@@ -484,7 +485,7 @@ async fn load_static_image(
         crate::elf_dyn::run_static(store, module, &layout.code);
     }
     if fork_info.is_aarch64_aot {
-        described.push((AT_HWCAP, AT_HWCAP_AARCH64));
+        described.push((AT_HWCAP, crate::aarch64::a64_hwcap()));
     }
     let sp_val = write_initial_stack(
         &*os.entropy, &mut *store, mem, &stack_pointer, argv, env, aux_page_base, aux_bytes, &described,

@@ -23,13 +23,15 @@ pub enum Skip {
     /// An exclusive load-store window spoiled by a memory access of the code's own or
     /// pulled in with another skipped block of the same window.
     ExclusiveWindow,
+    /// An Armv8.1 LSE atomic instruction on a host without `FEAT_LSE`.
+    LseAtomics,
     /// Control flow the emitter does not build.
     Control,
 }
 
 impl Skip {
     /// All skip reasons in stable display order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::IcIvau,
         Self::SysReg,
         Self::FrameRegs,
@@ -38,6 +40,7 @@ impl Skip {
         Self::Stack,
         Self::ExclusiveAlone,
         Self::ExclusiveWindow,
+        Self::LseAtomics,
         Self::Control,
     ];
 
@@ -53,6 +56,7 @@ impl Skip {
             Self::Stack => "stack",
             Self::ExclusiveAlone => "exclusive_alone",
             Self::ExclusiveWindow => "exclusive_window",
+            Self::LseAtomics => "lse_atomics",
             Self::Control => "control",
         }
     }
@@ -73,7 +77,8 @@ impl Skip {
             Self::Stack => 5,
             Self::ExclusiveAlone => 6,
             Self::ExclusiveWindow => 7,
-            Self::Control => 8,
+            Self::LseAtomics => 8,
+            Self::Control => 9,
         }
     }
 }

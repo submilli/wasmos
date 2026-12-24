@@ -108,7 +108,7 @@ fn build_elf(words: &[u32], entry_word: usize, data: &[u8]) -> Vec<u8> {
 }
 
 fn assert_all_own_code(elf: &[u8]) {
-    let built = native_code(elf, NativeHost { address_bits: 38 }).unwrap_or_else(|e| panic!("native_code: {e}"));
+    let built = native_code(elf, NativeHost { address_bits: 38, lse: true }).unwrap_or_else(|e| panic!("native_code: {e}"));
     assert!(built.is_built(), "expected own code to be built: {:?}", built.not_built());
     assert_eq!(built.stats.skipped, 0, "expected 0 skipped blocks: {:?}", built.stats);
 }
@@ -481,7 +481,7 @@ fn bad_sp_in_borrowing_loop_bails_cleanly() {
     }
 
     let elf = build_elf(&words, entry, &[]);
-    let built = native_code(&elf, NativeHost { address_bits: 38 }).unwrap_or_else(|e| panic!("native_code: {e}"));
+    let built = native_code(&elf, NativeHost { address_bits: 38, lse: true }).unwrap_or_else(|e| panic!("native_code: {e}"));
     assert!(built.is_built(), "expected own code: {:?}", built.not_built());
     assert_eq!(built.stats.skipped, 0, "{:?}", built.stats);
     assert!(built.stats.borrowing > 0, "expected a borrowing loop: {:?}", built.stats);
