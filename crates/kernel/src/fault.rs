@@ -342,7 +342,7 @@ mod tests {
 
     /// Drives a future that never waits on anything.
     fn ready_now<F: Future>(future: F) -> F::Output {
-        let mut future = Box::pin(future);
+        let mut future = std::pin::pin!(future);
         let waker = std::task::Waker::noop();
         match future.as_mut().poll(&mut Context::from_waker(waker)) {
             Poll::Ready(out) => out,
