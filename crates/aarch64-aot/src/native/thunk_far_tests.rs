@@ -5,8 +5,8 @@
 use wasmos_aarch64::encode::asm;
 use wasmos_aarch64::step;
 
-use super::tests::{after_the_call, engine, global, host, regs, run, slot_at, vm, End, Memory, Thread, HOST, LIMIT, STACK, VMCTX};
-use super::{enter, helper, Table, Vm, FRAME, RESERVE};
+use super::tests::{after_the_call, engine, global, host, regs, run, slot_at, vm, End, Memory, Thread, HOST, HOST_FPCR, LIMIT, STACK, VMCTX};
+use super::{enter, helper, run as run_thunk, Table, Vm, FRAME, RESERVE};
 use crate::lower::Layout;
 use crate::native::buffer::{Callee, Helper};
 use crate::native::slot;
@@ -130,6 +130,49 @@ fn enter_returns_to_compiled_caller_without_looping_even_after_reset() {
     assert_eq!((end, calls), (End::Returned, 1));
     after.assert_in_globals(&vm, &memory);
     assert_eq!((cpu.x(2), cpu.x(SP_REG), cpu.x(29)), (0x40_2000, STACK, 0xaaaa_0000 + 29));
+}
+
+/// Leaving own code via `slot::BAIL` with an out-of-range guest stack pointer in `slot::ADDR`
+/// does not loop back through `thunk::go_on` even in `run`, stores every register including
+/// the exact out-of-range `sp` to globals, and restores the host frame and `FPCR`.
+#[test]
+fn bail_out_stores_the_out_of_range_stack_pointer_without_looping_back() {
+    let (regs, vm) = (regs(), vm());
+    let blob = run_thunk(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
+    let (mut cpu, mut memory) = (host(), engine(&vm));
+    let (before, after) = (Thread(13), Thread(14));
+    before.to_globals(&vm, &mut memory);
+    cpu.set_x(2, VMCTX);
+    cpu.set_x(4, 0x40_1000);
+    let frame = STACK - 16;
+    let bad_sp = 0xdead_beef_cafe_babe_u64;
+    let mut calls = 0;
+    let end = run(&blob, &mut cpu, &mut memory, |callee, cpu, memory| {
+        calls += 1;
+        assert_eq!(callee, Callee::Code);
+        cpu.set_x(SP_REG, LIMIT + u64::from(RESERVE) - 16);
+        cpu.set_x(30, 0x1234);
+        after.to_code(&regs, frame, cpu, memory);
+        memory.write(slot_at(frame, slot::ADDR), bad_sp);
+        cpu.set_x(regs.t0, 0x40_2000);
+        for word in [asm::sub_imm(asm::SP, 29, slot::FRAME, false), asm::ldur(30, 29, slot::offset(slot::BAIL)), asm::RET] {
+            step(cpu, memory, word).unwrap_or_else(|event| panic!("{event:?}"));
+        }
+        cpu.set_pc(cpu.pc() - 4);
+        true
+    });
+    assert_eq!((end, calls), (End::Returned, 1));
+    assert_eq!(memory.read(global(&vm, Layout::x_global(SP_REG))), bad_sp);
+    for reg in 0..31 {
+        assert_eq!(memory.read(global(&vm, Layout::x_global(reg))), after.x(reg), "x{reg}");
+    }
+    assert_eq!((cpu.x(2), cpu.x(SP_REG), cpu.x(29), cpu.fpcr()), (0x40_2000, STACK, 0xaaaa_0000 + 29, HOST_FPCR));
+    for reg in 19..=28 {
+        assert_eq!(cpu.x(reg), 0xaaaa_0000 + u64::from(reg), "callee-saved x{reg}");
+    }
+    for reg in 8..=15 {
+        assert_eq!(cpu.vregs().get(reg) as u64, 0xbbbb_0000 + u64::from(reg), "callee-saved d{reg}");
+    }
 }
 
 const SP_REG: u8 = crate::decode::SP;

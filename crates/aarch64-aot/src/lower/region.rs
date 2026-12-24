@@ -85,6 +85,7 @@ impl Layout {
             resume_import: 0,
             generated_import: 0,
             resume_func: 0,
+            svc_func: 0,
             state_func: 0,
             native: None,
         }

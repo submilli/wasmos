@@ -19,12 +19,12 @@ use wasmos_aarch64::decode::sysreg::ICACHE_LINE;
 use wasmos_aarch64::decode::{Op, decode_word};
 use wasmos_aarch64::{Cpu, Event, Fault};
 use wasmos_kernel::mem::GuestMem;
-use wasmos_kernel::signal::{SIGILL, SIGTRAP};
+use wasmos_kernel::signal::SIGTRAP;
 use wasmtime::{Caller, Func, Store};
 
 use super::super::{GuestBus, SLICE_BUDGET, proc_mem};
 use super::regfile::RegisterFile;
-use super::{fault, stop, trap};
+use super::{stop, trap};
 use crate::dyn_code::{elf_of, with_code};
 use crate::epoch::HostYieldOutcome;
 use crate::fault::HostTrap;
@@ -33,8 +33,11 @@ use crate::os::Os;
 use crate::state::{StoreData, caller_task};
 
 /// Returned to `__a64_resume` when a signal is queued for the address in `a64.pc`.
-/// Every normal return address is 4-byte aligned, so bit 0 unambiguously distinguishes this.
+/// Every normal return address is 4-byte aligned, so the low two bits carry host outcomes.
 const DELIVER_SIGNAL: i64 = 1;
+/// Returned to `__a64_resume` when an `svc` is reached at `a64.pc`, so `__a64_resume`
+/// tail-calls `__a64_svc` without requiring native own code to re-enter.
+const MAKE_SYSCALL: i64 = 2;
 
 /// The function `submilli.__a64_resume` is bound to in `store`.
 pub(crate) fn bind(store: &mut Store<StoreData>) -> Func {
@@ -118,14 +121,16 @@ fn resume(mut caller: Caller<'_, StoreData>, start_pc: i64) -> wasmtime::Result<
             Err(why) => return handle_fault(&mut caller, &os, (pid, tid), &regs, &cpu, Event::Fault(why)),
         };
         let inst = decode_word(word);
-        // `svc`, `brk` and illegal instructions are always block starts in translated code.
+        if inst.op == Op::Svc {
+            regs.store(&mut caller, &cpu)?;
+            regs.set_pc(&mut caller, pc)?;
+            return Ok(MAKE_SYSCALL);
+        }
+        // `brk` and illegal instructions are always block starts in translated code.
         // Once we have stepped at least one instruction, hand them back to translated code.
-        if steps > 0 && matches!(inst.op, Op::Svc | Op::Brk | Op::Illegal) {
+        if steps > 0 && matches!(inst.op, Op::Brk | Op::Illegal) {
             regs.store(&mut caller, &cpu)?;
             return Ok(pc.cast_signed());
-        }
-        if inst.op == Op::Svc {
-            return Err(fault(SIGILL, Some(pc), format!("cannot resume at svc, pc {pc:#x}")).into());
         }
         if inst.op == Op::IcIvau {
             let line = cpu.x(inst.rd) & !(ICACHE_LINE.wrapping_sub(1));

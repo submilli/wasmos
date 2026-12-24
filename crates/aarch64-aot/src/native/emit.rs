@@ -31,9 +31,12 @@ pub(super) enum Stub {
     CallMiss { range: Label, entry: Label, back: Label },
     /// The same for a jump.
     JumpMiss { range: Label, entry: Label },
-    /// The stack pointer was moved to where no address of the process is, by the
-    /// instruction at `pc` or one shortly before it.
-    Left { at: Label, pc: u64 },
+    /// The stack pointer was moved to where no address of the process is, by an instruction
+    /// before `next_pc`: leave own code at `next_pc` with the exact guest stack pointer.
+    Left { at: Label, next_pc: u64 },
+    /// An instruction set the stack pointer (`guest`) to a value outside the process: leave
+    /// own code at `next_pc` with `guest` as `sp` so execution faults only if `sp` is used.
+    BadStack { at: Label, next_pc: u64, guest: u8 },
     /// A call of code that needs a frame put under it.
     CallMid { at: Label, back: Label },
     /// A jump from a function without a frame to code that needs one.
@@ -100,6 +103,12 @@ pub(super) struct Shared {
     /// calls without returning from them (`longjmp`, a handler's `siglongjmp`, a `catch`)
     /// leaves their records behind, and this is where they go.
     pub reset: Label,
+    /// Drops every record on the host stack and returns to the entry thunk's bailout path
+    /// (`slot::BAIL`) with the exact out-of-range guest `sp` in `slot::ADDR` and the next
+    /// guest address in `t0`. Split by record state so framed and unframed callers do not
+    /// merge in the verifier.
+    pub bail_framed: Label,
+    pub bail_unframed: Label,
     /// The first of the helpers' stubs (`header`).
     pub helpers: Label,
 }
@@ -192,7 +201,15 @@ impl<'a> Emit<'a> {
         let canon = if linked { Regs::linked() } else { Regs::assign(&total(&weights)) };
         let lent: Vec<Vec<Region>> = weights.iter().zip(&all).map(|(weight, function)| regions(&canon, weight, function)).collect();
         let mut code = Code::default();
-        let shared = Shared { table: code.label(), mid: code.label(), call_out: code.label(), reset: code.label(), helpers: code.label() };
+        let shared = Shared {
+            table: code.label(),
+            mid: code.label(),
+            call_out: code.label(),
+            reset: code.label(),
+            bail_framed: code.label(),
+            bail_unframed: code.label(),
+            helpers: code.label(),
+        };
         let bits = words.next_power_of_two().trailing_zeros();
         let mut blocks = vec![None; words as usize];
         let mut outer = blocks.clone();
@@ -391,7 +408,12 @@ impl<'a> Emit<'a> {
         for (pc, inst) in body {
             self.inst(*pc, inst)?;
         }
-        self.stack_settled();
+        let next_pc = match (block.term, last) {
+            (Term::Fall { next }, _) => next,
+            (_, Some((pc, _))) => *pc,
+            _ => return Err(Skip::Control),
+        };
+        self.stack_settled(next_pc);
         match (block.term, last) {
             (Term::Fall { next }, _) => self.fall(next, following),
             (Term::Trap, Some((pc, inst))) => {

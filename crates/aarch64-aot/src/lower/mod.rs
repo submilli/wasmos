@@ -159,6 +159,8 @@ pub struct Layout {
     pub generated_import: u32,
     /// `__a64_resume(pc) -> pc`: steps mid-block code and delivers any queued signal (`fault`).
     pub resume_func: u32,
+    /// `__a64_svc(_) -> pc`: executes the `svc` at `a64.pc` (`syscall`).
+    pub svc_func: u32,
     /// `__a64_state() -> address`: maps the page SIMD registers travel in (`slow`).
     pub state_func: u32,
     /// The functions of the module's native code (`crate::native`), if it has that: every

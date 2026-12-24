@@ -350,6 +350,10 @@ pub mod slot {
     /// helper, which is where the directory can grow.
     pub const CODE_DIRECTORY: u8 = 13;
     pub const CODE_DIRECTORY_LAST: u8 = 14;
+    /// Where the code or a helper thunk returns to in the function that entered the code
+    /// when the guest stack pointer leaves the process's address space: the exact 64-bit
+    /// guest stack pointer is in `ADDR` and the next guest address in `t0`.
+    pub const BAIL: u8 = 15;
     /// The first of the guest registers that live in the frame.
     pub const GUEST: u8 = 16;
     /// As many again for the registers that lend theirs to a function (`Regs::lend`).

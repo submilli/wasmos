@@ -80,6 +80,14 @@ impl Emit<'_> {
         self.code.emit(asm::sub_imm(asm::SP, 29, slot::FRAME, false));
         self.code.emit(asm::ldur(30, 29, slot::offset(slot::RETURN)));
         self.code.emit(asm::RET);
+
+        // Same, for leaving own code with an out-of-range guest stack pointer in `slot::ADDR`.
+        for bail in [self.shared.bail_framed, self.shared.bail_unframed] {
+            self.code.bind(bail);
+            self.code.emit(asm::sub_imm(asm::SP, 29, slot::FRAME, false));
+            self.code.emit(asm::ldur(30, 29, slot::offset(slot::BAIL)));
+            self.code.emit(asm::RET);
+        }
     }
 
     /// From an address less the table's first, in `t0`, to its entry: leaves the entry in

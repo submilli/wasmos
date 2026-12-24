@@ -22,7 +22,10 @@ impl ThunkChecker<'_> {
     }
 
     fn is_helper_readonly_slot(idx: u8) -> bool {
-        matches!(idx, slot::VMCTX | slot::EPOCH | slot::LIMIT | slot::MEM | slot::HOST_FPCR | slot::RETURN | slot::HELPERS)
+        matches!(
+            idx,
+            slot::VMCTX | slot::EPOCH | slot::LIMIT | slot::MEM | slot::HOST_FPCR | slot::RETURN | slot::HELPERS | slot::BAIL
+        )
     }
 
     pub(super) fn arith(&self, at: u32, inst: &Inst, mut state: ThunkState) -> Result<Out, Refused> {
@@ -40,6 +43,16 @@ impl ThunkChecker<'_> {
                         return go(state);
                     }
                     (Op::Sub, SP, SP, imm) if state.sp == SpState::FrameBase && imm == i64::from(slot::FRAME) => {
+                        state.sp = SpState::Framed;
+                        return go(state);
+                    }
+                    (Op::Sub, SP, 29, imm)
+                        if matches!(self.kind, ThunkKind::Helper(_))
+                            && state.sp == SpState::HelperRecord
+                            && state.get_x(29) == Val::FramePtr
+                            && state.called
+                            && imm == i64::from(slot::FRAME) =>
+                    {
                         state.sp = SpState::Framed;
                         return go(state);
                     }

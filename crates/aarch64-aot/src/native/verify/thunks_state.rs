@@ -101,6 +101,8 @@ pub(super) enum Val {
     HostFpcr,
     /// Address of word `target` in this thunk (`adr`).
     CodeAddr(u32),
+    /// Immutable bailout return address in the entry thunk (`slot::BAIL`), for helper thunks.
+    BailAddr,
     /// Frame pointer established by the entry thunk (`x29`).
     FramePtr,
     /// Untouched entry value of host register `reg`.
@@ -213,6 +215,7 @@ impl ThunkState {
                 set(&mut slots, slot::HOST_FPCR, Val::HostFpcr);
                 set(&mut slots, slot::RETURN, Val::EntrySlot);
                 set(&mut slots, slot::HELPERS, Val::EntrySlot);
+                set(&mut slots, slot::BAIL, Val::BailAddr);
                 if has_code_directory {
                     set(&mut slots, slot::CODE_DIRECTORY, Val::CodeDirBase);
                     set(&mut slots, slot::CODE_DIRECTORY_LAST, Val::CodeDirLast);
@@ -297,6 +300,7 @@ impl ThunkState {
             slot::MEM,
             slot::HOST_FPCR,
             slot::RETURN,
+            slot::BAIL,
             slot::CODE_DIRECTORY,
             slot::CODE_DIRECTORY_LAST,
         ] {
@@ -324,7 +328,7 @@ impl ThunkState {
         x[29] = Val::FramePtr;
         let mut slots = [Val::Any; slot::COUNT as usize];
         // The helper may move the deadline or grow the code directory, so those must be reloaded.
-        for keep in [slot::VMCTX, slot::EPOCH, slot::LIMIT, slot::MEM, slot::HOST_FPCR, slot::RETURN, slot::HELPERS] {
+        for keep in [slot::VMCTX, slot::EPOCH, slot::LIMIT, slot::MEM, slot::HOST_FPCR, slot::RETURN, slot::HELPERS, slot::BAIL] {
             if let (Some(dst), Some(&src)) = (slots.get_mut(usize::from(keep)), self.slots.get(usize::from(keep))) {
                 *dst = src;
             }

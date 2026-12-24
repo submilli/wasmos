@@ -172,9 +172,18 @@ fn the_host_stack_goes_back_only_to_where_the_code_was_entered() {
     assert_eq!(ends(back), Some(Why::Frame));
     assert_eq!(ends(asm::ldur(T1, 29, slot::offset(slot::RETURN))), Some(Why::Frame));
     assert_eq!(ends(asm::stur(3, 29, slot::offset(slot::RETURN))), Some(Why::Frame));
-    // With the stack pointer moved and not tested.
+    // With the stack pointer moved and not tested: `RETURN` refuses it (`thunk::go_on`
+    // may re-enter native code), while `BAIL` accepts it (always leaves own code).
     let drifted = [asm::sub_imm(STACK, STACK, 16, false), frame, back, asm::RET];
     assert_eq!(why(&drifted, &[]), Some(Why::Stack));
+    let bail = asm::ldur(30, 29, slot::offset(slot::BAIL));
+    assert_eq!(why(&[frame, bail, asm::RET], &[]), None);
+    let drifted_bail = [asm::sub_imm(STACK, STACK, 16, false), frame, bail, asm::RET];
+    assert_eq!(why(&drifted_bail, &[]), None);
+    assert_eq!(why(&[frame, asm::ldur(T1, 29, slot::offset(slot::BAIL)), asm::RET], &[]), Some(Why::Stack));
+    assert_eq!(ends(bail), Some(Why::Frame));
+    assert_eq!(ends(asm::ldur(T1, 29, slot::offset(slot::BAIL))), Some(Why::Frame));
+    assert_eq!(ends(asm::stur(3, 29, slot::offset(slot::BAIL))), Some(Why::Frame));
 }
 
 #[test]

@@ -219,8 +219,9 @@ impl Thunk<'_> {
         Some(())
     }
 
-    /// The other way. Uses `x30` and the code's two registers.
-    fn store_registers(&mut self) -> Option<()> {
+    /// The other way. Uses `x30` and the code's two registers. With `sp_in_addr`, the guest
+    /// stack pointer is taken from `slot::ADDR` instead of `host_sp - mem`.
+    fn store_registers(&mut self, sp_in_addr: bool) -> Option<()> {
         let t0 = self.regs.t0;
         let first = self.globals()?;
         self.code.emit(asm::mrs(t0, SysReg::NZCV));
@@ -241,7 +242,11 @@ impl Thunk<'_> {
                     self.code.emit(asm::str(t0, 30, offset));
                 }
                 Home::Stack(host) => {
-                    self.code.emit(asm::sub_reg(t0, host, self.regs.mem));
+                    if sp_in_addr {
+                        self.slot_load(t0, slot::ADDR);
+                    } else {
+                        self.code.emit(asm::sub_reg(t0, host, self.regs.mem));
+                    }
                     self.code.emit(asm::str(t0, 30, offset));
                 }
             }
@@ -355,9 +360,11 @@ fn entry(regs: &Regs, vm: &Vm, host: Host, loop_back: bool) -> Option<Blob> {
     thunk.slot_store(VMCTX, slot::VMCTX);
     thunk.slot_store(limit, slot::LIMIT);
     thunk.slot_store(ARG, slot::ARG);
-    let back = thunk.code.label();
+    let (back, bail) = (thunk.code.label(), thunk.code.label());
     thunk.code.near(other, back);
     thunk.slot_store(other, slot::RETURN);
+    thunk.code.near(other, bail);
+    thunk.slot_store(other, slot::BAIL);
     thunk.load(other, VMCTX, vm.epoch)?;
     thunk.slot_store(other, slot::EPOCH);
     // The memory never moves, so where it is can be kept.
@@ -377,8 +384,11 @@ fn entry(regs: &Regs, vm: &Vm, host: Host, loop_back: bool) -> Option<Blob> {
     if loop_back {
         thunk.go_on(again)?;
     }
+    thunk.code.emit(asm::sub_reg(regs.t1, regs.stack(), regs.mem));
+    thunk.slot_store(regs.t1, slot::ADDR);
+    thunk.code.bind(bail);
     thunk.slot_store(regs.t0, slot::ARG);
-    thunk.store_registers()?;
+    thunk.store_registers(true)?;
 
     thunk.slot_load(RESULT, slot::ARG);
     thunk.callee_saved(false);
@@ -400,7 +410,7 @@ pub fn helper(regs: &Regs, vm: &Vm, host: Host, helper: Helper) -> Option<Blob> 
     let mut thunk = Thunk::new(regs, vm, host);
     thunk.code.emit(asm::stp(asm::Index::Pre, 30, asm::ZR, asm::SP, -16));
     thunk.slot_store(regs.t0, slot::ARG);
-    thunk.store_registers()?;
+    thunk.store_registers(false)?;
     thunk.slot_load(VMCTX, slot::VMCTX);
     thunk.code.emit(asm::mov_reg(CALLER, VMCTX));
     thunk.slot_load(ARG, slot::ARG);
@@ -410,16 +420,21 @@ pub fn helper(regs: &Regs, vm: &Vm, host: Host, helper: Helper) -> Option<Blob> 
     thunk.code.call(Callee::Compiled(helper));
     thunk.slot_store(RESULT, slot::ARG);
     thunk.code_directory()?;
-    // The function may have changed the stack pointer, as a signal's frame does. To
-    // where no address is, nothing a program does: the process ends there.
+    // The function may have changed the stack pointer, as `rt_sigreturn` or a compiled
+    // function can. If it is outside the process, leave own code via `slot::BAIL` with the
+    // exact guest stack pointer in `slot::ADDR` and the returned guest PC in `t0`.
     let lost = thunk.code.label();
     thunk.load_registers(Some(lost))?;
     thunk.slot_load(regs.t0, slot::ARG);
     thunk.code.emit(asm::ldp(asm::Index::Post, 30, regs.t1, asm::SP, 16));
     thunk.code.emit(asm::RET);
     thunk.code.bind(lost);
-    thunk.code.trap(Trap::Unreachable);
-    thunk.code.emit(asm::UDF);
+    thunk.code.emit(asm::add_imm(regs.t0, regs.t0, NULL_PAGES, true));
+    thunk.slot_store(regs.t0, slot::ADDR);
+    thunk.slot_load(regs.t0, slot::ARG);
+    thunk.code.emit(asm::sub_imm(asm::SP, 29, FRAME, false));
+    thunk.slot_load(30, slot::BAIL);
+    thunk.code.emit(asm::RET);
     thunk.code.finish().ok()
 }
 

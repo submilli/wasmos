@@ -160,11 +160,13 @@ impl Verifier<'_> {
         }
         // Back to the function that entered the code, with the host stack as that left it and
         // the place it left in its slot, which nothing else reads or writes: every record on
-        // the stack is dropped.
+        // the stack is dropped. `RETURN` may re-enter native code (`thunk::go_on`), so it
+        // requires the stack pointer to be settled; `BAIL` always leaves own code.
         if Self::imm(inst, Op::Sub, SP, 29, u64::from(slot::FRAME)) {
             let back = next(1).is_some_and(|load| Self::load(&load, LR, 29, i64::from(slot::offset(slot::RETURN))));
+            let bail = next(1).is_some_and(|load| Self::load(&load, LR, 29, i64::from(slot::offset(slot::BAIL))));
             let ret = next(2).is_some_and(|ret| ret.op == Op::Ret && ret.rn == LR);
-            return if back && ret && state.drift == 0 {
+            return if ret && ((back && state.drift == 0) || bail) {
                 Ok(Some(Step { words: 3, falls: None, edge: None }))
             } else {
                 Self::refuse(at, Why::Stack)

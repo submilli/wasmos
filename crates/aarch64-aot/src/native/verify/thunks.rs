@@ -401,13 +401,19 @@ impl ThunkChecker<'_> {
                 {
                     return Self::refuse(at, Why::Frame);
                 }
+                let Val::CodeAddr(bail_at) = state.get_slot(slot::BAIL) else {
+                    return Self::refuse(at, Why::Frame);
+                };
                 if self.vm.code_directory.is_some()
                     && (state.get_slot(slot::CODE_DIRECTORY) != Val::CodeDirBase
                         || state.get_slot(slot::CODE_DIRECTORY_LAST) != Val::CodeDirLast)
                 {
                     return Self::refuse(at, Why::Frame);
                 }
-                Ok(Out { falls: Some(state.after_code_call(self.owned.mem, self.owned.stack)), edge: None })
+                let after = state.after_code_call(self.owned.mem, self.owned.stack);
+                let mut bail_state = after;
+                bail_state.set_x(self.owned.stack, Val::Any);
+                Ok(Out { falls: Some(after), edge: Some((bail_at, bail_state)) })
             }
             // Helper thunk calling its compiled Cranelift helper.
             (ThunkKind::Helper(expected), Op::Bl, Callee::Compiled(actual)) if actual == expected => {
@@ -441,6 +447,15 @@ impl ThunkChecker<'_> {
                 self.check_callee_saved_untouched(at, state)
             }
             ThunkKind::Helper(_) => {
+                if state.sp == SpState::Framed {
+                    if state.get_x(29) != Val::FramePtr || state.get_x(30) != Val::BailAddr {
+                        return Self::refuse(at, Why::Record);
+                    }
+                    if state.fpcr != Fpcr::Guest {
+                        return Self::refuse(at, Why::Instruction);
+                    }
+                    return Ok(());
+                }
                 if state.sp != SpState::HelperEntry || state.get_x(29) != Val::FramePtr || state.get_x(30) != Val::EntryReg(30) {
                     return Self::refuse(at, Why::Record);
                 }

@@ -184,10 +184,20 @@ impl Emit<'_> {
                 self.give_back();
                 self.code.b(self.f.leave);
             }
-            Stub::Left { at, pc } => {
+            Stub::Left { at, next_pc } => {
                 self.code.bind(at);
-                self.code.emit(asm::sub_reg(t0, self.regs.stack(), self.regs.mem));
-                self.raise(Helper::Fault, pc);
+                self.code.emit(asm::sub_reg(t1, self.regs.stack(), self.regs.mem));
+                self.code.emit(asm::stur(t1, 29, slot::offset(slot::ADDR)));
+                self.give_back();
+                self.mov(t0, next_pc);
+                self.code.b(if self.f.framed { self.shared.bail_framed } else { self.shared.bail_unframed });
+            }
+            Stub::BadStack { at, next_pc, guest } => {
+                self.code.bind(at);
+                self.code.emit(asm::stur(guest, 29, slot::offset(slot::ADDR)));
+                self.give_back();
+                self.mov(t0, next_pc);
+                self.code.b(if self.f.framed { self.shared.bail_framed } else { self.shared.bail_unframed });
             }
             Stub::CallMid { at, back } => {
                 self.code.bind(at);

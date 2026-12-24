@@ -100,8 +100,9 @@ impl Emit<'_> {
                 framed.push(reg);
             }
         }
-        // What is read first: each of those needs a register to itself.
-        framed.sort_by_key(|&reg| uses & xbit(reg) == 0);
+        // What is read first: each of those needs a register to itself. Put `SP` last among
+        // writes so any other destination is stored before `stack_written` could bail out.
+        framed.sort_by_key(|&reg| (uses & xbit(reg) == 0, reg == SP));
         let mut stand_ins: Vec<(Reg, u8)> = Vec::new();
         let mut free = free.iter().copied();
         for reg in framed {

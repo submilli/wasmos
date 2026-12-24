@@ -156,13 +156,13 @@ pub fn trap_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRes
     Ok(())
 }
 
-/// `__a64_resume(pc) -> pc`: steps translated code starting at a mid-block address `pc` on
-/// the reference executor (`submilli.__a64_resume`) until it reaches a block start or raises
-/// a signal for a handler (`docs/abi.md` §18.6).
+/// `__a64_resume(pc) -> pc`: steps translated code starting at `pc` on the reference executor
+/// (`submilli.__a64_resume`) until it reaches a block start, an `svc`, or raises a signal
+/// for a handler (`docs/abi.md` §18.6).
 ///
-/// The host import returns a 4-byte-aligned address to continue at, or a value with bit 0
-/// set after writing the interrupted `pc` to `Layout::PC` and queuing a signal, in which
-/// case this function delivers the signal through `__a64_signal`.
+/// Every normal return address is 4-byte aligned, so the low two bits carry host outcomes:
+/// - bit 0 (`1`): a signal was queued for `a64.pc` -> tail-call `__a64_signal`.
+/// - bit 1 (`2`): an `svc` was reached at `a64.pc` -> tail-call `__a64_svc`.
 pub fn resume_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
     let Some(&pc) = cx.params().first() else {
         cx.trap_unreachable();
@@ -173,12 +173,23 @@ pub fn resume_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmR
     };
     let deliver_flag = cx.builder.ins().band_imm_s(resumed, 1);
     let deliver = cx.builder.create_block();
-    let cont = cx.builder.create_block();
+    let not_signal = cx.builder.create_block();
     cx.builder.set_cold_block(deliver);
-    cx.builder.ins().brif(deliver_flag, deliver, &[], cont, &[]);
+    cx.builder.ins().brif(deliver_flag, deliver, &[], not_signal, &[]);
     cx.builder.switch_to_block(deliver);
     let at = cx.global_get(Layout::PC)?;
     cx.return_call(layout.signals.deliver_func, &[at])?;
+
+    cx.builder.switch_to_block(not_signal);
+    let syscall_flag = cx.builder.ins().band_imm_s(resumed, 2);
+    let syscall = cx.builder.create_block();
+    let cont = cx.builder.create_block();
+    cx.builder.set_cold_block(syscall);
+    cx.builder.ins().brif(syscall_flag, syscall, &[], cont, &[]);
+    cx.builder.switch_to_block(syscall);
+    let unused = cx.builder.ins().iconst(I64, 0);
+    cx.return_call(layout.svc_func, &[unused])?;
+
     cx.builder.switch_to_block(cont);
     cx.return_(&[resumed]);
     cx.builder.seal_all_blocks();

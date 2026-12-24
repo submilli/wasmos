@@ -102,6 +102,17 @@ impl Emit<'_> {
                 self.held = key.map(|key| (key, 0));
             }
         }
+        // If this SP-based writeback access would exceed `DRIFT`, settle before emitting the
+        // access so a bailout resumes at `pc` without re-executing the memory operation.
+        if stack.is_some() {
+            if let After::Add(by) = after {
+                if let Ok(size) = u32::try_from(by.unsigned_abs()) {
+                    if size <= DRIFT && self.drift.saturating_add(size) > DRIFT {
+                        self.stack_settled(pc);
+                    }
+                }
+            }
+        }
         match stack {
             Some(stack) => self.renamed(&plain, Some((Field::Rn, stack)), &[t0, t1], true)?,
             // One register is left to stand in for what lives in the frame, and a pair may

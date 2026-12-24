@@ -189,6 +189,7 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
         resume_import: func_resume_import,
         generated_import: func_generated_import,
         resume_func: func_resume,
+        svc_func: func_svc,
         state_func: func_state,
         native,
     };

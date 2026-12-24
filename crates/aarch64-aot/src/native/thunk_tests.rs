@@ -472,19 +472,30 @@ fn a_helper_is_called_with_the_registers_stored_and_returns_with_them_loaded() {
 }
 
 #[test]
-fn a_helper_that_leaves_the_stack_pointer_outside_the_process_ends_it() {
+fn a_helper_that_leaves_the_stack_pointer_outside_the_process_bails_out() {
     let (regs, vm) = (regs(), vm());
     let blob = helper(&regs, &vm, HOST, Helper::Syscall).unwrap_or_else(|| panic!("no thunk"));
-    let (mut cpu, mut memory) = (host(), engine(&vm));
-    let frame = STACK - 16;
-    cpu.set_x(29, frame);
-    cpu.set_x(SP, frame - u64::from(FRAME));
-    memory.write(slot_at(frame, slot::VMCTX), VMCTX);
-    memory.write(slot_at(frame, slot::MEM), MEMORY);
-    Thread(3).to_code(&regs, frame, &mut cpu, &mut memory);
-    let end = run(&blob, &mut cpu, &mut memory, |_, _, memory| {
-        memory.write(global(&vm, Layout::x_global(SP)), 8);
-        true
-    });
-    assert_eq!(end, End::Trapped(Trap::Unreachable));
+    for bad_sp in [0, 8, 0xffff, (1 << 38) + 0x1_0000, u64::MAX] {
+        let (mut cpu, mut memory) = (host(), engine(&vm));
+        let frame = STACK - 16;
+        cpu.set_x(29, frame);
+        cpu.set_x(SP, frame - u64::from(FRAME) - 32);
+        cpu.set_fpcr(GUEST_FPCR);
+        memory.write(slot_at(frame, slot::VMCTX), VMCTX);
+        memory.write(slot_at(frame, slot::MEM), MEMORY);
+        memory.write(slot_at(frame, slot::HOST_FPCR), HOST_FPCR);
+        memory.write(slot_at(frame, slot::BAIL), RETURN);
+        cpu.set_x(regs.mem, MEMORY);
+        Thread(3).to_code(&regs, frame, &mut cpu, &mut memory);
+        let end = run(&blob, &mut cpu, &mut memory, |_, cpu, memory| {
+            memory.write(global(&vm, Layout::x_global(SP)), bad_sp);
+            cpu.set_x(2, 0x40_2000);
+            true
+        });
+        assert_eq!(end, End::Returned, "{bad_sp:#x}");
+        assert_eq!(cpu.x(SP), frame - u64::from(FRAME), "{bad_sp:#x}");
+        assert_eq!(memory.read(slot_at(frame, slot::ADDR)), bad_sp, "{bad_sp:#x}");
+        assert_eq!(cpu.x(regs.t0), 0x40_2000, "{bad_sp:#x}");
+        assert_eq!(cpu.fpcr(), GUEST_FPCR, "{bad_sp:#x}");
+    }
 }

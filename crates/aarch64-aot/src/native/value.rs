@@ -7,7 +7,7 @@ use super::emit::{Emit, Stub, Target, DRIFT};
 use super::stats::Skip;
 use super::plan::Home;
 use super::{slot, NULL_PAGES};
-use crate::decode::{Reg, ZR};
+use crate::decode::{Reg, INST_BYTES, ZR};
 
 impl Emit<'_> {
     /// `cbz reg`, wherever `to` is in the function.
@@ -92,7 +92,7 @@ impl Emit<'_> {
     pub(super) fn stack_moved(&mut self, by: i64) -> Result<(), Skip> {
         let size = u16::try_from(by.unsigned_abs()).ok().filter(|&size| u32::from(size) <= DRIFT).ok_or(Skip::Stack)?;
         if self.drift.saturating_add(u32::from(size)) > DRIFT {
-            self.stack_settled();
+            self.stack_settled(self.at);
         }
         self.drift = self.drift.saturating_add(u32::from(size));
         let stack = self.regs.stack();
@@ -101,9 +101,10 @@ impl Emit<'_> {
     }
 
     /// If the stack pointer was moved since it was last known to be an address of the
-    /// process: tests that it still is one. If not, that is a fault at this instruction,
-    /// with the stack pointer for its address. Uses `t1`.
-    pub(super) fn stack_settled(&mut self) {
+    /// process: tests that it still is one. If not, leaves own code at `next_pc` with the
+    /// exact guest stack pointer so execution continues in compiled/executor code and faults
+    /// only if `sp` is actually used. Uses `t1`.
+    pub(super) fn stack_settled(&mut self, next_pc: u64) {
         if self.drift == 0 {
             return;
         }
@@ -114,7 +115,7 @@ impl Emit<'_> {
         self.code.emit(asm::sub_imm(t1, t1, NULL_PAGES, true));
         self.code.emit(asm::lsr(t1, t1, self.host.address_bits as u8));
         self.jump_if_not_zero(t1, at);
-        self.later(Stub::Left { at, pc: self.at });
+        self.later(Stub::Left { at, next_pc });
     }
 
     /// The host register to compute a guest register's new value in.
@@ -151,7 +152,7 @@ impl Emit<'_> {
         self.code.emit(asm::sub_imm(other, scratch, NULL_PAGES, true));
         self.code.emit(asm::lsr(other, other, self.host.address_bits as u8));
         self.jump_if_not_zero(other, at);
-        self.later(Stub::Fault { at, pc: self.at, guest: scratch, offset: 0 });
+        self.later(Stub::BadStack { at, next_pc: self.at.wrapping_add(INST_BYTES), guest: scratch });
         self.code.emit(asm::sub_imm(host, scratch, NULL_PAGES, true));
         self.code.emit(asm::and_imm(host, host, self.host.space()).unwrap_or(asm::UDF));
         self.code.emit(asm::add_reg(host, mem, host));

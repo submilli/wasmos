@@ -134,6 +134,18 @@ fn entry_thunk_mutations_are_refused() {
     bad_ret.words[idx] = asm::adr(11, 0);
     assert_eq!(verify_thunk(&bad_ret, ThunkKind::Run, own, &tvm, HOST).map_err(|r| r.why), Err(Why::Frame));
 
+    // 4b. Pointing `slot::BAIL` (`adr`) at `back` (before `go_on` in `Run`): `bail` enters
+    // with `stack = Any`, so looping back to `Callee::Code` is refused.
+    let mut bad_bail = base.clone();
+    let bail_adr = base
+        .words
+        .iter()
+        .rposition(|&w| decode_word(w).op == Op::Adr)
+        .unwrap_or_else(|| panic!("no bail adr"));
+    let ret_target = (idx as i32 * 4) + decode_word(base.words[idx]).imm as i32;
+    bad_bail.words[bail_adr] = asm::adr(decode_word(base.words[bail_adr]).rd, ret_target - (bail_adr as i32 * 4));
+    assert_eq!(verify_thunk(&bad_bail, ThunkKind::Run, own, &tvm, HOST).map_err(|r| r.why), Err(Why::Stack));
+
     // 5. Forgetting to restore a callee-saved register (`ldp x19, x20, [sp]`).
     let mut no_restore_x = base.clone();
     let idx = find_op(&base, |i| i.op == Op::Ldp && i.rd == 19);
@@ -201,11 +213,24 @@ fn helper_thunk_mutations_are_refused() {
     no_pop.words[idx] = nop;
     assert_eq!(verify_thunk(&no_pop, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Record));
 
-    // 4. Overwriting a read-only engine slot (`slot::RETURN`) inside a helper thunk.
-    let mut clobber_ret = base.clone();
-    let idx = find_op(&base, |i| i.op == Op::Str && i.rn == 29);
-    clobber_ret.words[idx] = asm::stur(own.t0, 29, crate::native::slot::offset(crate::native::slot::RETURN));
-    assert_eq!(verify_thunk(&clobber_ret, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Frame));
+    // 4. Overwriting a read-only engine slot (`slot::RETURN`, `slot::BAIL`) inside a helper thunk.
+    for ro in [crate::native::slot::RETURN, crate::native::slot::BAIL] {
+        let mut clobber = base.clone();
+        let idx = find_op(&base, |i| i.op == Op::Str && i.rn == 29);
+        clobber.words[idx] = asm::stur(own.t0, 29, crate::native::slot::offset(ro));
+        assert_eq!(verify_thunk(&clobber, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Frame));
+    }
+
+    // 4b. Loading `x30` from a non-`BAIL` slot on the bailout path is refused.
+    let mut bad_bail_load = base.clone();
+    let bail_load = find_op(&base, |i| {
+        i.op == Op::Ldr && i.rn == 29 && i.rd == 30 && i.imm == i64::from(crate::native::slot::offset(crate::native::slot::BAIL))
+    });
+    bad_bail_load.words[bail_load] = asm::ldur(30, 29, crate::native::slot::offset(crate::native::slot::ARG));
+    assert_eq!(
+        verify_thunk(&bad_bail_load, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why),
+        Err(Why::Record)
+    );
 
     // 5. Forgetting to refresh `slot::CODE_DIRECTORY_LAST` after calling the helper.
     let mut stale_dir = base.clone();
