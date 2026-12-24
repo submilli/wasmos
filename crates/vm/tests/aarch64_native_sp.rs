@@ -18,7 +18,7 @@ use wasmos_aarch64::encode::{asm, mov_imm};
 use wasmos_aarch64_aot::native::Host as NativeHost;
 use wasmos_aarch64_aot::native_code;
 use wasmos_abi::signal::{SIGSEGV, SIGTRAP};
-use wasmos_vm::{A64_NATIVE_ENV, CrashReason, Host, a64_native};
+use wasmos_vm::{A64_NATIVE_ENV, CrashReason, Host};
 
 const CODE_ADDR: u64 = 0x41_0000;
 const DATA_ADDR: u64 = 0x42_0000;
@@ -116,7 +116,7 @@ fn assert_all_own_code(elf: &[u8]) {
 fn run_elf(elf: &[u8]) -> RunOutput {
     let h = host();
     #[cfg(target_arch = "aarch64")]
-    assert!(a64_native(), "expected arm64 own code to be active");
+    assert!(wasmos_vm::a64_native(), "expected arm64 own code to be active");
     let cfg = OsConfig { memory_max: 64 << 20, ..wasm_config(elf, &["/bin/sp_test"], &[], b"") };
     run_os_blocking(&h, cfg).unwrap_or_else(|e| panic!("run: {e:?}"))
 }
