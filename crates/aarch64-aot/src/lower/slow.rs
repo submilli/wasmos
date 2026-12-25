@@ -58,6 +58,23 @@ pub fn state_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
     Ok(())
 }
 
+/// With native code: what that code calls for `ic ivau`, `(addr) -> 0`, telling the host
+/// that generated code in the cache line at `addr` changed (`docs/arch.md` §8.16, §8.17).
+pub fn ic_ivau_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    let Some(&addr) = cx.params().first() else {
+        cx.trap_unreachable();
+        return Ok(());
+    };
+    let zero = cx.builder.ins().iconst(I64, 0);
+    // `ic ivau, x0`: `submilli.__a64_exec` inspects only `Op::IcIvau` and `x1` (`addr`).
+    let word = cx.builder.ins().iconst(I32, i64::from(0xd50b_7520_u32 as i32));
+    if cx.call(layout.exec_func, &[zero, word, addr, zero])?.is_some() {
+        cx.return_(&[zero]);
+    }
+    cx.builder.seal_all_blocks();
+    Ok(())
+}
+
 /// Whether translated code runs `inst` on the reference executor ([`Lower::execute`]). A
 /// region of generated code has no executor to call and does not contain such an
 /// instruction: the interpreter runs it (`crate::region::translates`).

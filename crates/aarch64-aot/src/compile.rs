@@ -184,6 +184,7 @@ impl ForeignFunctionSource for GuestCode {
                             Some(Role::Callee(Callee::Compiled(Helper::Fault))) => lower::fault_function(cx, &self.layout),
                             Some(Role::Callee(Callee::Compiled(Helper::Trap))) => lower::trap_function(cx, &self.layout),
                             Some(Role::Callee(Callee::Compiled(Helper::Syscall))) => lower::syscall_function(cx, &self.layout),
+                            Some(Role::Callee(Callee::Compiled(Helper::IcIvau))) => lower::ic_ivau_function(cx, &self.layout),
                             _ => lower::unknown_function(cx),
                         },
                     },

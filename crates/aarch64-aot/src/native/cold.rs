@@ -165,31 +165,26 @@ impl Emit<'_> {
                 self.add_const(t0, t0, base, t1);
                 self.give_back();
                 self.code.bl(self.shared.call_out);
-                self.borrow();
                 self.code.b(back);
                 // Range miss in `home`: check the module's other spans (and `far` if linked).
                 self.code.bind(range);
                 self.add_const(t0, t0, base, t1);
                 self.give_back();
                 self.code.bl(if self.linked { self.shared.multi_call } else { self.shared.ways_call });
-                self.borrow();
                 self.code.b(back);
             }
             Stub::CallMiss { range, entry, back } if self.linked => {
                 let nofar = self.code.label();
                 self.missed_far(self.f.span, range, entry, From::Call, nofar);
-                self.borrow();
                 self.code.b(back);
                 self.code.bind(nofar);
                 self.code.bl(self.shared.call_out);
-                self.borrow();
                 self.code.b(back);
             }
             Stub::CallMiss { range, entry, back } => {
                 self.missed(self.f.span, range, entry);
                 self.give_back();
                 self.code.bl(self.shared.call_out);
-                self.borrow();
                 self.code.b(back);
             }
             Stub::JumpMiss { range, entry } if self.spans.len() > 1 => {
@@ -243,7 +238,6 @@ impl Emit<'_> {
                 self.code.bind(at);
                 self.give_back();
                 self.code.bl(self.shared.mid);
-                self.borrow();
                 self.code.b(back);
             }
             Stub::JumpMid { at } => {

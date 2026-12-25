@@ -44,7 +44,7 @@ pub use glue::{enter_function, fault_resume_function, poll_function, start_funct
 pub use indirect::{arrive_function, fallback_function, route_function};
 pub use region::region_function;
 pub use signal::{deliver_function, sigreturn_function};
-pub use slow::{on_executor, state_function};
+pub use slow::{ic_ivau_function, on_executor, state_function};
 pub use syscall::{svc_function, syscall_function};
 pub use thread::{thread_clone_function, thread_start_function, ThreadLayout};
 

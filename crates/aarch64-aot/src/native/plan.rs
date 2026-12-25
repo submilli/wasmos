@@ -116,17 +116,30 @@ impl Regs {
     /// most borrow the host registers of the ones it uses least, as long as that is worth
     /// more than it costs.
     pub fn lend(&self, uses: &[u64; 31], crossing: u64) -> (Self, Vec<Loan>) {
+        self.lend_with(uses, crossing, 0)
+    }
+
+    /// Like [`Self::lend`], while also keeping every general register in `pin` (`x0`..`x29`)
+    /// in a host register: frame-resident registers in `pin` are borrowed regardless of
+    /// `crossing`, and host-resident registers in `pin` are never parked. If fewer unpinned
+    /// host registers exist than frame registers in `pin`, falls back to unpinned lending.
+    pub fn lend_with(&self, uses: &[u64; 31], crossing: u64, pin: RegSet) -> (Self, Vec<Loan>) {
         let used = |reg: Reg| uses.get(usize::from(reg)).copied().unwrap_or(0);
-        let mut borrowers: Vec<(Reg, u8)> = self.framed(RegSet::MAX).collect();
-        borrowers.sort_by_key(|&(reg, _)| (std::cmp::Reverse(used(reg)), reg));
-        let mut lenders: Vec<(Reg, u8)> = (0..LR).filter_map(|reg| Some((reg, self.host(reg)?))).collect();
+        let must: Vec<(Reg, u8)> = self.framed(pin).collect();
+        let mut lenders: Vec<(Reg, u8)> = (0..LR)
+            .filter(|&reg| crate::decode::xbit(reg) & pin == 0)
+            .filter_map(|reg| Some((reg, self.host(reg)?)))
+            .collect();
+        if lenders.len() < must.len() {
+            return if pin == 0 { (self.clone(), Vec::new()) } else { self.lend_with(uses, crossing, 0) };
+        }
         lenders.sort_by_key(|&(reg, _)| (used(reg), std::cmp::Reverse(reg)));
+        let mut optional: Vec<(Reg, u8)> = self.framed(RegSet::MAX & !pin).collect();
+        optional.sort_by_key(|&(reg, _)| (std::cmp::Reverse(used(reg)), reg));
+
         let mut local = self.clone();
         let mut loans = Vec::new();
-        for ((borrower, slot), (lender, host)) in borrowers.into_iter().zip(lenders) {
-            if used(borrower) <= used(lender).saturating_add(crossing) {
-                break;
-            }
+        let mut lend_one = |borrower: Reg, slot: u8, lender: Reg, host: u8| {
             let park = IN_FRAME.saturating_add(loans.len() as u8);
             for (reg, home) in [(borrower, Home::Reg(host)), (lender, Home::Frame(park))] {
                 if let Some(place) = local.home.get_mut(usize::from(reg)) {
@@ -134,6 +147,18 @@ impl Regs {
                 }
             }
             loans.push(Loan { host, slot, park });
+        };
+        let mut lender_iter = lenders.into_iter();
+        for (borrower, slot) in must {
+            if let Some((lender, host)) = lender_iter.next() {
+                lend_one(borrower, slot, lender, host);
+            }
+        }
+        for ((borrower, slot), (lender, host)) in optional.into_iter().zip(lender_iter) {
+            if used(borrower) <= used(lender).saturating_add(crossing) {
+                break;
+            }
+            lend_one(borrower, slot, lender, host);
         }
         (local, loans)
     }
@@ -265,6 +290,13 @@ mod tests {
         assert_eq!((local.mem, local.t0, local.t1, local.stack()), (regs.mem, regs.t0, regs.t1, regs.stack()));
         // Nothing where leaving the function costs more than the frame does.
         assert_eq!(regs.lend(&uses, 1000), (regs.clone(), Vec::new()));
+        // Pinning a frame register borrows it regardless of crossing, and never parks a
+        // pinned host register.
+        let pin = crate::decode::xbit(3) | crate::decode::xbit(28);
+        let (pinned, pinned_loans) = regs.lend_with(&uses, u64::MAX, pin);
+        assert_eq!(pinned_loans.len(), 1);
+        assert!(pinned.host(3).is_some() && pinned.host(28).is_some());
+        assert_eq!(pinned.host(3), regs.host(27));
     }
 }
 

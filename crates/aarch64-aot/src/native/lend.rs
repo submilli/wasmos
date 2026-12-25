@@ -9,9 +9,70 @@
 
 use wasmos_aarch64::encode::asm;
 
-use super::emit::{Emit, Stub};
-use super::plan::Loan;
+use super::emit::{Emit, Region, Stub};
+use super::plan::{Loan, Regs};
 use super::slot;
+use super::weigh::Weight;
+use super::window::Windows;
+use crate::program::Block;
+
+/// The loops and exclusive windows of a function that get registers of their own.
+pub(super) fn regions(canon: &Regs, weight: &Weight, function: &[Block]) -> Vec<Region> {
+    let windows = Windows::of(function);
+    let mut regions = Vec::new();
+    for found in &weight.loops {
+        // Registers change places by way of the frame, which nothing between an exclusive
+        // load and its store may touch: such a window is inside the loop or outside it.
+        if windows.straddle(|block| found.from <= block && block <= found.to) {
+            continue;
+        }
+        let pin = windows.needed_regs(function, |block| found.from <= block && block <= found.to);
+        let (regs, loans) = canon.lend_with(&found.uses, found.crossing, pin);
+        if !loans.is_empty() {
+            regions.push(Region { from: found.from, to: found.to, regs, loans });
+        }
+    }
+    // Exclusive windows outside those loops that touch a frame-resident register borrow a
+    // host register across the window so the reservation is not spoiled by a frame access.
+    let block_end = |start: u64| {
+        function
+            .iter()
+            .find(|block| block.start == start)
+            .and_then(|block| block.insts.last().map(|&(pc, _)| pc))
+            .unwrap_or(start)
+    };
+    for group in windows.groups() {
+        let (Some(&first), Some(&last)) = (group.first(), group.last()) else { continue };
+        let (mut from, mut to) = (first, block_end(last));
+        loop {
+            let (prev_from, prev_to) = (from, to);
+            for other in windows.groups() {
+                if other.iter().any(|&block| from <= block && block <= to) {
+                    if let (Some(&f), Some(&l)) = (other.first(), other.last()) {
+                        from = from.min(f);
+                        to = to.max(block_end(l));
+                    }
+                }
+            }
+            if (from, to) == (prev_from, prev_to) {
+                break;
+            }
+        }
+        if regions.iter().any(|region| region.from <= to && from <= region.to) {
+            continue;
+        }
+        let pin = windows.needed_regs(function, |block| from <= block && block <= to);
+        if canon.framed(pin).next().is_none() {
+            continue;
+        }
+        let (regs, loans) = canon.lend_with(&weight.uses, u64::MAX, pin);
+        if !loans.is_empty() {
+            regions.push(Region { from, to, regs, loans });
+        }
+    }
+    regions.sort_by_key(|region| region.from);
+    regions
+}
 
 impl Emit<'_> {
     /// The region of the function being built that the block at `pc` is in.

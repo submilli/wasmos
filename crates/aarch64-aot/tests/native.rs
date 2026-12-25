@@ -277,9 +277,8 @@ fn the_benchmark_programs_become_code_that_is_accepted() {
         assert!(native.is_built(), "{name}: own code not built: {:?}", native.not_built());
         let stats = native.stats;
         assert!(stats.functions > 0, "{name}: no functions");
-        assert!(stats.skipped * 100 < stats.blocks, "{name}: too many skipped blocks: {stats:?}");
-        let counted: u32 = stats.skip_reasons.iter().map(|(_, count)| count).sum();
-        assert_eq!(counted, stats.skipped, "{name}: skip_reasons mismatch: {stats:?}");
+        assert_eq!(stats.skipped, 0, "{name}: expected zero skipped blocks: {stats:?}");
+        assert!(stats.skip_reasons.is_empty(), "{name}: skip_reasons not empty: {stats:?}");
         assert_eq!(verify(&native.blob, owned(&native), HOST), Ok(()), "{name}");
     }
 }
@@ -405,13 +404,57 @@ fn not_built_and_skip_reasons_are_reported() {
     let report = native_report(&high, Host { address_bits: 32, lse: true }).unwrap_or_else(|e| panic!("high: {e}"));
     assert!(matches!(report.not_built(), Some(NotBuilt::OutsideAddressSpace { .. })), "{report:?}");
 
-    // A block containing `ic ivau x0` (`0xd50b_7520`) is left with `Skip::IcIvau`.
-    let ic_ivau = executable(&[0xd50b_7520, 0xd65f_03c0]);
-    let report = native_report(&ic_ivau, HOST).unwrap_or_else(|e| panic!("ic_ivau: {e}"));
+    // A block reading the monotonic counter (`mrs x0, cntvct_el0`) is left with `Skip::SysReg`.
+    let counter = executable(&[0xd53b_e040, 0xd65f_03c0]);
+    let report = native_report(&counter, HOST).unwrap_or_else(|e| panic!("counter: {e}"));
     assert!(report.is_built(), "{report:?}");
     assert_eq!(report.blocks_left, 1, "{report:?}");
-    assert_eq!(report.skip_reasons.get(Skip::IcIvau), 1, "{report:?}");
+    assert_eq!(report.skip_reasons.get(Skip::SysReg), 1, "{report:?}");
     assert_eq!(report.compiled_functions, 1, "{report:?}");
+}
+
+/// `ic ivau` runs via its helper in own code (outside exclusive windows), and exclusive
+/// windows touching frame-resident registers borrow host registers across the window so
+/// neither leaves blocks to compiled code (`SUB-2746`).
+#[test]
+fn ic_ivau_and_framed_exclusive_windows_are_built_in_own_code() {
+    // `ic ivau` on host, frame, and zero registers in an unframed leaf function.
+    let mut ic_words: Vec<u32> = (0..=31_u32).map(|r| 0xd50b_7520 | r).collect();
+    ic_words.push(0xd65f_03c0);
+    let ic = native_code(&executable(&ic_words), HOST).unwrap_or_else(|e| panic!("ic_ivau: {e}"));
+    assert!(ic.is_built(), "{:?}", ic.not_built());
+    assert_eq!(ic.stats.skipped, 0, "{:?}", ic.stats);
+    assert_eq!(verify(&ic.blob, owned(&ic), HOST), Ok(()));
+
+    // `ic ivau` between `ldxr` and `stxr` still spoils the reservation (`Skip::ExclusiveWindow`).
+    let ic_in_win = executable(&[0xc85f_7c01, 0xd50b_7520, 0xc802_7c01, 0xd65f_03c0]);
+    let report = native_report(&ic_in_win, HOST).unwrap_or_else(|e| panic!("ic_in_win: {e}"));
+    assert!(report.is_built(), "{report:?}");
+    assert_eq!(report.blocks_left, 1, "{report:?}");
+    assert_eq!(report.skip_reasons.get(Skip::ExclusiveWindow), 1, "{report:?}");
+
+    // Exclusive CAS loops where every register `x1..x29` is written by `ldxr` or read by
+    // `stxr` (so every frame-resident register is exercised), plus a contended `bl` path.
+    let mut cas_words: Vec<u32> = Vec::new();
+    for reg in 1..=29_u32 {
+        // ldxr xreg, [x0]; cbz xreg, +3; bl leaf; b -3; stxr w0, xreg, [x0]; cbnz w0, -5
+        let callee_delta = (29 - reg) * 6 + 5;
+        cas_words.extend([
+            0xc85f_7c00 | reg,                                // ldxr xreg, [x0]
+            0xb400_0060 | reg,                                // cbz xreg, +3
+            0x9400_0000 | (callee_delta & 0x03ff_ffff),       // bl leaf
+            0x17ff_fffd,                                      // b -3
+            0xc800_7c00 | reg,                                // stxr w0, xreg, [x0]
+            0x35ff_ff60,                                      // cbnz w0, -5
+        ]);
+    }
+    cas_words.push(0xd65f_03c0); // ret
+    cas_words.push(0xd65f_03c0); // leaf: ret
+    let cas = native_code(&executable(&cas_words), HOST).unwrap_or_else(|e| panic!("cas: {e}"));
+    assert!(cas.is_built(), "{:?}", cas.not_built());
+    assert_eq!(cas.stats.skipped, 0, "{:?}", cas.stats);
+    assert!(cas.stats.borrowing > 0, "expected window register borrowing: {:?}", cas.stats);
+    assert_eq!(verify(&cas.blob, owned(&cas), HOST), Ok(()));
 }
 
 /// On an arm64 host without Armv8.1 LSE atomics (`Host { lse: false }`), programs without

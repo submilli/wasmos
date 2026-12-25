@@ -67,7 +67,7 @@ fn all_generated_thunks_and_stubs_are_accepted() {
             assert_eq!(verify_thunk(&enter_blob, ThunkKind::Enter, own, &tvm, HOST), Ok(()), "enter {imported} {dir:?}");
             let run_blob = thunk::run(&r, &layout, HOST).unwrap_or_else(|| panic!("run"));
             assert_eq!(verify_thunk(&run_blob, ThunkKind::Run, own, &tvm, HOST), Ok(()), "run {imported} {dir:?}");
-            for helper in [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Trap, Helper::Syscall] {
+            for helper in [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Trap, Helper::Syscall, Helper::IcIvau] {
                 let helper_blob = thunk::helper(&r, &layout, HOST, helper).unwrap_or_else(|| panic!("{helper:?}"));
                 assert_eq!(
                     verify_thunk(&helper_blob, ThunkKind::Helper(helper), own, &tvm, HOST),

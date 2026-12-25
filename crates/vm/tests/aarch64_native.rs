@@ -294,10 +294,10 @@ fn native_code_matches_the_processor() {
 }
 
 /// A program that crosses between compiled code and own code millions of times finishes
-/// without growing the host stack (`SUB-2769`): each loop has an `ic ivau` right after its
-/// call into `own`, so the loop's continuation runs as compiled code while `own` runs as
-/// own code. On a 1 MiB host fiber stack, leaking a frame per crossing would hit
-/// `unwind_if_deep` after ~1,000 crossings and spin.
+/// without growing the host stack (`SUB-2769`): each loop has an unpaired `stxr`
+/// (`Skip::ExclusiveAlone`) right after its call into `own`, so the loop's continuation
+/// runs as compiled code while `own` runs as own code. On a 1 MiB host fiber stack, leaking
+/// a frame per crossing would hit `unwind_if_deep` after ~1,000 crossings and spin.
 #[test]
 fn millions_of_crossings_between_compiled_and_own_code_finish() {
     use wasmos_aarch64::encode::asm::{self, Index};
@@ -307,7 +307,9 @@ fn millions_of_crossings_between_compiled_and_own_code_finish() {
     const CODE_ADDR: u64 = 0x41_0000;
     const ALIGN: u64 = 0x1_0000;
     const COUNT: u32 = 1_000_000;
-    const IC_IVAU_X22: u32 = 0xd50b_7536;
+    // `stxr w22, x22, [sp]`: unpaired exclusive store -> `Skip::ExclusiveAlone`, fails
+    // immediately without touching memory.
+    const STXR_ALONE: u32 = 0xc816_7ff6;
     const SVC: u32 = 0xd400_0001;
     let b = |delta: i32| 0x1400_0000 | ((delta as u32) & 0x03ff_ffff);
     let bl = |from: usize, to: usize| 0x9400_0000 | (((to as i32 - from as i32) as u32) & 0x03ff_ffff);
@@ -319,7 +321,7 @@ fn millions_of_crossings_between_compiled_and_own_code_finish() {
     let own = words.len();
     words.extend([asm::add_imm(0, 0, 1, false), asm::RET]);
 
-    // `each_direct(n)` and `each_indirect(n, fn)`: compiled because `ic ivau` starts the
+    // `each_direct(n)` and `each_indirect(n, fn)`: compiled because `stxr` starts the
     // return block right after `bl` / `blr`.
     let emit_loop = |words: &mut Vec<u32>, indirect: bool| -> usize {
         let start = words.len();
@@ -340,7 +342,7 @@ fn millions_of_crossings_between_compiled_and_own_code_finish() {
             let at = words.len();
             words.push(bl(at, own));
         }
-        words.extend([IC_IVAU_X22, asm::mov_reg(20, 0), asm::sub_imm(19, 19, 1, false)]);
+        words.extend([STXR_ALONE, asm::mov_reg(20, 0), asm::sub_imm(19, 19, 1, false)]);
         let back = words.len();
         words.push(b(head as i32 - back as i32));
         words.extend([

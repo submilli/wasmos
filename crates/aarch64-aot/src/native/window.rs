@@ -19,7 +19,7 @@ use wasmos_aarch64::encode::asm;
 
 use super::emit::Emit;
 use super::stats::Skip;
-use crate::decode::{Inst, Op};
+use crate::decode::{Inst, Op, RegSet, LR};
 use crate::program::{Block, Term};
 
 /// The words of a page of the smallest size a host has. The code starts at a multiple of
@@ -169,6 +169,34 @@ impl Windows {
     /// Whether a window has blocks on both sides of `inside`.
     pub fn straddle(&self, inside: impl Fn(u64) -> bool) -> bool {
         self.groups.iter().any(|group| group.iter().any(|&block| inside(block)) && !group.iter().all(|&block| inside(block)))
+    }
+
+    /// Block-start groups of every exclusive window in the function.
+    pub fn groups(&self) -> &[Vec<u64>] {
+        &self.groups
+    }
+
+    /// General registers (`x0`..`x29`) read before an instruction with `BEFORE` or written
+    /// after an instruction with `AFTER` in blocks matching `inside`. Any of these living in
+    /// the frame would spoil the reservation.
+    pub fn needed_regs(&self, blocks: &[Block], inside: impl Fn(u64) -> bool) -> RegSet {
+        let mut regs: RegSet = 0;
+        for block in blocks.iter().filter(|block| inside(block.start)) {
+            for &(pc, inst) in &block.insts {
+                let sides = self.inside.get(&pc).copied().unwrap_or(0);
+                if sides == 0 {
+                    continue;
+                }
+                let (uses, defs) = inst.uses_defs();
+                if sides & BEFORE != 0 {
+                    regs |= uses;
+                }
+                if sides & AFTER != 0 {
+                    regs |= defs;
+                }
+            }
+        }
+        regs & ((1_u128 << LR) - 1)
     }
 }
 

@@ -435,7 +435,7 @@ fn a_stack_pointer_outside_the_process_or_a_full_host_stack_does_not_enter() {
 #[test]
 fn a_helper_is_called_with_the_registers_stored_and_returns_with_them_loaded() {
     let (regs, vm) = (regs(), vm());
-    for which in [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Trap, Helper::Syscall] {
+    for which in [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Trap, Helper::Syscall, Helper::IcIvau] {
         let blob = helper(&regs, &vm, HOST, which).unwrap_or_else(|| panic!("no thunk"));
         let (mut cpu, mut memory) = (host(), engine(&vm));
         let (before, after) = (Thread(3), Thread(4));

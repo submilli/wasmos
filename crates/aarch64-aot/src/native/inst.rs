@@ -8,7 +8,7 @@
 use wasmos_aarch64::decode::sysreg::{self, SysReg, FPCR_MASK, FPSR_MASK};
 use wasmos_aarch64::encode::{self, asm, Field};
 
-use super::buffer::Trap;
+use super::buffer::{Helper, Trap};
 use super::emit::{Emit, DRIFT};
 use super::stats::Skip;
 use super::slot;
@@ -65,8 +65,19 @@ impl Emit<'_> {
                 }
             }
             SimdLoad | SimdStore => self.access(pc, inst),
-            // The host is told that code changed.
-            IcIvau => Err(Skip::IcIvau),
+            // The host is told that generated code in the cache line changed.
+            IcIvau if self.spoils(false) || self.spoils(true) => Err(Skip::ExclusiveWindow),
+            IcIvau => {
+                self.stack_settled(pc);
+                let addr = self.read(inst.rd, self.regs.t0);
+                if addr != self.regs.t0 {
+                    self.code.emit(asm::mov_reg(self.regs.t0, addr));
+                }
+                self.helper(Helper::IcIvau);
+                self.checked = 0;
+                self.held = None;
+                Ok(())
+            }
             // These end a block.
             B | Bl | Bcond | Cbz | Cbnz | Tbz | Tbnz | Br | Blr | Ret | Svc | Brk | Illegal => Err(Skip::Control),
         };

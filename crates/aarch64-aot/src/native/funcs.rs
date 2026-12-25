@@ -27,7 +27,7 @@ pub enum Role {
 /// What the name of each of them starts with in the module, before its ordinal.
 const NAME: &str = "__a64_native";
 
-const HELPERS: [Helper; 5] = [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Trap, Helper::Syscall];
+const HELPERS: [Helper; 6] = [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Trap, Helper::Syscall, Helper::IcIvau];
 const ROLES: [Role; Funcs::COUNT as usize] = [
     Role::Enter,
     Role::Run,
@@ -37,11 +37,13 @@ const ROLES: [Role; Funcs::COUNT as usize] = [
     Role::Callee(Callee::Thunk(Helper::Fault)),
     Role::Callee(Callee::Thunk(Helper::Trap)),
     Role::Callee(Callee::Thunk(Helper::Syscall)),
+    Role::Callee(Callee::Thunk(Helper::IcIvau)),
     Role::Callee(Callee::Compiled(Helper::Fallback)),
     Role::Callee(Callee::Compiled(Helper::Poll)),
     Role::Callee(Callee::Compiled(Helper::Fault)),
     Role::Callee(Callee::Compiled(Helper::Trap)),
     Role::Callee(Callee::Compiled(Helper::Syscall)),
+    Role::Callee(Callee::Compiled(Helper::IcIvau)),
 ];
 
 impl Role {

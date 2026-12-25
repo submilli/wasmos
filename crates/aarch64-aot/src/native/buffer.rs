@@ -30,6 +30,8 @@ pub enum Helper {
     Trap,
     /// A system call, for the `svc` at an address.
     Syscall,
+    /// `ic ivau`: tells the host that generated code in a cache line changed.
+    IcIvau,
 }
 
 /// A function of the module that code calls by a relocation.

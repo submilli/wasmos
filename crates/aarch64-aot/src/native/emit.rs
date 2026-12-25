@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 
 use super::buffer::{Code, Helper, Label};
+use super::lend::regions;
 use super::polls;
 use super::plan::{Loan, Regs};
 use super::stats::{EmitError, Skip, Stats};
 use super::table::TableSpan;
-use super::weigh::{needs_frame, total, weigh, Weight};
+use super::weigh::{needs_frame, total, weigh};
 use super::window::Windows;
 use super::{Host, Native};
 use crate::decode::{xbit, Op, Reg, RegSet};
@@ -485,22 +486,4 @@ fn compiled(program: &Program, left: impl Iterator<Item = usize>) -> BTreeSet<us
     let holders: Vec<usize> = (0..program.functions.len()).filter(passes_on).collect();
     compiled.extend(holders);
     compiled
-}
-
-/// The loops of a function that are worth registers of their own.
-fn regions(canon: &Regs, weight: &Weight, function: &[Block]) -> Vec<Region> {
-    let windows = Windows::of(function);
-    let mut regions = Vec::new();
-    for found in &weight.loops {
-        // Registers change places by way of the frame, which nothing between an exclusive
-        // load and its store may touch: such a window is inside the loop or outside it.
-        if windows.straddle(|block| found.from <= block && block <= found.to) {
-            continue;
-        }
-        let (regs, loans) = canon.lend(&found.uses, found.crossing);
-        if !loans.is_empty() {
-            regions.push(Region { from: found.from, to: found.to, regs, loans });
-        }
-    }
-    regions
 }

@@ -195,7 +195,6 @@ impl Emit<'_> {
                 };
                 self.give_back();
                 self.code.bl(to);
-                self.borrow();
             }
             None => {
                 let (range, entry, mid, back) = (self.code.label(), self.code.label(), self.code.label(), self.code.label());
@@ -210,13 +209,13 @@ impl Emit<'_> {
                 self.code.emit(asm::add_reg(t0, t1, t0));
                 self.give_back();
                 self.code.emit(asm::blr(t0));
-                self.borrow();
                 self.code.bind(back);
                 self.later(Stub::CallMiss { range, entry, back });
                 self.later(Stub::CallMid { at: mid, back });
             }
         }
         self.jump_if_not_zero(t1, self.f.exit);
+        self.borrow();
         Ok(())
     }
 

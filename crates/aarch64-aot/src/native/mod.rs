@@ -239,7 +239,7 @@ pub mod header {
     //! - its entry thunk calls the first word, with a guest address in `t0`;
     //! - code of another module of the process jumps to one of the next three with an address
     //!   its own table has no entry for (`far`): what that code was is the word's;
-    //! - the frame says where the next five are (`slot::HELPERS`), one for each helper, so
+    //! - the frame says where the next six are (`slot::HELPERS`), one for each helper, so
     //!   that whatever module's code runs in the frame calls the thunks of the module that
     //!   made it.
 
@@ -254,7 +254,7 @@ pub mod header {
     pub const CALL: u32 = 12;
     /// The first of the helpers' stubs, one word each.
     pub const HELPERS: u32 = 16;
-    pub const STUBS: u32 = 5;
+    pub const STUBS: u32 = 6;
     /// Words of the header.
     pub const WORDS: u32 = HELPERS / 4 + STUBS;
 }

@@ -23,7 +23,8 @@ use super::{slot, FUNC_REF_CODE};
 
 
 /// The helpers, in the order of their stubs (`header::HELPERS`).
-pub(super) const HELPER_ORDER: [Helper; header::STUBS as usize] = [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Trap, Helper::Syscall];
+pub(super) const HELPER_ORDER: [Helper; header::STUBS as usize] =
+    [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Trap, Helper::Syscall, Helper::IcIvau];
 
 /// The offset of `helper`'s stub from the first.
 fn stub(helper: Helper) -> u32 {
