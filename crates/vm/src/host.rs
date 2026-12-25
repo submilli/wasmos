@@ -29,9 +29,10 @@ use wasmtime::{
 use crate::backtrace::ENGINE_BACKTRACE_MAX_FRAMES;
 use crate::disk_cache::cache_module_version;
 use crate::disk_store::DiskModuleCache;
-use crate::epoch::{EpochRunGuard, EpochTicker};
+use crate::epoch::{EpochRunGuard, EpochTicker, EpochTickerInner};
 use crate::error::{KernelBug, KernelError};
 use crate::fault::VmResult;
+use crate::safepoint::{ActiveSafepoint, SafepointStepGuard};
 pub use crate::host_config::{
     DEFAULT_FIBER_STACK_SIZE, DEFAULT_HOST_MEMORY_SHARE, HostConfig, MIN_FIBER_STACK_SIZE,
     MemoryAdmission, default_worker_count,
@@ -487,5 +488,18 @@ impl Host {
     /// exit their active slice immediately without waiting for remaining ticks.
     pub(crate) fn bump_epoch(&self, ticks: u64) {
         self.ticker.bump_epoch(ticks);
+    }
+
+    pub(crate) fn enter_safepoint_step(
+        &self,
+        slot: &Arc<ActiveSafepoint>,
+        deadline: u64,
+        want_poll: bool,
+    ) -> SafepointStepGuard {
+        self.ticker.enter_safepoint_step(slot, deadline, want_poll)
+    }
+
+    pub(crate) fn ticker_inner(&self) -> Arc<EpochTickerInner> {
+        self.ticker.ticker_inner()
     }
 }

@@ -54,7 +54,6 @@ pub(super) enum Stub {
 pub(super) struct Func {
     pub index: usize,
     pub start: u64,
-    pub end: u64,
     /// Index of the table span containing `start` (used for the inlined hot lookup).
     pub span: usize,
     /// Whether it keeps a record on the host stack: the host's return address and the guest
@@ -145,8 +144,10 @@ pub(super) struct Emit<'a> {
     left: Vec<BTreeMap<u64, Skip>>,
     /// Words of each function's code, when every branch is the long form.
     sizes: Vec<u32>,
-    /// Where the functions start whose first block has the preemption check (`polls`).
-    polled: BTreeSet<u64>,
+    /// For each function, the block start PCs that check for preemption (`polls`).
+    polled: Vec<BTreeSet<u64>>,
+    /// Block start PCs omitted from the indirect dispatch table (`bounded`).
+    pub table_excluded: BTreeSet<u64>,
     pub shared: Shared,
     pub f: Func,
     /// Guest registers whose value was tested as a base address since the block began.
@@ -249,10 +250,10 @@ impl<'a> Emit<'a> {
             }
         }
         let none = code.label();
-        let f = Func::new(&mut code, 0, 0, 0, 0, false, none);
+        let f = Func::new(&mut code, 0, 0, 0, false, none);
         let framed = all.iter().map(|function| needs_frame(function)).collect();
         let sizes = vec![u32::MAX; all.len()];
-        let polled = polls::polled(program, &all);
+        let poll_plan = polls::plan(program, &all);
         let regs = canon.clone();
         let mut emit = Self {
             program,
@@ -267,7 +268,8 @@ impl<'a> Emit<'a> {
             framed,
             left: vec![BTreeMap::new(); all.len()],
             sizes,
-            polled,
+            polled: poll_plan.polled,
+            table_excluded: poll_plan.table_excluded,
             shared,
             f,
             checked: 0,
@@ -278,7 +280,7 @@ impl<'a> Emit<'a> {
         emit.measure(&all);
         emit.regs = emit.canon.clone();
         let none = emit.code.label();
-        emit.f = Func::new(&mut emit.code, 0, 0, 0, 0, false, none);
+        emit.f = Func::new(&mut emit.code, 0, 0, 0, false, none);
         (emit.f.near, emit.f.very_near) = (true, true);
         let entries = emit.header();
         emit.code.bind(entries.entry);
@@ -302,7 +304,7 @@ impl<'a> Emit<'a> {
         let none = emit.code.label();
         emit.enter(None);
         emit.code.at(None);
-        emit.f = Func::new(&mut emit.code, 0, 0, 0, 0, false, none);
+        emit.f = Func::new(&mut emit.code, 0, 0, 0, false, none);
         (emit.f.near, emit.f.very_near) = (true, true);
         emit.ways_in(entries).ok_or(EmitError::LookupEncode)?;
         if emit.linked && emit.spans.len() > 1 {
@@ -313,7 +315,7 @@ impl<'a> Emit<'a> {
         let Self { canon, code, left, lent, .. } = emit;
         let left = left.iter().enumerate().filter(|(_, blocks)| !blocks.is_empty()).map(|(index, _)| index);
         let mut blob = code.finish().map_err(|_| EmitError::Fixup)?;
-        blob.meta = super::meta::encode(&canon, &lent);
+        blob.meta = super::meta::encode(&canon, &lent, &blob.safepoints);
         Ok(Native { regs: canon, blob, host, stats, compiled: Some(compiled(program, left)), not_built: None })
     }
 
@@ -354,7 +356,7 @@ impl<'a> Emit<'a> {
         let framed = self.framed.get(index).copied().unwrap_or(true);
         let entry = self.entries.get(index).copied().unwrap_or(self.f.entry);
         let span = self.span_of(func.start).unwrap_or(0);
-        self.f = Func::new(&mut self.code, index, func.start, func.end, span, framed, entry);
+        self.f = Func::new(&mut self.code, index, func.start, span, framed, entry);
         self.f.regions = self.lent.get(index).cloned().unwrap_or_default();
         self.enter(None);
         // Twice the measured size: what a jump to another function takes depends on
@@ -416,8 +418,8 @@ impl<'a> Emit<'a> {
     fn built(&mut self, block: &Block, following: Option<u64>) -> Result<(), Skip> {
         self.at = block.start;
         self.code.at(Some(block.start));
-        if polls::polls(block, (self.f.start, self.f.end), &self.polled) {
-            // It reads the engine's epoch.
+        if self.polled.get(self.f.index).is_some_and(|set| set.contains(&block.start)) {
+            // It reads the safepoint page.
             if self.spoils(false) {
                 return Err(Skip::ExclusiveWindow);
             }
@@ -454,11 +456,10 @@ impl<'a> Emit<'a> {
 }
 
 impl Func {
-    fn new(code: &mut Code, index: usize, start: u64, end: u64, span: usize, framed: bool, entry: Label) -> Self {
+    fn new(code: &mut Code, index: usize, start: u64, span: usize, framed: bool, entry: Label) -> Self {
         Self {
             index,
             start,
-            end,
             span,
             framed,
             entry,

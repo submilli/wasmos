@@ -7,7 +7,7 @@
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::access::{
     Access, PERM_COMMITTED, PERM_EXEC, PERM_FILE, PERM_READ, PERM_SHARED, PERM_WRITE, PageState,
@@ -22,6 +22,12 @@ const ACCESS_BITS: u8 = PERM_READ | PERM_WRITE | PERM_EXEC;
 const OCCUPIED_BITS: u8 = PERM_COMMITTED | PERM_SHARED;
 /// What a page is, which a change of its access keeps.
 const KIND_BITS: u8 = OCCUPIED_BITS | PERM_FILE;
+
+#[derive(Clone, Copy, Debug)]
+struct SafepointPage {
+    committed: bool,
+    armed: bool,
+}
 
 /// A reserved range of host address space with per-page commit/shared state and protection.
 ///
@@ -56,6 +62,7 @@ pub struct Reservation {
     committed_pages: AtomicUsize,
     shared_pages: AtomicUsize,
     committed_high_water_pages: AtomicUsize,
+    safepoint: Mutex<SafepointPage>,
 }
 
 impl Drop for Reservation {
@@ -97,6 +104,7 @@ impl Reservation {
             committed_pages: AtomicUsize::new(0),
             shared_pages: AtomicUsize::new(0),
             committed_high_water_pages: AtomicUsize::new(0),
+            safepoint: Mutex::new(SafepointPage { committed: false, armed: true }),
         })
     }
 
@@ -445,6 +453,32 @@ impl Reservation {
                 .entry(page)
                 .map_or(PageState::Reserved, PageState::from_entry),
         })
+    }
+
+    /// Arms (`PROT_NONE`) or disarms (`PROT_READ`) the single host page immediately before the
+    /// data range (`[base - host_page, base)`), used for hardware safepoint polls.
+    ///
+    /// No-op without a syscall when the page is already in the requested state.
+    pub fn set_safepoint(&self, armed: bool) -> Result<(), HostMemError> {
+        let host_page = host_page_size();
+        if self.layout.guard_before < host_page {
+            return Err(HostMemError::InvalidSpec("reservation has no pre-guard page for safepoint"));
+        }
+        let mut state = self.safepoint.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.armed == armed {
+            return Ok(());
+        }
+        let offset = self.layout.data_offset.saturating_sub(host_page);
+        if armed {
+            self.backing.protect(offset, host_page, Access::None).map_err(host_err("safepoint"))?;
+        } else if !state.committed {
+            self.backing.commit(offset, host_page, Access::Read).map_err(host_err("safepoint"))?;
+            state.committed = true;
+        } else {
+            self.backing.protect(offset, host_page, Access::Read).map_err(host_err("safepoint"))?;
+        }
+        state.armed = armed;
+        Ok(())
     }
 
     pub(crate) const fn layout(&self) -> &Layout {

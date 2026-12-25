@@ -180,6 +180,8 @@ struct Verifier<'a> {
     host: Host,
     marks: Vec<u8>,
     traps: HashMap<u32, Trap>,
+    /// Words that are hardware safepoint polls, mapping `site_word -> stub_word`.
+    safepoints: HashMap<u32, u32>,
     /// Words that are a call or jump to another function of the module.
     calls: HashSet<u32>,
     /// External entry points (the header words and nonzero table entries) with the record
@@ -207,14 +209,49 @@ struct Step {
 pub fn verify(blob: &Blob, owned: Owned, host: Host) -> Result<(), Refused> {
     let code = blob.code.min(blob.words.len() as u32);
     let word = |bytes: u32| bytes / 4;
+    let traps: HashMap<u32, Trap> = blob.traps.iter().map(|&(at, trap)| (word(at), trap)).collect();
+    let calls: HashSet<u32> = blob.calls.iter().map(|&(at, _)| word(at)).collect();
+    let mut safepoints = HashMap::with_capacity(blob.safepoints.len());
+    let code_bytes = code.saturating_mul(4);
+    let mut prev_site: Option<u32> = None;
+    for &(site, stub) in &blob.safepoints {
+        let at = word(site).min(code);
+        if site % 4 != 0 || stub % 4 != 0 || site >= code_bytes || stub >= code_bytes {
+            return Err(Refused { at, why: Why::Branch });
+        }
+        if prev_site.is_some_and(|prev| site <= prev) {
+            return Err(Refused { at, why: Why::Branch });
+        }
+        prev_site = Some(site);
+        let site_w = word(site);
+        let stub_w = word(stub);
+        if traps.contains_key(&site_w) || calls.contains(&site_w) {
+            return Err(Refused { at: site_w, why: Why::TrapSite });
+        }
+        let Some(&raw) = blob.words.get(site_w as usize) else {
+            return Err(Refused { at: site_w, why: Why::Access });
+        };
+        let inst = decode_word(raw);
+        let ok = inst.op == Op::Ldr
+            && inst.size == 3
+            && inst.mode == wasmos_aarch64::decode::Mode::Imm
+            && inst.rd == wasmos_aarch64::decode::ZR
+            && inst.rn == owned.mem
+            && inst.imm == -256;
+        if !ok {
+            return Err(Refused { at: site_w, why: Why::Access });
+        }
+        safepoints.insert(site_w, stub_w);
+    }
     let mut verifier = Verifier {
         words: &blob.words,
         code,
         owned,
         host,
         marks: vec![0; code as usize],
-        traps: blob.traps.iter().map(|&(at, trap)| (word(at), trap)).collect(),
-        calls: blob.calls.iter().map(|&(at, _)| word(at)).collect(),
+        traps,
+        safepoints,
+        calls,
         seeds: Vec::new(),
         has_framed_entries: false,
     };
@@ -255,6 +292,11 @@ impl Verifier<'_> {
             }
             let to = self.target(at, inst.imm)?;
             self.set(to, if to <= at { TARGET | UNKNOWN } else { TARGET });
+        }
+        let sp_edges: Vec<(u32, u32)> = self.safepoints.iter().map(|(&s, &t)| (s, t)).collect();
+        for (site, stub) in sp_edges {
+            self.set(site, TARGET);
+            self.set(stub, if stub <= site { TARGET | UNKNOWN } else { TARGET });
         }
         // The code of another module, and a frame's helpers, come in at the header's words.
         if self.code < header::WORDS {

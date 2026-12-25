@@ -405,6 +405,9 @@ impl ModuleCache {
                 }
                 (fresh, info)
             };
+            if elf.is_some() {
+                crate::aarch64::register_safepoints(&compiled);
+            }
             let est_bytes = estimate_module_bytes(&compiled, wasm_bytes.len());
             Ok((compiled, header, a64_native, est_bytes))
         })?;

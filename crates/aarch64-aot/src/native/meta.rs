@@ -19,7 +19,7 @@ use super::slot;
 /// Trailer magic word (`"A64M"` in little-endian).
 const MAGIC: u32 = 0x4d34_3641;
 /// Format version tag.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// A borrowing loop's guest PC range and register loans (`native::lend`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,11 +29,13 @@ pub struct LentRegion {
     pub loans: Vec<Loan>,
 }
 
-/// Decoded register-map metadata of one native own-code module.
+/// Decoded register-map and safepoint metadata of one native own-code module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegMap {
     pub canon: Regs,
     pub regions: Vec<LentRegion>,
+    /// Sorted `(site_offset, stub_offset)` byte offsets within `Callee::Code`.
+    pub safepoints: Vec<(u32, u32)>,
 }
 
 fn encode_home(home: Home) -> u8 {
@@ -54,10 +56,10 @@ fn decode_home(byte: u8) -> Option<Home> {
     }
 }
 
-/// Encodes `canon` and all borrowing loops `lent` into 32-bit words with a self-delimiting
-/// trailer `(payload_words, MAGIC)`.
+/// Encodes `canon`, borrowing loops `lent`, and safepoint redirect pairs into 32-bit words
+/// with a self-delimiting trailer `(payload_words, MAGIC)`.
 #[must_use]
-pub(super) fn encode(canon: &Regs, lent: &[Vec<Region>]) -> Vec<u32> {
+pub(super) fn encode(canon: &Regs, lent: &[Vec<Region>], safepoints: &[(u32, u32)]) -> Vec<u32> {
     let mut words = Vec::new();
     words.push(VERSION);
 
@@ -89,6 +91,12 @@ pub(super) fn encode(canon: &Regs, lent: &[Vec<Region>]) -> Vec<u32> {
                 | (u32::from(loan.park) << 16);
             words.push(packed);
         }
+    }
+
+    words.push(u32::try_from(safepoints.len()).unwrap_or(u32::MAX));
+    for &(site, stub) in safepoints {
+        words.push(site);
+        words.push(stub);
     }
 
     let payload_words = u32::try_from(words.len()).unwrap_or(0);
@@ -156,10 +164,21 @@ pub fn decode(bytes: &[u8]) -> Option<RegMap> {
             loans,
         });
     }
+    let sp_count = usize::try_from(next_u32()?).ok()?;
+    let max_pairs = len.checked_div(8)?;
+    if sp_count > max_pairs {
+        return None;
+    }
+    let mut safepoints = Vec::with_capacity(sp_count);
+    for _ in 0..sp_count {
+        let site = next_u32()?;
+        let stub = next_u32()?;
+        safepoints.push((site, stub));
+    }
     if cursor != len.checked_sub(8)? {
         return None;
     }
-    Some(RegMap { canon, regions })
+    Some(RegMap { canon, regions, safepoints })
 }
 
 impl RegMap {
@@ -243,13 +262,14 @@ mod tests {
         assert!(!loans.is_empty());
         let region = Region { from: 0x2000, to: 0x2040, regs: local.clone(), loans: loans.clone() };
 
-        let encoded = encode(&canon, &[vec![region]]);
+        let encoded = encode(&canon, &[vec![region]], &[(0x10, 0x80), (0x40, 0x9c)]);
         let mut bytes: Vec<u8> = vec![0xaa, 0xbb, 0xcc, 0xdd];
         for w in &encoded {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
         let decoded = decode(&bytes).unwrap_or_else(|| panic!("decode failed"));
         assert_eq!(decoded.canon, canon);
+        assert_eq!(decoded.safepoints, vec![(0x10, 0x80), (0x40, 0x9c)]);
         assert_eq!(decoded.regs_at(0x1000), canon);
         assert_eq!(decoded.regs_at(0x2010), local);
 

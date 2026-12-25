@@ -200,8 +200,9 @@ async fn run_process_vm_step(
         }
     }
     proc_vm.store.data_mut().set_active_task(pid, tid);
-    prepare_step(os, &mut proc_vm, tid)?;
+    let safepoint_guard = prepare_step(os, &mut proc_vm, tid)?;
     let step_res = proc_vm.store.step_task_fiber(fiber_id).await;
+    drop(safepoint_guard);
     proc_vm.store.clear_signal_poll();
     proc_vm.store.set_epoch_deadline(IDLE_EPOCH_DEADLINE);
     save_thread_after_step(&mut proc_vm, tid);

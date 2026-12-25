@@ -99,3 +99,41 @@ fn the_host_never_maps_an_executable_page_with_more_than_its_access() {
         assert_eq!(host_access(ptr), access, "page {page}");
     }
 }
+
+#[test]
+fn safepoint_page_toggles_between_none_and_read() {
+    let no_guard = reserve(1);
+    assert!(matches!(no_guard.set_safepoint(false), Err(HostMemError::InvalidSpec(_))));
+
+    let host_page = host_page_size();
+    let spec = ReservationSpec {
+        size: PAGE,
+        page_size: PAGE,
+        guard_before: 2 * host_page,
+        guard_after: host_page,
+    };
+    let r = Reservation::new(spec).unwrap_or_else(|e| panic!("reserve: {e}"));
+    let sp_ptr = std::ptr::NonNull::new(r.as_ptr().wrapping_sub(8))
+        .unwrap_or_else(|| panic!("null safepoint pointer"));
+    let below_sp = std::ptr::NonNull::new(r.as_ptr().wrapping_sub(host_page + 8))
+        .unwrap_or_else(|| panic!("null guard pointer"));
+
+    assert_eq!(host_access(sp_ptr), Access::None);
+    assert_eq!(host_access(below_sp), Access::None);
+
+    // Disarming makes only the single page below `base` readable (not writable).
+    ok(r.set_safepoint(false));
+    ok(r.set_safepoint(false));
+    assert_eq!(host_access(sp_ptr), Access::Read);
+    assert_eq!(host_access(below_sp), Access::None);
+    assert_eq!(r.page_state(0).ok(), Some(PageState::Reserved));
+
+    // Re-arming makes it unreadable again.
+    ok(r.set_safepoint(true));
+    ok(r.set_safepoint(true));
+    assert_eq!(host_access(sp_ptr), Access::None);
+
+    // Disarming again restores read access.
+    ok(r.set_safepoint(false));
+    assert_eq!(host_access(sp_ptr), Access::Read);
+}

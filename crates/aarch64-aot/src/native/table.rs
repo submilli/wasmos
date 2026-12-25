@@ -360,6 +360,11 @@ impl Emit<'_> {
         for (si, span) in self.spans.iter().enumerate() {
             self.code.bind(span.label);
             for at in 0..(1_usize << span.bits) {
+                let pc = span.base.saturating_add((at as u64).saturating_mul(4));
+                if self.table_excluded.contains(&pc) {
+                    self.code.emit(0);
+                    continue;
+                }
                 let body = span.outer.get(at).copied().flatten();
                 let start = starts.get(si).and_then(|s| s.get(at)).copied().flatten();
                 let flag = flags.get(si).and_then(|f| f.get(at)).copied().unwrap_or(0);

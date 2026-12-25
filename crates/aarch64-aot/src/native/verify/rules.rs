@@ -43,6 +43,21 @@ impl Verifier<'_> {
         if self.calls.contains(&at) {
             return self.call(at, &inst, state);
         }
+        if let Some(&stub) = self.safepoints.get(&at) {
+            let ok = inst.op == Op::Ldr
+                && inst.size == 3
+                && inst.mode == Mode::Imm
+                && inst.rd == ZR
+                && inst.rn == self.owned.mem
+                && inst.imm == -256;
+            if !ok {
+                return Self::refuse(at, Why::Access);
+            }
+            if state.drift != 0 {
+                return Self::refuse(at, Why::Stack);
+            }
+            return Ok(Step { words: 1, falls: Some(state), edge: Some((stub, state)) });
+        }
         if let Some(step) = self.sequence(at, &inst, state)? {
             return Ok(step);
         }
@@ -134,13 +149,6 @@ impl Verifier<'_> {
                 return done(2, State { first: First::Memory, ..state });
             }
         }
-        // The engine's epoch, through the address of it in the frame.
-        if Self::load(inst, t0, 29, i64::from(slot::offset(slot::EPOCH))) {
-            return match next(1) {
-                Some(counter) if Self::load(&counter, t0, t0, 0) => done(2, State { first: First::Anything, ..state }),
-                _ => Self::refuse(at, Why::Frame),
-            };
-        }
         // The stack pointer as a number, and the test that it is an address of the process.
         if (inst.rd == t0 || inst.rd == t1) && Self::reg(inst, Op::Sub, inst.rd, stack, mem) {
             let lowered = next(1).is_some_and(|sub| Self::imm(&sub, Op::Sub, t1, t1, NULL_PAGE));
@@ -209,7 +217,7 @@ impl Verifier<'_> {
                 let allowed = match (inst.op, slot) {
                     (_, Some(slot)) if guests(slot) => moved,
                     // What the engine put there, to compare with.
-                    (Op::Ldr, Some(slot::DEADLINE | slot::LIMIT)) => inst.rd == t1,
+                    (Op::Ldr, Some(slot::LIMIT)) => inst.rd == t1,
                     _ => false,
                 };
                 self.computed(inst, state);

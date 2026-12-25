@@ -54,6 +54,7 @@ pub(super) fn read_all(code: &[u32], traps: Vec<(usize, Trap)>, table: &[u32]) -
         words: code.iter().chain(table).copied().collect(),
         code: code.len() as u32,
         traps: traps.iter().map(|&(at, trap)| (at as u32 * 4, trap)).collect(),
+        safepoints: Vec::new(),
         calls: Vec::new(),
         pcs: Vec::new(),
         meta: Vec::new(),
@@ -225,6 +226,7 @@ fn only_the_listed_instructions() {
             words: code.clone(),
             code: code.len() as u32,
             traps: vec![((FIRST + 2) * 4, Trap::Memory)],
+            safepoints: Vec::new(),
             calls: Vec::new(),
             pcs: Vec::new(),
             meta: Vec::new(),
@@ -250,11 +252,55 @@ fn the_frame_has_slots_of_the_guests_and_of_the_engines() {
     }
     assert_eq!(ends(asm::ldur(3, 29, slot::offset(slot::COUNT))), Some(Why::Frame));
     assert_eq!(ends(asm::ldur(3, 29, 8)), Some(Why::Frame));
-    // The epoch is read through its slot, and only so.
-    let epoch = [asm::ldur(T0, 29, slot::offset(slot::EPOCH)), asm::ldr(T0, T0, 0), asm::RET];
-    assert_eq!(why(&epoch, &[]), None);
-    assert_eq!(why(&[epoch[0], asm::ldr(T0, T0, 8), asm::RET], &[]), Some(Why::Frame));
-    assert_eq!(why(&[epoch[1], asm::RET], &[]), Some(Why::Access));
+    // `EPOCH` and `DEADLINE` are no longer readable by `Callee::Code` (only by thunks).
+    assert_eq!(why(&[asm::ldur(T0, 29, slot::offset(slot::EPOCH)), asm::ldr(T0, T0, 0), asm::RET], &[]), Some(Why::Frame));
+    assert_eq!(ends(asm::ldur(T1, 29, slot::offset(slot::DEADLINE))), Some(Why::Frame));
+}
+
+#[test]
+fn safepoint_polls_are_verified_and_mutations_are_refused() {
+    let poll_inst = asm::ldur(asm::ZR, MEM, -256);
+    let make = |words: &[u32], safepoints: &[(u32, u32)]| {
+        let code: Vec<u32> = header().into_iter().chain(words.iter().copied()).collect();
+        Blob {
+            words: code.clone(),
+            code: code.len() as u32,
+            traps: Vec::new(),
+            safepoints: safepoints.iter().map(|&(s, t)| ((FIRST + s) * 4, (FIRST + t) * 4)).collect(),
+            calls: Vec::new(),
+            pcs: Vec::new(),
+            meta: Vec::new(),
+        }
+    };
+    // Valid safepoint redirecting to an unframed stub that returns.
+    let ok_blob = make(&[poll_inst, asm::RET, asm::RET], &[(0, 2)]);
+    assert_eq!(verify(&ok_blob, OWNED, HOST), Ok(()));
+    // Unregistered `ldur xzr, [mem, #-256]` is refused as a raw access through `mem`.
+    assert_eq!(why(&[poll_inst, asm::RET], &[]), Some(Why::Access));
+    // Wrong register, wrong offset, or wrong destination at a registered safepoint.
+    for bad in [
+        asm::ldur(T0, MEM, -256),
+        asm::ldur(asm::ZR, MEM, -8),
+        asm::ldur(asm::ZR, MEM, 8),
+        asm::ldur(asm::ZR, 1, -256),
+        asm::NOP,
+    ] {
+        assert_eq!(verify(&make(&[bad, asm::RET, asm::RET], &[(0, 2)]), OWNED, HOST).map_err(|r| r.why), Err(Why::Access));
+    }
+    // Drifted stack pointer before safepoint is refused.
+    let drifted = make(&[asm::sub_imm(STACK, STACK, 16, false), poll_inst, asm::RET, asm::RET], &[(1, 3)]);
+    assert_eq!(verify(&drifted, OWNED, HOST).map_err(|r| r.why), Err(Why::Stack));
+    // Record mismatch at stub target is caught by flow verification.
+    let mismatch = make(&[poll_inst, asm::RET, asm::ldp(asm::Index::Post, 30, T1, asm::SP, 16), asm::RET], &[(0, 2)]);
+    assert_eq!(verify(&mismatch, OWNED, HOST).map_err(|r| r.why), Err(Why::Record));
+    // Out-of-range, unaligned, and unsorted safepoints are refused.
+    let mut bad = ok_blob.clone();
+    bad.safepoints = vec![((FIRST) * 4, (FIRST + 10) * 4)];
+    assert_eq!(verify(&bad, OWNED, HOST).map_err(|r| r.why), Err(Why::Branch));
+    bad.safepoints = vec![((FIRST) * 4 + 2, (FIRST + 2) * 4)];
+    assert_eq!(verify(&bad, OWNED, HOST).map_err(|r| r.why), Err(Why::Branch));
+    let two = make(&[poll_inst, poll_inst, asm::RET, asm::RET], &[(1, 3), (0, 3)]);
+    assert_eq!(verify(&two, OWNED, HOST).map_err(|r| r.why), Err(Why::Branch));
 }
 
 /// The stack pointer moved down, and the test of it before the code goes on.

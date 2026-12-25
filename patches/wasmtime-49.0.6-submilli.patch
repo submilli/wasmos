@@ -1,3 +1,64 @@
+diff --git a/src/compile/code_builder.rs b/src/compile/code_builder.rs
+index 6915e9f..e70b694 100644
+--- a/src/compile/code_builder.rs
++++ b/src/compile/code_builder.rs
+@@ -862,5 +862,6 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
+ 
+         // Catch accidental bugs of reusing across crate versions.
+         config.module_version.hash(hasher);
++        "submilli-engine-safepoint-v4".hash(hasher);
+     }
+ }
+diff --git a/src/compile/runtime.rs b/src/compile/runtime.rs
+index 6ccc8dd..0c23471 100644
+--- a/src/compile/runtime.rs
++++ b/src/compile/runtime.rs
+@@ -131,6 +131,45 @@ impl<'a> CodeBuilder<'a> {
+         Module::from_parts(self.engine, code, info_and_types)
+     }
+ 
++    /// submilli: compiles a [`Module`](crate::Module) whose function bodies
++    /// come from `source` instead of from the configured Wasm binary.
++    ///
++    /// The Wasm binary still describes the module: its types, imports,
++    /// exports, memories, tables, globals and segments are parsed and
++    /// validated as usual. Each body in its code section is a placeholder
++    /// that is never translated; the compiler asks `source` for that
++    /// function's Cranelift IR. `source` is whatever the engine's compiler
++    /// downcasts it to (`wasmtime_internal_cranelift::ForeignCode`).
++    ///
++    /// The result is an ordinary [`Module`](crate::Module): it serializes,
++    /// deserializes and instantiates like one compiled from Wasm. The
++    /// compilation cache is not consulted, because `source` is not part of
++    /// its key.
++    pub fn compile_module_with_foreign_code(
++        &self,
++        source: &(dyn core::any::Any + Send + Sync),
++    ) -> Result<Module> {
++        ensure!(
++            self.get_unsafe_intrinsics_import().is_none(),
++            "`CodeBuilder::expose_unsafe_intrinsics` can only be used with components"
++        );
++        self.engine
++            .check_compatible_with_native_host()
++            .context("compilation settings are not compatible with the native host")?;
++        let wasm = self.get_wasm()?;
++        let dwarf_package = self.get_dwarf_package();
++        let custom_alignment = self.custom_alignment();
++        let (mmap, info_and_types) = super::build_module_artifacts_from::<MmapVecWrapper>(
++            self.engine,
++            &wasm,
++            dwarf_package.as_deref(),
++            Some(source),
++            &custom_alignment,
++        )?;
++        let code = publish_mmap(self.engine, mmap.0)?;
++        Module::from_parts(self.engine, code, info_and_types)
++    }
++
+     /// Same as [`CodeBuilder::compile_module`] except that it compiles a
+     /// [`Component`] instead of a module.
+     #[cfg(feature = "component-model")]
 diff --git a/src/compile.rs b/src/compile.rs
 index deb540d..8f15989 100644
 --- a/src/compile.rs
@@ -100,67 +161,6 @@ index deb540d..8f15989 100644
  
                      Ok(CompileOutput {
                          key,
-diff --git a/src/compile/code_builder.rs b/src/compile/code_builder.rs
-index 6915e9f..e70b694 100644
---- a/src/compile/code_builder.rs
-+++ b/src/compile/code_builder.rs
-@@ -862,5 +862,6 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
- 
-         // Catch accidental bugs of reusing across crate versions.
-         config.module_version.hash(hasher);
-+        "submilli-engine-safepoint-v4".hash(hasher);
-     }
- }
-diff --git a/src/compile/runtime.rs b/src/compile/runtime.rs
-index 6ccc8dd..0c23471 100644
---- a/src/compile/runtime.rs
-+++ b/src/compile/runtime.rs
-@@ -131,6 +131,45 @@ impl<'a> CodeBuilder<'a> {
-         Module::from_parts(self.engine, code, info_and_types)
-     }
- 
-+    /// submilli: compiles a [`Module`](crate::Module) whose function bodies
-+    /// come from `source` instead of from the configured Wasm binary.
-+    ///
-+    /// The Wasm binary still describes the module: its types, imports,
-+    /// exports, memories, tables, globals and segments are parsed and
-+    /// validated as usual. Each body in its code section is a placeholder
-+    /// that is never translated; the compiler asks `source` for that
-+    /// function's Cranelift IR. `source` is whatever the engine's compiler
-+    /// downcasts it to (`wasmtime_internal_cranelift::ForeignCode`).
-+    ///
-+    /// The result is an ordinary [`Module`](crate::Module): it serializes,
-+    /// deserializes and instantiates like one compiled from Wasm. The
-+    /// compilation cache is not consulted, because `source` is not part of
-+    /// its key.
-+    pub fn compile_module_with_foreign_code(
-+        &self,
-+        source: &(dyn core::any::Any + Send + Sync),
-+    ) -> Result<Module> {
-+        ensure!(
-+            self.get_unsafe_intrinsics_import().is_none(),
-+            "`CodeBuilder::expose_unsafe_intrinsics` can only be used with components"
-+        );
-+        self.engine
-+            .check_compatible_with_native_host()
-+            .context("compilation settings are not compatible with the native host")?;
-+        let wasm = self.get_wasm()?;
-+        let dwarf_package = self.get_dwarf_package();
-+        let custom_alignment = self.custom_alignment();
-+        let (mmap, info_and_types) = super::build_module_artifacts_from::<MmapVecWrapper>(
-+            self.engine,
-+            &wasm,
-+            dwarf_package.as_deref(),
-+            Some(source),
-+            &custom_alignment,
-+        )?;
-+        let code = publish_mmap(self.engine, mmap.0)?;
-+        Module::from_parts(self.engine, code, info_and_types)
-+    }
-+
-     /// Same as [`CodeBuilder::compile_module`] except that it compiles a
-     /// [`Component`] instead of a module.
-     #[cfg(feature = "component-model")]
 diff --git a/src/config.rs b/src/config.rs
 index 53b6280..8eb3830 100644
 --- a/src/config.rs
@@ -237,19 +237,6 @@ index b335db1..90a861b 100644
              // This does technically affect compilation but modules with/without
              // trap information can be loaded into engines with the opposite
              // setting just fine (it's just a section in the compiled file and
-diff --git a/src/runtime.rs b/src/runtime.rs
-index 883f10a..76c1d86 100644
---- a/src/runtime.rs
-+++ b/src/runtime.rs
-@@ -104,6 +104,8 @@ pub use module::{Module, ModuleExport, ModuleFunction};
- pub use resources::*;
- #[cfg(all(feature = "async", feature = "call-hook"))]
- pub use store::CallHookHandler;
-+#[cfg(feature = "async")]
-+pub use store::FiberStep;
- pub use store::{
-     AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, UpdateDeadline,
- };
 diff --git a/src/runtime/fiber.rs b/src/runtime/fiber.rs
 index 89c5d49..f0b1034 100644
 --- a/src/runtime/fiber.rs
@@ -327,6 +314,21 @@ index 89c5d49..f0b1034 100644
              Err(StoreFiberYield::ReleaseStore) => match &me.on_release {
                  OnRelease::ReturnPending => Poll::Pending,
                  OnRelease::ReturnReady => Poll::Ready(Ok(me.fiber.take())),
+diff --git a/src/runtime/func/typed.rs b/src/runtime/func/typed.rs
+index 7aa674c..6cb5f74 100644
+--- a/src/runtime/func/typed.rs
++++ b/src/runtime/func/typed.rs
+@@ -76,6 +76,10 @@ where
+         &self.func
+     }
+ 
++    pub(crate) fn ty(&self) -> &FuncType {
++        &self.ty
++    }
++
+     /// Invokes this WebAssembly function with the specified parameters.
+     ///
+     /// Returns either the results of the call, or a [`Trap`] if one happened.
 diff --git a/src/runtime/func.rs b/src/runtime/func.rs
 index 9fe6288..60905de 100644
 --- a/src/runtime/func.rs
@@ -427,21 +429,6 @@ index 9fe6288..60905de 100644
  }
  
  impl<T: 'static> AsContext for Caller<'_, T> {
-diff --git a/src/runtime/func/typed.rs b/src/runtime/func/typed.rs
-index 7aa674c..6cb5f74 100644
---- a/src/runtime/func/typed.rs
-+++ b/src/runtime/func/typed.rs
-@@ -76,6 +76,10 @@ where
-         &self.func
-     }
- 
-+    pub(crate) fn ty(&self) -> &FuncType {
-+        &self.ty
-+    }
-+
-     /// Invokes this WebAssembly function with the specified parameters.
-     ///
-     /// Returns either the results of the call, or a [`Trap`] if one happened.
 diff --git a/src/runtime/memory.rs b/src/runtime/memory.rs
 index ab41825..88b9701 100644
 --- a/src/runtime/memory.rs
@@ -476,10 +463,28 @@ index ab41825..88b9701 100644
  
  /// A memory creator. Can be used to provide a memory creator
 diff --git a/src/runtime/module.rs b/src/runtime/module.rs
-index ea39b5e..772ed5d 100644
+index ea39b5e..0d3bb4b 100644
 --- a/src/runtime/module.rs
 +++ b/src/runtime/module.rs
-@@ -1112,6 +1112,7 @@ impl Module {
+@@ -173,6 +173,9 @@ struct ModuleInner {
+ 
+     /// The checksum of the source binary from which this module was compiled.
+     checksum: WasmChecksum,
++
++    /// submilli: whether trap PC redirects were registered for this module's text.
++    has_trap_redirects: core::sync::atomic::AtomicBool,
+ }
+ 
+ impl fmt::Debug for Module {
+@@ -571,6 +574,7 @@ impl Module {
+                 serializable,
+                 offsets,
+                 checksum,
++                has_trap_redirects: core::sync::atomic::AtomicBool::new(false),
+             })?,
+         })
+     }
+@@ -1112,6 +1116,7 @@ impl Module {
          self.env_module().defined_func_indices().map(move |idx| {
              let key = FuncKey::DefinedWasmFunction(module_index, idx);
              let loc = module.func_loc(key);
@@ -487,7 +492,7 @@ index ea39b5e..772ed5d 100644
              let idx = module.module().func_index(idx);
              ModuleFunction {
                  module: module_index,
-@@ -1119,10 +1120,21 @@ impl Module {
+@@ -1119,10 +1124,53 @@ impl Module {
                  name: module.func_name(idx).map(|n| n.to_string()),
                  offset: loc.start as usize,
                  len: loc.length as usize,
@@ -506,10 +511,42 @@ index ea39b5e..772ed5d 100644
 +        crate::FrameInfo::new(self.clone(), text_offset)
 +    }
 +
++    /// submilli: registers sorted `(from_offset, to_offset)` byte-offset pairs
++    /// within [`Module::text`] so memory faults at `from_offset` redirect PC to
++    /// `to_offset` without unwinding. Idempotent; unregistered on module drop.
++    pub fn register_trap_redirects(&self, pairs: alloc::vec::Vec<(u32, u32)>) -> bool {
++        let len = self.text().len();
++        if pairs.is_empty()
++            || !pairs.windows(2).all(|w| w[0].0 < w[1].0)
++            || !pairs.iter().all(|&(from, to)| (from as usize) < len && (to as usize) < len)
++        {
++            return false;
++        }
++        if !self
++            .inner
++            .has_trap_redirects
++            .swap(true, core::sync::atomic::Ordering::AcqRel)
++        {
++            let range = self.inner.code.text_range();
++            crate::vm::register_trap_redirects(
++                range.start.raw()..range.end.raw(),
++                pairs.into_boxed_slice(),
++            );
++        }
++        true
++    }
++
++    /// submilli: whether this module registered trap PC redirects.
++    pub fn has_trap_redirects(&self) -> bool {
++        self.inner
++            .has_trap_redirects
++            .load(core::sync::atomic::Ordering::Acquire)
++    }
++
      pub(crate) fn id(&self) -> CompiledModuleId {
          self.inner.module.unique_id()
      }
-@@ -1231,6 +1243,10 @@ pub struct ModuleFunction {
+@@ -1231,10 +1279,23 @@ pub struct ModuleFunction {
      pub offset: usize,
      /// The byte length of this function in the text section.
      pub len: usize,
@@ -520,8 +557,87 @@ index ea39b5e..772ed5d 100644
  }
  
  impl Drop for ModuleInner {
+     fn drop(&mut self) {
++        if self
++            .has_trap_redirects
++            .load(core::sync::atomic::Ordering::Acquire)
++        {
++            let range = self.code.text_range();
++            crate::vm::unregister_trap_redirects(
++                range.start.raw()..range.end.raw(),
++            );
++        }
+         // When a `Module` is being dropped that means that it's no longer
+         // present in any `Store` and it's additionally not longer held by any
+         // embedder. Take this opportunity to purge any lingering instantiations
+diff --git a/src/runtime/store/async_.rs b/src/runtime/store/async_.rs
+index 09a98b2..650ecf4 100644
+--- a/src/runtime/store/async_.rs
++++ b/src/runtime/store/async_.rs
+@@ -131,6 +131,19 @@ impl<T> Store<T> {
+     pub fn epoch_deadline_async_yield_and_update(&mut self, delta: u64) {
+         self.inner.epoch_deadline_async_yield_and_update(delta);
+     }
++
++    /// Configures epoch-deadline expiration on a cooperative task fiber
++    /// (`Store::spawn_task_fiber`) to suspend the fiber with `ReleaseStore`
++    /// (returning `FiberStep::Suspended` from `step_task_fiber`) and advance
++    /// the store's epoch deadline by `delta`.
++    #[cfg(target_has_atomic = "64")]
++    pub fn epoch_deadline_release_task_fiber(&mut self, delta: u64)
++    where
++        T: 'static,
++    {
++        self.inner.set_async_required(crate::store::Asyncness::Yes);
++        self.inner.set_epoch_release_fiber_delta(delta);
++    }
+ }
+ 
+ impl<'a, T> StoreContextMut<'a, T> {
+diff --git a/src/runtime/store/data.rs b/src/runtime/store/data.rs
+index 3ed9501..e5a86a7 100644
+--- a/src/runtime/store/data.rs
++++ b/src/runtime/store/data.rs
+@@ -36,6 +36,13 @@ impl StoreData {
+     }
+ 
+     pub fn run_manual_drop_routines<T>(store: StoreContextMut<T>) {
++        #[cfg(feature = "async")]
++        {
++            let fibers = core::mem::take(&mut store.0.core_fibers);
++            for (_id, mut fiber) in fibers {
++                fiber.dispose(store.0);
++            }
++        }
+         #[cfg(feature = "component-model")]
+         crate::component::ComponentStoreData::run_manual_drop_routines(store);
+         #[cfg(not(feature = "component-model"))]
+diff --git a/src/runtime/store/gc.rs b/src/runtime/store/gc.rs
+index 568825a..8042868 100644
+--- a/src/runtime/store/gc.rs
++++ b/src/runtime/store/gc.rs
+@@ -753,6 +753,19 @@ impl StoreOpaque {
+             core::ops::ControlFlow::Continue(())
+         });
+ 
++        #[cfg(feature = "async")]
++        if !self.core_fibers.is_empty() {
++            let unwind = self.unwinder();
++            let StoreOpaque {
++                modules,
++                core_fibers,
++                ..
++            } = self;
++            for fiber in core_fibers.values_mut() {
++                fiber.trace_gc_roots(modules, unwind, gc_roots_list);
++            }
++        }
++
+         #[cfg(feature = "component-model-async")]
+         if self.concurrency_support() {
+             let unwind = self.unwinder();
 diff --git a/src/runtime/store.rs b/src/runtime/store.rs
-index 1904167..b0a2144 100644
+index 1904167..2609fc5 100644
 --- a/src/runtime/store.rs
 +++ b/src/runtime/store.rs
 @@ -244,6 +244,8 @@ pub struct StoreInner<T: 'static> {
@@ -533,7 +649,7 @@ index 1904167..b0a2144 100644
  
      /// The user's `T` data.
      ///
-@@ -510,6 +512,12 @@ pub struct StoreOpaque {
+@@ -510,6 +512,14 @@ pub struct StoreOpaque {
      table_limit: usize,
      #[cfg(feature = "async")]
      async_state: fiber::AsyncState,
@@ -542,11 +658,13 @@ index 1904167..b0a2144 100644
 +    #[cfg(feature = "async")]
 +    pub(crate) core_fibers: alloc::collections::BTreeMap<u64, fiber::StoreFiber<'static>>,
 +    pub(crate) signal_poll_requested: bool,
++    #[cfg(target_has_atomic = "64")]
++    pub(crate) epoch_deadline_hook: Option<Box<dyn FnMut(u64) + Send + Sync>>,
 +    pub(crate) max_wasm_entry_depth: Option<usize>,
  
      // If fuel_yield_interval is enabled, then we store the remaining fuel (that isn't in
      // runtime_limits) here. The total amount of fuel is the runtime limits and reserve added
-@@ -769,6 +777,12 @@ impl<T> Store<T> {
+@@ -769,6 +779,14 @@ impl<T> Store<T> {
              table_limit: crate::DEFAULT_TABLE_LIMIT,
              #[cfg(feature = "async")]
              async_state: Default::default(),
@@ -555,11 +673,13 @@ index 1904167..b0a2144 100644
 +            #[cfg(feature = "async")]
 +            core_fibers: Default::default(),
 +            signal_poll_requested: false,
++            #[cfg(target_has_atomic = "64")]
++            epoch_deadline_hook: None,
 +            max_wasm_entry_depth: None,
              fuel_reserve: 0,
              fuel_yield_interval: None,
              store_data,
-@@ -789,6 +803,8 @@ impl<T> Store<T> {
+@@ -789,6 +807,8 @@ impl<T> Store<T> {
              call_hook: None,
              #[cfg(target_has_atomic = "64")]
              epoch_deadline_behavior: None,
@@ -568,7 +688,7 @@ index 1904167..b0a2144 100644
              data_no_provenance: ManuallyDrop::new(data),
              #[cfg(feature = "debug")]
              debug_handler: None,
-@@ -864,6 +880,100 @@ impl<T> Store<T> {
+@@ -864,6 +884,100 @@ impl<T> Store<T> {
          self.inner.flush_fiber_stack();
      }
  
@@ -669,7 +789,27 @@ index 1904167..b0a2144 100644
      /// Consumes this [`Store`], destroying it, and returns the underlying data.
      pub fn into_data(mut self) -> T {
          self.run_manual_drop_routines();
-@@ -1365,6 +1475,19 @@ impl<'a, T> StoreContextMut<'a, T> {
+@@ -1108,6 +1222,19 @@ impl<T> Store<T> {
+         self.inner.set_epoch_deadline(ticks_beyond_current);
+     }
+ 
++    /// submilli: returns the current absolute epoch deadline stored on this store.
++    #[cfg(target_has_atomic = "64")]
++    pub fn epoch_deadline(&mut self) -> u64 {
++        self.inner.inner.get_epoch_deadline()
++    }
++
++    /// submilli: registers a hook invoked with the new absolute epoch deadline
++    /// whenever the engine updates the deadline inside `new_epoch`.
++    #[cfg(target_has_atomic = "64")]
++    pub fn set_epoch_deadline_hook(&mut self, hook: impl FnMut(u64) + Send + Sync + 'static) {
++        self.inner.inner.epoch_deadline_hook = Some(Box::new(hook));
++    }
++
+     /// Configures epoch-deadline expiration to trap.
+     ///
+     /// When epoch-interruption-instrumented code is executed on this
+@@ -1365,6 +1492,19 @@ impl<'a, T> StoreContextMut<'a, T> {
          self.0.epoch_deadline_trap();
      }
  
@@ -689,10 +829,18 @@ index 1904167..b0a2144 100644
      /// Tests whether there is a pending exception.
      ///
      /// See [`Store::has_pending_exception`] for more details.
-@@ -2294,6 +2417,14 @@ at https://bytecodealliance.org/security.
+@@ -2294,6 +2434,22 @@ at https://bytecodealliance.org/security.
          *self.vm_store_context.epoch_deadline.get_mut()
      }
  
++    #[cfg(target_has_atomic = "64")]
++    pub(crate) fn notify_epoch_deadline_updated(&mut self) {
++        let deadline = self.get_epoch_deadline();
++        if let Some(hook) = self.epoch_deadline_hook.as_mut() {
++            hook(deadline);
++        }
++    }
++
 +    pub(crate) fn take_signal_poll_requested(&mut self) -> bool {
 +        mem::replace(&mut self.signal_poll_requested, false)
 +    }
@@ -704,7 +852,7 @@ index 1904167..b0a2144 100644
      #[inline]
      pub(crate) fn validate_sync_call(&mut self) -> Result<()> {
          #[cfg(feature = "async")]
-@@ -2410,6 +2541,16 @@ unsafe impl<T> VMStore for StoreInner<T> {
+@@ -2410,6 +2566,16 @@ unsafe impl<T> VMStore for StoreInner<T> {
  
      #[cfg(target_has_atomic = "64")]
      fn new_epoch_updated_deadline(&mut self) -> Result<UpdateDeadline> {
@@ -721,7 +869,7 @@ index 1904167..b0a2144 100644
          // Temporarily take the configured behavior to avoid mutably borrowing
          // multiple times.
          let mut behavior = self.epoch_deadline_behavior.take();
-@@ -2443,6 +2584,10 @@ impl<T> StoreInner<T> {
+@@ -2443,6 +2609,10 @@ impl<T> StoreInner<T> {
      #[cfg(target_has_atomic = "64")]
      fn epoch_deadline_trap(&mut self) {
          self.epoch_deadline_behavior = None;
@@ -732,7 +880,7 @@ index 1904167..b0a2144 100644
      }
  
      #[cfg(target_has_atomic = "64")]
-@@ -2451,9 +2596,41 @@ impl<T> StoreInner<T> {
+@@ -2451,7 +2621,39 @@ impl<T> StoreInner<T> {
          callback: Box<dyn FnMut(StoreContextMut<T>) -> Result<UpdateDeadline> + Send + Sync>,
      ) {
          self.epoch_deadline_behavior = Some(callback);
@@ -746,7 +894,7 @@ index 1904167..b0a2144 100644
 +    pub(crate) fn set_epoch_release_fiber_delta(&mut self, delta: u64) {
 +        self.epoch_deadline_behavior = None;
 +        self.epoch_release_fiber_delta = Some(delta);
-+    }
+     }
 +
 +    #[cfg(target_has_atomic = "64")]
 +    pub(crate) fn request_signal_poll(&mut self) {
@@ -757,9 +905,9 @@ index 1904167..b0a2144 100644
 +    #[cfg(target_has_atomic = "64")]
 +    pub(crate) fn clear_signal_poll(&mut self) {
 +        self.inner.signal_poll_requested = false;
-     }
- }
- 
++    }
++}
++
 +/// Outcome of stepping a cooperative task fiber via [`Store::step_task_fiber`].
 +#[cfg(feature = "async")]
 +#[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -769,77 +917,9 @@ index 1904167..b0a2144 100644
 +    /// The fiber yielded via [`Caller::suspend_fiber`](crate::Caller::suspend_fiber)
 +    /// and released exclusive access to the `Store`.
 +    Suspended,
-+}
-+
- impl<T: Default> Default for Store<T> {
-     fn default() -> Store<T> {
-         Store::new(&Engine::default(), T::default())
-diff --git a/src/runtime/store/async_.rs b/src/runtime/store/async_.rs
-index 09a98b2..650ecf4 100644
---- a/src/runtime/store/async_.rs
-+++ b/src/runtime/store/async_.rs
-@@ -131,6 +131,19 @@ impl<T> Store<T> {
-     pub fn epoch_deadline_async_yield_and_update(&mut self, delta: u64) {
-         self.inner.epoch_deadline_async_yield_and_update(delta);
-     }
-+
-+    /// Configures epoch-deadline expiration on a cooperative task fiber
-+    /// (`Store::spawn_task_fiber`) to suspend the fiber with `ReleaseStore`
-+    /// (returning `FiberStep::Suspended` from `step_task_fiber`) and advance
-+    /// the store's epoch deadline by `delta`.
-+    #[cfg(target_has_atomic = "64")]
-+    pub fn epoch_deadline_release_task_fiber(&mut self, delta: u64)
-+    where
-+        T: 'static,
-+    {
-+        self.inner.set_async_required(crate::store::Asyncness::Yes);
-+        self.inner.set_epoch_release_fiber_delta(delta);
-+    }
  }
  
- impl<'a, T> StoreContextMut<'a, T> {
-diff --git a/src/runtime/store/data.rs b/src/runtime/store/data.rs
-index 3ed9501..e5a86a7 100644
---- a/src/runtime/store/data.rs
-+++ b/src/runtime/store/data.rs
-@@ -36,6 +36,13 @@ impl StoreData {
-     }
- 
-     pub fn run_manual_drop_routines<T>(store: StoreContextMut<T>) {
-+        #[cfg(feature = "async")]
-+        {
-+            let fibers = core::mem::take(&mut store.0.core_fibers);
-+            for (_id, mut fiber) in fibers {
-+                fiber.dispose(store.0);
-+            }
-+        }
-         #[cfg(feature = "component-model")]
-         crate::component::ComponentStoreData::run_manual_drop_routines(store);
-         #[cfg(not(feature = "component-model"))]
-diff --git a/src/runtime/store/gc.rs b/src/runtime/store/gc.rs
-index 568825a..8042868 100644
---- a/src/runtime/store/gc.rs
-+++ b/src/runtime/store/gc.rs
-@@ -753,6 +753,19 @@ impl StoreOpaque {
-             core::ops::ControlFlow::Continue(())
-         });
- 
-+        #[cfg(feature = "async")]
-+        if !self.core_fibers.is_empty() {
-+            let unwind = self.unwinder();
-+            let StoreOpaque {
-+                modules,
-+                core_fibers,
-+                ..
-+            } = self;
-+            for fiber in core_fibers.values_mut() {
-+                fiber.trace_gc_roots(modules, unwind, gc_roots_list);
-+            }
-+        }
-+
-         #[cfg(feature = "component-model-async")]
-         if self.concurrency_support() {
-             let unwind = self.unwinder();
+ impl<T: Default> Default for Store<T> {
 diff --git a/src/runtime/trampoline/memory.rs b/src/runtime/trampoline/memory.rs
 index 71c8883..662566e 100644
 --- a/src/runtime/trampoline/memory.rs
@@ -1113,7 +1193,7 @@ index 5be8d45..7001526 100644
      pub fn id(&self) -> InstanceId {
          self.id
 diff --git a/src/runtime/vm/libcalls.rs b/src/runtime/vm/libcalls.rs
-index b8d9f63..a9ede46 100644
+index b8d9f63..bdd139e 100644
 --- a/src/runtime/vm/libcalls.rs
 +++ b/src/runtime/vm/libcalls.rs
 @@ -357,27 +357,49 @@ fn passive_elem_segment_drop(
@@ -1181,7 +1261,7 @@ index b8d9f63..a9ede46 100644
  }
  
  // Implementation of `ref.func`.
-@@ -734,8 +757,18 @@ fn new_epoch(store: &mut dyn VMStore, _instance: InstanceId) -> Result<NextEpoch
+@@ -734,8 +757,19 @@ fn new_epoch(store: &mut dyn VMStore, _instance: InstanceId) -> Result<NextEpoch
  
          // Set a new deadline and return the new epoch deadline so
          // the Wasm code doesn't have to reload it.
@@ -1190,6 +1270,7 @@ index b8d9f63..a9ede46 100644
 +        // invoke `__submilli_signal_poll` once `new_epoch` returns to Wasm.
          store.set_epoch_deadline(delta);
 -        Ok(NextEpoch(store.get_epoch_deadline()))
++        store.notify_epoch_deadline_updated();
 +        let mut deadline = store.get_epoch_deadline() & !(1_u64 << 63);
 +        if store.take_signal_poll_requested() {
 +            deadline |= 1_u64 << 63;
@@ -1201,6 +1282,38 @@ index b8d9f63..a9ede46 100644
      })?
  }
  
+diff --git a/src/runtime/vm/memory/shared_memory.rs b/src/runtime/vm/memory/shared_memory.rs
+index 9f0721b..f408602 100644
+--- a/src/runtime/vm/memory/shared_memory.rs
++++ b/src/runtime/vm/memory/shared_memory.rs
+@@ -202,6 +202,14 @@ impl SharedMemory {
+     pub(crate) fn wasm_accessible(&self) -> Range<usize> {
+         self.0.memory.read().unwrap().wasm_accessible()
+     }
++
++    pub(crate) fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {
++        self.0
++            .memory
++            .read()
++            .unwrap()
++            .is_accessible(offset, len, write)
++    }
+ }
+ 
+ thread_local! {
+diff --git a/src/runtime/vm/memory/shared_memory_disabled.rs b/src/runtime/vm/memory/shared_memory_disabled.rs
+index e9d470a..3deb956 100644
+--- a/src/runtime/vm/memory/shared_memory_disabled.rs
++++ b/src/runtime/vm/memory/shared_memory_disabled.rs
+@@ -64,4 +64,8 @@ impl SharedMemory {
+     pub(crate) fn wasm_accessible(&self) -> Range<usize> {
+         match *self {}
+     }
++
++    pub(crate) fn is_accessible(&self, _offset: usize, _len: usize, _write: bool) -> bool {
++        match *self {}
++    }
+ }
 diff --git a/src/runtime/vm/memory.rs b/src/runtime/vm/memory.rs
 index 0419a76..c3f50ea 100644
 --- a/src/runtime/vm/memory.rs
@@ -1266,40 +1379,8 @@ index 0419a76..c3f50ea 100644
      pub fn needs_init(&self) -> bool {
          match &self.memory_image {
              Some(image) => !image.has_image(),
-diff --git a/src/runtime/vm/memory/shared_memory.rs b/src/runtime/vm/memory/shared_memory.rs
-index 9f0721b..f408602 100644
---- a/src/runtime/vm/memory/shared_memory.rs
-+++ b/src/runtime/vm/memory/shared_memory.rs
-@@ -202,6 +202,14 @@ impl SharedMemory {
-     pub(crate) fn wasm_accessible(&self) -> Range<usize> {
-         self.0.memory.read().unwrap().wasm_accessible()
-     }
-+
-+    pub(crate) fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {
-+        self.0
-+            .memory
-+            .read()
-+            .unwrap()
-+            .is_accessible(offset, len, write)
-+    }
- }
- 
- thread_local! {
-diff --git a/src/runtime/vm/memory/shared_memory_disabled.rs b/src/runtime/vm/memory/shared_memory_disabled.rs
-index e9d470a..3deb956 100644
---- a/src/runtime/vm/memory/shared_memory_disabled.rs
-+++ b/src/runtime/vm/memory/shared_memory_disabled.rs
-@@ -64,4 +64,8 @@ impl SharedMemory {
-     pub(crate) fn wasm_accessible(&self) -> Range<usize> {
-         match *self {}
-     }
-+
-+    pub(crate) fn is_accessible(&self, _offset: usize, _len: usize, _write: bool) -> bool {
-+        match *self {}
-+    }
- }
 diff --git a/src/runtime/vm/sys/unix/machports.rs b/src/runtime/vm/sys/unix/machports.rs
-index df0092a..fcc52cc 100644
+index df0092a..5ac20c9 100644
 --- a/src/runtime/vm/sys/unix/machports.rs
 +++ b/src/runtime/vm/sys/unix/machports.rs
 @@ -43,7 +43,7 @@
@@ -1319,31 +1400,61 @@ index df0092a..fcc52cc 100644
  use std::io;
  use std::mem;
  use std::thread;
-@@ -325,7 +326,7 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+@@ -324,8 +325,11 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+                 state.__rip as *const u8,
                  state.__rbp as usize,
              );
++            let set_pc = |state: &mut ThreadState, pc: usize| {
++                state.__rip = pc as u64;
++            };
  
 -            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap| {
 +            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap, _regs_ptr: usize| {
                  // The x86_64 ABI requires a 16-byte stack alignment for
                  // functions, so typically we'll be 16-byte aligned. In this
                  // case we simulate a `call` instruction by decrementing the
-@@ -370,7 +371,13 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+@@ -369,8 +373,17 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+                 state.__pc as *const u8,
                  state.__fp as usize,
              );
- 
--            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap| {
++            let set_pc = |state: &mut ThreadState, pc: usize| {
++                state.__pc = pc as u64;
++            };
++
 +            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap, regs_ptr: usize| {
 +                // submilli: the stack pointer, LR, and captured CPU registers at
 +                // the trap (`Config::wasm_backtrace_frame_stack`).
 +                state.__x[5] = state.__sp;
 +                state.__x[6] = state.__lr;
 +                state.__x[7] = regs_ptr as u64;
-+
+ 
+-            let resume = |state: &mut ThreadState, pc: usize, fp: usize, fault1: usize, fault2: usize, trap: CompiledTrap| {
                  // Clobber LR with the faulting PC, so unwinding resumes at the
                  // faulting instruction. The previous value of LR has been saved
                  // by the callee (in Cranelift generated code), so no need to
-@@ -439,7 +446,41 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+@@ -423,6 +436,21 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+     // pointer value and if `MAP` changes happen after we read our entry that's
+     // ok since they won't invalidate our entry.
+     let (pc, fp) = get_pc_and_fp(&thread_state);
++    if faulting_addr.is_some() {
++        if let Some(target_pc) = crate::runtime::vm::traphandlers::lookup_trap_redirect(pc as usize)
++        {
++            set_pc(&mut thread_state, target_pc);
++            let kret = unsafe {
++                thread_set_state(
++                    origin_thread,
++                    thread_state_flavor,
++                    &mut thread_state as *mut ThreadState as *mut u32,
++                    thread_state_count,
++                )
++            };
++            return kret == KERN_SUCCESS;
++        }
++    }
+     let Some((code, text_offset)) = lookup_code(pc as usize) else {
+         return false;
+     };
+@@ -439,7 +467,41 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
          None => (0, 0),
          Some(addr) => (1, addr),
      };
@@ -1386,7 +1497,7 @@ index df0092a..fcc52cc 100644
      let kret = unsafe {
          thread_set_state(
              origin_thread,
-@@ -448,6 +489,10 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+@@ -448,6 +510,10 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
              thread_state_count,
          )
      };
@@ -1397,7 +1508,7 @@ index df0092a..fcc52cc 100644
      kret == KERN_SUCCESS
  }
  
-@@ -458,16 +503,37 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
+@@ -458,16 +524,37 @@ unsafe fn handle_exception(request: &mut ExceptionRequest) -> bool {
  /// a native backtrace once we've switched back to the thread itself. After
  /// the backtrace is captured we can do the usual resumption back to the source
  /// of the wasm code.
@@ -1438,7 +1549,7 @@ index df0092a..fcc52cc 100644
      });
      unsafe {
 diff --git a/src/runtime/vm/sys/unix/signals.rs b/src/runtime/vm/sys/unix/signals.rs
-index 4f80189..6211067 100644
+index 4f80189..603bba5 100644
 --- a/src/runtime/vm/sys/unix/signals.rs
 +++ b/src/runtime/vm/sys/unix/signals.rs
 @@ -1,7 +1,7 @@
@@ -1461,17 +1572,24 @@ index 4f80189..6211067 100644
          f(&raw mut PREV_SIGBUS, libc::SIGBUS);
      }
  
-@@ -160,7 +162,8 @@ unsafe extern "C" fn trap_handler(
+@@ -160,7 +162,15 @@ unsafe extern "C" fn trap_handler(
              _ => None,
          };
          let regs = unsafe { get_trap_registers(context, signum) };
 -        let test = info.test_if_trap(regs, faulting_addr, |handler| {
++        if faulting_addr.is_some() {
++            if let Some(target_pc) = crate::runtime::vm::traphandlers::lookup_trap_redirect(regs.pc)
++            {
++                unsafe { store_pc_in_ucontext(context, target_pc) };
++                return true;
++            }
++        }
 +        let stack = unsafe { get_trap_stack(context) };
 +        let test = info.test_if_trap_on_stack(regs, stack, faulting_addr, |handler| {
              handler(signum, siginfo, context)
          });
  
-@@ -343,6 +346,98 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
+@@ -343,6 +353,98 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
      }
  }
  
@@ -1570,195 +1688,64 @@ index 4f80189..6211067 100644
  /// Updates the siginfo context stored in `cx` to resume to `handler` up on
  /// resumption while returning from the signal handler.
  unsafe fn store_handler_in_ucontext(cx: *mut libc::c_void, handler: &Handler) {
-diff --git a/src/runtime/vm/traphandlers.rs b/src/runtime/vm/traphandlers.rs
-index 7ea34b1..ba573b5 100644
---- a/src/runtime/vm/traphandlers.rs
-+++ b/src/runtime/vm/traphandlers.rs
-@@ -51,6 +51,16 @@ pub(crate) struct TrapRegisters {
-     pub fp: usize,
+@@ -431,6 +533,57 @@ unsafe fn store_handler_in_ucontext(cx: *mut libc::c_void, handler: &Handler) {
+     }
  }
  
-+/// submilli: the stack pointer, link register, and (on arm64) host CPU
-+/// registers at a trap, where the trap handler reads them
-+/// (`Config::wasm_backtrace_frame_stack`).
-+#[derive(Clone, Copy, Debug)]
-+pub(crate) struct TrapStack {
-+    pub sp: usize,
-+    pub link: Option<usize>,
-+    pub regs: Option<crate::Arm64TrapRegs>,
++/// submilli: redirects only the faulting instruction pointer in `cx` to
++/// `target_pc`, preserving every other register, flag, and stack frame.
++unsafe fn store_pc_in_ucontext(cx: *mut libc::c_void, target_pc: usize) {
++    cfg_select! {
++        all(any(target_os = "linux", target_os = "android", target_os = "illumos"), target_arch = "x86_64") => {
++            let cx = unsafe { cx.cast::<libc::ucontext_t>().as_mut().unwrap() };
++            cx.uc_mcontext.gregs[libc::REG_RIP as usize] = target_pc as _;
++        }
++        all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64") => {
++            let cx = unsafe { cx.cast::<libc::ucontext_t>().as_mut().unwrap() };
++            cx.uc_mcontext.pc = target_pc as _;
++        }
++        all(target_os = "linux", target_arch = "s390x") => {
++            let cx = unsafe { cx.cast::<libc::ucontext_t>().as_mut().unwrap() };
++            cx.uc_mcontext.psw.addr = target_pc as _;
++        }
++        all(target_vendor = "apple", target_arch = "x86_64") => {
++            unsafe {
++                let cx = cx.cast::<libc::ucontext_t>().as_mut().unwrap();
++                cx.uc_mcontext.as_mut().unwrap().__ss.__rip = target_pc as _;
++            }
++        }
++        all(target_vendor = "apple", target_arch = "aarch64") => {
++            unsafe {
++                let cx = cx.cast::<libc::ucontext_t>().as_mut().unwrap();
++                cx.uc_mcontext.as_mut().unwrap().__ss.__pc = target_pc as _;
++            }
++        }
++        all(target_os = "freebsd", target_arch = "x86_64") => {
++            let cx = unsafe { cx.cast::<libc::ucontext_t>().as_mut().unwrap() };
++            cx.uc_mcontext.mc_rip = target_pc as _;
++        }
++        all(target_os = "freebsd", target_arch = "aarch64") => {
++            let cx = unsafe { cx.cast::<libc::ucontext_t>().as_mut().unwrap() };
++            cx.uc_mcontext.mc_gpregs.gp_elr = target_pc as _;
++        }
++        all(target_os = "openbsd", target_arch = "x86_64") => {
++            let cx = unsafe { cx.cast::<libc::ucontext_t>().as_mut().unwrap() };
++            cx.sc_rip = target_pc as _;
++        }
++        all(target_os = "linux", target_arch = "riscv64") => {
++            let cx = unsafe { cx.cast::<libc::ucontext_t>().as_mut().unwrap() };
++            cx.uc_mcontext.__gregs[libc::REG_PC] = target_pc as _;
++        }
++        _ => {
++            compile_error!("unsupported platform");
++            panic!();
++        }
++    }
 +}
 +
- /// Return value from `test_if_trap`.
- pub(crate) enum TrapTest {
-     /// Not a wasm trap, need to delegate to whatever process handler is next.
-@@ -515,6 +525,8 @@ mod call_thread_state {
-         #[cfg(all(has_native_signals))]
-         pub(super) signal_handler: Option<*const SignalHandler>,
-         pub(super) capture_backtrace: bool,
-+        /// submilli: `Config::wasm_backtrace_frame_stack`.
-+        pub(super) frame_stack: usize,
-         #[cfg(feature = "coredump")]
-         pub(super) capture_coredump: bool,
- 
-@@ -554,6 +566,7 @@ mod call_thread_state {
-                 #[cfg(all(has_native_signals))]
-                 signal_handler: store.signal_handler(),
-                 capture_backtrace: store.engine().config().wasm_backtrace_max_frames.is_some(),
-+                frame_stack: store.engine().config().wasm_backtrace_frame_stack,
-                 #[cfg(feature = "coredump")]
-                 capture_coredump: store.engine().config().coredump_on_trap,
-                 vm_store_context: Cell::new(store.vm_store_context_ptr()),
-@@ -889,7 +902,8 @@ impl CallThreadState {
-                 // If doesn't yet already have a backtrace, and one's not been
-                 // captured yet, then assign one now.
-                 if !has_backtrace {
--                    trap.backtrace = self.capture_backtrace(store.vm_store_context_mut(), None);
-+                    trap.backtrace =
-+                        self.capture_backtrace(store.vm_store_context_mut(), None, None);
-                     trap.coredumpstack = self.capture_coredump(store.vm_store_context_mut(), None);
-                 }
-             }
-@@ -937,12 +951,22 @@ impl CallThreadState {
-         &self,
-         limits: *const VMStoreContext,
-         trap_pc_and_fp: Option<(usize, usize)>,
-+        trap_stack: Option<TrapStack>,
-     ) -> Option<Backtrace> {
-         if !self.capture_backtrace {
-             return None;
-         }
- 
--        Some(unsafe { Backtrace::new_with_trap_state(limits, self.unwinder, self, trap_pc_and_fp) })
-+        Some(unsafe {
-+            Backtrace::new_with_trap_state(
-+                limits,
-+                self.unwinder,
-+                self,
-+                trap_pc_and_fp,
-+                trap_stack,
-+                self.frame_stack,
-+            )
-+        })
-     }
- 
-     pub(crate) fn iter<'a>(&'a self) -> impl Iterator<Item = &'a Self> + 'a {
-@@ -973,11 +997,24 @@ impl CallThreadState {
-     ///   this signal, nothing else to do.
-     /// * `TrapTest::Trap` - this is a wasm trap an the stack needs to be
-     ///   unwound now.
-+    #[allow(dead_code, reason = "submilli: for the handlers that read no trap stack")]
-     pub(crate) fn test_if_trap(
-         &self,
-         regs: TrapRegisters,
-         faulting_addr: Option<usize>,
-         call_handler: impl FnOnce(&SignalHandler) -> bool,
-+    ) -> TrapTest {
-+        self.test_if_trap_on_stack(regs, None, faulting_addr, call_handler)
-+    }
-+
-+    /// submilli: [`Self::test_if_trap`], with the stack pointer and link
-+    /// register at the trap when the handler has them.
-+    pub(crate) fn test_if_trap_on_stack(
-+        &self,
-+        regs: TrapRegisters,
-+        stack: Option<TrapStack>,
-+        faulting_addr: Option<usize>,
-+        call_handler: impl FnOnce(&SignalHandler) -> bool,
-     ) -> TrapTest {
-         // First up see if any instance registered has a custom trap handler,
-         // in which case run them all. If anything handles the trap then we
-@@ -1005,14 +1042,27 @@ impl CallThreadState {
- 
-         // If all that passed then this is indeed a wasm trap, so return the
-         // `Handler` setup in the original wasm frame.
--        self.set_jit_trap(regs, faulting_addr, trap);
-+        self.set_jit_trap_on_stack(regs, stack, faulting_addr, trap);
-         let entry_handler = self.entry_trap_handler();
-         TrapTest::Trap(entry_handler)
-     }
- 
-+    #[allow(dead_code, reason = "submilli: for the handlers that read no trap stack")]
-     pub(crate) fn set_jit_trap(
-+        &self,
-+        regs: TrapRegisters,
-+        faulting_addr: Option<usize>,
-+        trap: wasmtime_environ::CompiledTrap,
-+    ) {
-+        self.set_jit_trap_on_stack(regs, None, faulting_addr, trap);
-+    }
-+
-+    /// submilli: [`Self::set_jit_trap`], with the stack pointer and link
-+    /// register at the trap when the handler has them.
-+    pub(crate) fn set_jit_trap_on_stack(
-         &self,
-         TrapRegisters { pc, fp, .. }: TrapRegisters,
-+        stack: Option<TrapStack>,
-         faulting_addr: Option<usize>,
-         trap: wasmtime_environ::CompiledTrap,
-     ) {
-@@ -1022,8 +1072,11 @@ impl CallThreadState {
-             trap,
-         });
-         if let UnwindReason::Trap(Ok(trap)) = &mut unwind {
--            trap.backtrace =
--                self.capture_backtrace(self.vm_store_context.get().as_ptr(), Some((pc, fp)));
-+            trap.backtrace = self.capture_backtrace(
-+                self.vm_store_context.get().as_ptr(),
-+                Some((pc, fp)),
-+                stack,
-+            );
-             trap.coredumpstack =
-                 self.capture_coredump(self.vm_store_context.get().as_ptr(), Some((pc, fp)));
-         }
-@@ -1119,9 +1172,9 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
- /// thread's current list pointed to by TLS is youngest-to-oldest links, while a
- /// suspended fiber stores oldest-to-youngest links.
- pub(crate) mod tls {
--    #[cfg(all(feature = "component-model-async", feature = "gc"))]
-+    #[cfg(all(feature = "async", feature = "gc"))]
-     use crate::module::ModuleRegistry;
--    #[cfg(all(feature = "component-model-async", feature = "gc"))]
-+    #[cfg(all(feature = "async", feature = "gc"))]
-     use crate::store::StoreOpaque;
- 
-     use super::CallThreadState;
-@@ -1200,7 +1253,26 @@ pub(crate) mod tls {
-     }
- 
-     pub use raw::initialize as tls_eager_initialize;
--    #[cfg(all(feature = "component-model-async", feature = "gc"))]
-+
-+    /// Counts active host-to-Wasm `CallThreadState` frames on the current
-+    /// thread/fiber belonging to `vm_store_context`.
-+    pub fn count_activations(
-+        vm_store_context: core::ptr::NonNull<crate::vm::VMStoreContext>,
-+    ) -> usize {
-+        let mut count = 0;
-+        let mut cur = raw::get();
-+        while !cur.is_null() {
-+            // SAFETY: `cur` points to a live stack-allocated `CallThreadState`
-+            // on the active thread/fiber linked list.
-+            let state = unsafe { &*cur };
-+            if state.vm_store_context.get() == vm_store_context {
-+                count += 1;
-+            }
-+            cur = state.prev();
-+        }
-+        count
-+    }
-+    #[cfg(all(feature = "async", feature = "gc"))]
-     use wasmtime_unwinder::Unwind;
- 
-     /// Opaque state used to persist the state of the `CallThreadState`
-@@ -1308,7 +1380,7 @@ pub(crate) mod tls {
-             assert!(!range.contains(&p));
-         }
- 
--        #[cfg(all(feature = "component-model-async", feature = "gc"))]
-+        #[cfg(all(feature = "async", feature = "gc"))]
-         pub(crate) fn trace_gc_roots(
-             &mut self,
-             modules: &ModuleRegistry,
+ /// A function for registering a custom alternate signal stack (sigaltstack).
+ ///
+ /// Rust's libstd installs an alternate stack with size `SIGSTKSZ`, which is not
 diff --git a/src/runtime/vm/traphandlers/backtrace.rs b/src/runtime/vm/traphandlers/backtrace.rs
 index d2d530e..8e7c0f8 100644
 --- a/src/runtime/vm/traphandlers/backtrace.rs
@@ -1881,3 +1868,258 @@ index d2d530e..8e7c0f8 100644
      }
  
      /// Walk the current Wasm stack, calling `f` for each frame we walk.
+diff --git a/src/runtime/vm/traphandlers.rs b/src/runtime/vm/traphandlers.rs
+index 7ea34b1..f1f8fd8 100644
+--- a/src/runtime/vm/traphandlers.rs
++++ b/src/runtime/vm/traphandlers.rs
+@@ -51,6 +51,16 @@ pub(crate) struct TrapRegisters {
+     pub fp: usize,
+ }
+ 
++/// submilli: the stack pointer, link register, and (on arm64) host CPU
++/// registers at a trap, where the trap handler reads them
++/// (`Config::wasm_backtrace_frame_stack`).
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct TrapStack {
++    pub sp: usize,
++    pub link: Option<usize>,
++    pub regs: Option<crate::Arm64TrapRegs>,
++}
++
+ /// Return value from `test_if_trap`.
+ pub(crate) enum TrapTest {
+     /// Not a wasm trap, need to delegate to whatever process handler is next.
+@@ -62,6 +72,52 @@ pub(crate) enum TrapTest {
+     Trap(Handler),
+ }
+ 
++/// submilli: per-module sorted `(from_offset, to_offset)` PC redirect tables
++/// keyed by inclusive text end address, used by fault-based safepoint polls.
++static TRAP_REDIRECTS_INIT: core::sync::atomic::AtomicBool =
++    core::sync::atomic::AtomicBool::new(false);
++static TRAP_REDIRECTS: crate::sync::OnceLock<
++    crate::sync::RwLock<
++        alloc::collections::BTreeMap<usize, (usize, alloc::boxed::Box<[(u32, u32)]>)>,
++    >,
++> = crate::sync::OnceLock::new();
++
++pub(crate) fn register_trap_redirects(
++    range: core::ops::Range<usize>,
++    pairs: alloc::boxed::Box<[(u32, u32)]>,
++) {
++    if range.is_empty() || pairs.is_empty() {
++        return;
++    }
++    let start = range.start;
++    let end = range.end - 1;
++    let map = TRAP_REDIRECTS.get_or_init(Default::default);
++    map.write().insert(end, (start, pairs));
++    TRAP_REDIRECTS_INIT.store(true, core::sync::atomic::Ordering::Release);
++}
++
++pub(crate) fn unregister_trap_redirects(range: core::ops::Range<usize>) {
++    if range.is_empty() || !TRAP_REDIRECTS_INIT.load(core::sync::atomic::Ordering::Acquire) {
++        return;
++    }
++    let end = range.end - 1;
++    let map = TRAP_REDIRECTS.get_or_init(Default::default);
++    map.write().remove(&end);
++}
++
++#[cfg(has_native_signals)]
++pub(crate) fn lookup_trap_redirect(pc: usize) -> Option<usize> {
++    if !TRAP_REDIRECTS_INIT.load(core::sync::atomic::Ordering::Acquire) {
++        return None;
++    }
++    let map = TRAP_REDIRECTS.get_or_init(Default::default).read();
++    let (_end, (start, pairs)) = map.range(pc..).next()?;
++    let offset = u32::try_from(pc.checked_sub(*start)?).ok()?;
++    let idx = pairs.binary_search_by_key(&offset, |&(from, _)| from).ok()?;
++    let target = pairs[idx].1 as usize;
++    start.checked_add(target)
++}
++
+ fn lazy_per_thread_init() {
+     traphandlers::lazy_per_thread_init();
+ }
+@@ -515,6 +571,8 @@ mod call_thread_state {
+         #[cfg(all(has_native_signals))]
+         pub(super) signal_handler: Option<*const SignalHandler>,
+         pub(super) capture_backtrace: bool,
++        /// submilli: `Config::wasm_backtrace_frame_stack`.
++        pub(super) frame_stack: usize,
+         #[cfg(feature = "coredump")]
+         pub(super) capture_coredump: bool,
+ 
+@@ -554,6 +612,7 @@ mod call_thread_state {
+                 #[cfg(all(has_native_signals))]
+                 signal_handler: store.signal_handler(),
+                 capture_backtrace: store.engine().config().wasm_backtrace_max_frames.is_some(),
++                frame_stack: store.engine().config().wasm_backtrace_frame_stack,
+                 #[cfg(feature = "coredump")]
+                 capture_coredump: store.engine().config().coredump_on_trap,
+                 vm_store_context: Cell::new(store.vm_store_context_ptr()),
+@@ -889,7 +948,8 @@ impl CallThreadState {
+                 // If doesn't yet already have a backtrace, and one's not been
+                 // captured yet, then assign one now.
+                 if !has_backtrace {
+-                    trap.backtrace = self.capture_backtrace(store.vm_store_context_mut(), None);
++                    trap.backtrace =
++                        self.capture_backtrace(store.vm_store_context_mut(), None, None);
+                     trap.coredumpstack = self.capture_coredump(store.vm_store_context_mut(), None);
+                 }
+             }
+@@ -937,12 +997,22 @@ impl CallThreadState {
+         &self,
+         limits: *const VMStoreContext,
+         trap_pc_and_fp: Option<(usize, usize)>,
++        trap_stack: Option<TrapStack>,
+     ) -> Option<Backtrace> {
+         if !self.capture_backtrace {
+             return None;
+         }
+ 
+-        Some(unsafe { Backtrace::new_with_trap_state(limits, self.unwinder, self, trap_pc_and_fp) })
++        Some(unsafe {
++            Backtrace::new_with_trap_state(
++                limits,
++                self.unwinder,
++                self,
++                trap_pc_and_fp,
++                trap_stack,
++                self.frame_stack,
++            )
++        })
+     }
+ 
+     pub(crate) fn iter<'a>(&'a self) -> impl Iterator<Item = &'a Self> + 'a {
+@@ -973,11 +1043,24 @@ impl CallThreadState {
+     ///   this signal, nothing else to do.
+     /// * `TrapTest::Trap` - this is a wasm trap an the stack needs to be
+     ///   unwound now.
++    #[allow(dead_code, reason = "submilli: for the handlers that read no trap stack")]
+     pub(crate) fn test_if_trap(
+         &self,
+         regs: TrapRegisters,
+         faulting_addr: Option<usize>,
+         call_handler: impl FnOnce(&SignalHandler) -> bool,
++    ) -> TrapTest {
++        self.test_if_trap_on_stack(regs, None, faulting_addr, call_handler)
++    }
++
++    /// submilli: [`Self::test_if_trap`], with the stack pointer and link
++    /// register at the trap when the handler has them.
++    pub(crate) fn test_if_trap_on_stack(
++        &self,
++        regs: TrapRegisters,
++        stack: Option<TrapStack>,
++        faulting_addr: Option<usize>,
++        call_handler: impl FnOnce(&SignalHandler) -> bool,
+     ) -> TrapTest {
+         // First up see if any instance registered has a custom trap handler,
+         // in which case run them all. If anything handles the trap then we
+@@ -1005,14 +1088,27 @@ impl CallThreadState {
+ 
+         // If all that passed then this is indeed a wasm trap, so return the
+         // `Handler` setup in the original wasm frame.
+-        self.set_jit_trap(regs, faulting_addr, trap);
++        self.set_jit_trap_on_stack(regs, stack, faulting_addr, trap);
+         let entry_handler = self.entry_trap_handler();
+         TrapTest::Trap(entry_handler)
+     }
+ 
++    #[allow(dead_code, reason = "submilli: for the handlers that read no trap stack")]
+     pub(crate) fn set_jit_trap(
++        &self,
++        regs: TrapRegisters,
++        faulting_addr: Option<usize>,
++        trap: wasmtime_environ::CompiledTrap,
++    ) {
++        self.set_jit_trap_on_stack(regs, None, faulting_addr, trap);
++    }
++
++    /// submilli: [`Self::set_jit_trap`], with the stack pointer and link
++    /// register at the trap when the handler has them.
++    pub(crate) fn set_jit_trap_on_stack(
+         &self,
+         TrapRegisters { pc, fp, .. }: TrapRegisters,
++        stack: Option<TrapStack>,
+         faulting_addr: Option<usize>,
+         trap: wasmtime_environ::CompiledTrap,
+     ) {
+@@ -1022,8 +1118,11 @@ impl CallThreadState {
+             trap,
+         });
+         if let UnwindReason::Trap(Ok(trap)) = &mut unwind {
+-            trap.backtrace =
+-                self.capture_backtrace(self.vm_store_context.get().as_ptr(), Some((pc, fp)));
++            trap.backtrace = self.capture_backtrace(
++                self.vm_store_context.get().as_ptr(),
++                Some((pc, fp)),
++                stack,
++            );
+             trap.coredumpstack =
+                 self.capture_coredump(self.vm_store_context.get().as_ptr(), Some((pc, fp)));
+         }
+@@ -1119,9 +1218,9 @@ fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
+ /// thread's current list pointed to by TLS is youngest-to-oldest links, while a
+ /// suspended fiber stores oldest-to-youngest links.
+ pub(crate) mod tls {
+-    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++    #[cfg(all(feature = "async", feature = "gc"))]
+     use crate::module::ModuleRegistry;
+-    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++    #[cfg(all(feature = "async", feature = "gc"))]
+     use crate::store::StoreOpaque;
+ 
+     use super::CallThreadState;
+@@ -1200,7 +1299,26 @@ pub(crate) mod tls {
+     }
+ 
+     pub use raw::initialize as tls_eager_initialize;
+-    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++
++    /// Counts active host-to-Wasm `CallThreadState` frames on the current
++    /// thread/fiber belonging to `vm_store_context`.
++    pub fn count_activations(
++        vm_store_context: core::ptr::NonNull<crate::vm::VMStoreContext>,
++    ) -> usize {
++        let mut count = 0;
++        let mut cur = raw::get();
++        while !cur.is_null() {
++            // SAFETY: `cur` points to a live stack-allocated `CallThreadState`
++            // on the active thread/fiber linked list.
++            let state = unsafe { &*cur };
++            if state.vm_store_context.get() == vm_store_context {
++                count += 1;
++            }
++            cur = state.prev();
++        }
++        count
++    }
++    #[cfg(all(feature = "async", feature = "gc"))]
+     use wasmtime_unwinder::Unwind;
+ 
+     /// Opaque state used to persist the state of the `CallThreadState`
+@@ -1308,7 +1426,7 @@ pub(crate) mod tls {
+             assert!(!range.contains(&p));
+         }
+ 
+-        #[cfg(all(feature = "component-model-async", feature = "gc"))]
++        #[cfg(all(feature = "async", feature = "gc"))]
+         pub(crate) fn trace_gc_roots(
+             &mut self,
+             modules: &ModuleRegistry,
+diff --git a/src/runtime.rs b/src/runtime.rs
+index 883f10a..76c1d86 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -104,6 +104,8 @@ pub use module::{Module, ModuleExport, ModuleFunction};
+ pub use resources::*;
+ #[cfg(all(feature = "async", feature = "call-hook"))]
+ pub use store::CallHookHandler;
++#[cfg(feature = "async")]
++pub use store::FiberStep;
+ pub use store::{
+     AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, UpdateDeadline,
+ };

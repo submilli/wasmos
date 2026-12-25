@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 use wasmos_aarch64_aot::Options;
+use wasmos_aarch64_aot::native::{Callee, Role, meta};
 use wasmos_abi::TargetHeader;
 use wasmtime::{CodeBuilder, Engine, Module};
 
@@ -131,7 +132,47 @@ pub(crate) fn compile(engine: &Engine, elf: &[u8], what: ElfAs) -> VmResult<(Mod
         .compile_module_with_foreign_code(&*translation.code)
         .map_err(classify_compile_error)?;
     let info = A64NativeInfo::from_report(translation.native_report(), a64_host_reason());
+    register_safepoints(&module);
     Ok((module, info))
+}
+
+/// Registers any hardware safepoint PC redirects embedded in `module`'s native own-code body
+/// (`Callee::Code`, `docs/arch.md` §8.17). Idempotent and safe on both cold compiles and warm
+/// `.cwasm` disk-cache loads.
+pub(crate) fn register_safepoints(module: &Module) {
+    if module.has_trap_redirects() {
+        return;
+    }
+    let Some(code_func) = module
+        .functions()
+        .find(|f| f.name.as_deref().and_then(Role::named) == Some(Role::Callee(Callee::Code)))
+    else {
+        return;
+    };
+    let Some(end) = code_func.offset.checked_add(code_func.len) else {
+        return;
+    };
+    let Some(bytes) = module.text().get(code_func.offset..end) else {
+        return;
+    };
+    let Some(reg_map) = meta::decode(bytes) else {
+        return;
+    };
+    if reg_map.safepoints.is_empty() {
+        return;
+    }
+    let Ok(base) = u32::try_from(code_func.offset) else {
+        return;
+    };
+    let Some(pairs) = reg_map
+        .safepoints
+        .iter()
+        .map(|&(site, stub)| Some((base.checked_add(site)?, base.checked_add(stub)?)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    let _ = module.register_trap_redirects(pairs);
 }
 
 /// Computes the [`A64NativeInfo`] for `elf` without invoking Wasmtime (used on a warm disk-cache

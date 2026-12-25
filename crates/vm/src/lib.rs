@@ -58,6 +58,7 @@ pub(crate) mod process_vm;
 pub mod run_queue;
 pub(crate) mod aarch64_tier;
 pub(crate) mod tier;
+pub(crate) mod safepoint;
 mod store_limits;
 pub(crate) mod scheduler;
 pub(crate) mod session;

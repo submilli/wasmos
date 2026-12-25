@@ -28,6 +28,7 @@ use crate::loader::PreparedProcessVm;
 use crate::memory::charge_to_vm_error;
 use crate::os::Os;
 use crate::elf_link::ElfLink;
+use crate::safepoint::{ActiveSafepoint, SafepointStepGuard};
 use crate::state::{DynamicProcessVm, LoadedDso, StoreBudgetLimiter, StoreData};
 use crate::thread_ctx::{
     DynamicThreadContext, StaticThreadContext, ThreadContext, ThreadLinkMode,
@@ -205,6 +206,7 @@ pub(crate) struct ProcessVm {
     pub(crate) module: Module,
     pub(crate) memory: Memory,
     pub(crate) slice_state: Arc<ActiveSliceState>,
+    safepoint: Option<Arc<ActiveSafepoint>>,
     pub(crate) dyn_state: Option<DynamicProcessVm>,
     /// Set for a dynamically linked `linux/riscv64` process: what makes its modules one
     /// program, and its threads share one set of instances (`elf_link`).
@@ -266,6 +268,14 @@ impl ProcessVm {
             .host
             .address_spaces()
             .lookup(parts.memory.data_ptr(&parts.store));
+        let safepoint = reservation.as_ref().map(|res| Arc::new(ActiveSafepoint::new(Arc::clone(res))));
+        if let Some(sp) = safepoint.as_ref() {
+            let sp_hook = Arc::clone(sp);
+            let ticker = os.host.ticker_inner();
+            parts.store.set_epoch_deadline_hook(move |new_deadline| {
+                sp_hook.on_deadline_updated(new_deadline, ticker.epoch_counter());
+            });
+        }
         os.set_process_vm(
             parts.pid,
             ProcessVmHandles {
@@ -286,12 +296,26 @@ impl ProcessVm {
             module: parts.module,
             memory: parts.memory,
             slice_state,
+            safepoint,
             dyn_state: parts.dyn_state,
             elf: parts.elf,
             threads: BTreeMap::new(),
             free_thread_instances: Vec::new(),
             exec_teardown_barrier: None,
         }
+    }
+
+    pub(crate) fn enter_safepoint_step(
+        &self,
+        os: &Os,
+        deadline: u64,
+        want_poll: bool,
+    ) -> Option<SafepointStepGuard> {
+        if !self.module.has_trap_redirects() && self.elf.is_none() {
+            return None;
+        }
+        let sp = self.safepoint.as_ref()?;
+        Some(os.host.enter_safepoint_step(sp, deadline, want_poll))
     }
 
     #[must_use]

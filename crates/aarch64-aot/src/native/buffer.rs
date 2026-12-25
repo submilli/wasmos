@@ -76,6 +76,7 @@ pub struct Mark {
     words: usize,
     fixups: usize,
     traps: usize,
+    safepoints: usize,
     calls: usize,
     pcs: usize,
     pc: Option<(u32, Option<u64>)>,
@@ -92,6 +93,7 @@ pub struct Code {
     bound: Vec<u32>,
     fixups: Vec<Fixup>,
     traps: Vec<(u32, Trap)>,
+    safepoints: Vec<(u32, Label)>,
     calls: Vec<(u32, Callee)>,
     /// From each of these words on, the guest instruction the code is built from (`Code::at`).
     pcs: Vec<(u32, Option<u64>)>,
@@ -106,6 +108,8 @@ pub struct Blob {
     /// How many of the words are instructions: the first ones. The rest is the table.
     pub code: u32,
     pub traps: Vec<(u32, Trap)>,
+    /// Sorted `(site_offset, stub_offset)` byte-offset pairs for hardware safepoint polls.
+    pub safepoints: Vec<(u32, u32)>,
     /// `bl` and `b` instructions whose target is another function of the module.
     pub calls: Vec<(u32, Callee)>,
     /// From each of these offsets on, the address of the guest instruction the code is
@@ -202,6 +206,11 @@ impl Code {
         self.traps.push((self.here(), trap));
     }
 
+    /// The next word emitted is a hardware safepoint poll whose fault redirects to `target`.
+    pub fn safepoint(&mut self, target: Label) {
+        self.safepoints.push((self.here(), target));
+    }
+
     /// The words emitted from here on are built from the guest instruction at `pc`, or with
     /// `None`, are the code's own: what a crash report says a host address is.
     pub fn at(&mut self, pc: Option<u64>) {
@@ -231,6 +240,7 @@ impl Code {
             words: self.words.len(),
             fixups: self.fixups.len(),
             traps: self.traps.len(),
+            safepoints: self.safepoints.len(),
             calls: self.calls.len(),
             pcs: self.pcs.len(),
             pc: self.pcs.last().copied(),
@@ -243,6 +253,7 @@ impl Code {
         self.words.truncate(mark.words);
         self.fixups.truncate(mark.fixups);
         self.traps.truncate(mark.traps);
+        self.safepoints.truncate(mark.safepoints);
         self.calls.truncate(mark.calls);
         self.pcs.truncate(mark.pcs);
         if let (Some(last), Some(was)) = (self.pcs.last_mut(), mark.pc) {
@@ -294,10 +305,17 @@ impl Code {
             }
         }
         let code = self.data.unwrap_or(self.words.len() as u32);
+        let mut safepoints = Vec::with_capacity(self.safepoints.len());
+        for (at, label) in std::mem::take(&mut self.safepoints) {
+            let target = u32::try_from(self.place(label)?).map_err(|_| Unresolved)?;
+            safepoints.push((at.wrapping_mul(4), target.wrapping_mul(4)));
+        }
+        safepoints.sort_unstable_by_key(|&(site, _)| site);
         Ok(Blob {
             words: self.words,
             code,
             traps: bytes(self.traps),
+            safepoints,
             calls: bytes(self.calls),
             pcs: bytes(self.pcs),
             meta: Vec::new(),

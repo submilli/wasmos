@@ -27,6 +27,7 @@ use crate::host::Host;
 use crate::memory::with_os_kernel_and_mem;
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
+use crate::safepoint::{ActiveSafepoint, SafepointRegistry, SafepointStepGuard};
 
 /// Default tick cadence of a [`Host`]'s single epoch ticker thread (`docs/arch.md` §4.5: 1–2 ms).
 pub const DEFAULT_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(2);
@@ -90,6 +91,7 @@ pub(crate) struct EpochTickerInner {
     tick_interval: Duration,
     epoch: AtomicU64,
     ticker_ticks: AtomicU64,
+    safepoints: Arc<SafepointRegistry>,
     state: Mutex<EpochTickerState>,
     cvar: Condvar,
 }
@@ -109,6 +111,7 @@ impl EpochTicker {
             tick_interval,
             epoch: AtomicU64::new(0),
             ticker_ticks: AtomicU64::new(0),
+            safepoints: Arc::new(SafepointRegistry::new()),
             state: Mutex::new(EpochTickerState {
                 active_runs: 0,
                 shutdown: false,
@@ -138,6 +141,22 @@ impl EpochTicker {
     #[must_use]
     pub(crate) fn current_epoch(&self) -> u64 {
         self.inner.epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn enter_safepoint_step(
+        &self,
+        slot: &Arc<ActiveSafepoint>,
+        deadline: u64,
+        want_poll: bool,
+    ) -> SafepointStepGuard {
+        self.inner
+            .safepoints
+            .enter_step(slot, deadline, want_poll, &self.inner.epoch)
+    }
+
+    #[must_use]
+    pub(crate) fn ticker_inner(&self) -> Arc<EpochTickerInner> {
+        Arc::clone(&self.inner)
     }
 
     #[must_use]
@@ -178,7 +197,8 @@ impl EpochTicker {
         let capped = ticks.min(MAX_SLICE_TICKS);
         for _ in 0..capped {
             self.engine.increment_epoch();
-            self.inner.epoch.fetch_add(1, Ordering::Release);
+            let now = self.inner.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+            self.inner.safepoints.arm_expired(now);
         }
     }
 
@@ -244,9 +264,16 @@ fn epoch_ticker_loop(engine: Engine, inner: Arc<EpochTickerInner>) {
         }
         drop(guard);
         engine.increment_epoch();
-        inner.epoch.fetch_add(1, Ordering::Release);
+        let now = inner.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         inner.ticker_ticks.fetch_add(1, Ordering::Release);
+        inner.safepoints.arm_expired(now);
         guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+impl EpochTickerInner {
+    pub(crate) fn epoch_counter(&self) -> &AtomicU64 {
+        &self.epoch
     }
 }
 
@@ -424,7 +451,7 @@ pub(crate) fn prepare_step(
     os: &Os,
     proc_vm: &mut ProcessVm,
     tid: i32,
-) -> Result<(), KernelBug> {
+) -> Result<Option<SafepointStepGuard>, KernelBug> {
     let mem = proc_vm.memory;
     let want_poll = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
         kernel.begin_thread_cpu_slice(tid);
@@ -442,7 +469,8 @@ pub(crate) fn prepare_step(
         proc_vm.store.clear_signal_poll();
         proc_vm.store.set_epoch_deadline(slice_ticks);
     }
-    Ok(())
+    let store_deadline = proc_vm.store.epoch_deadline();
+    Ok(proc_vm.enter_safepoint_step(os, store_deadline, want_poll))
 }
 
 #[cfg(test)]

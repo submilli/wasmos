@@ -94,21 +94,12 @@ impl Emit<'_> {
         }
     }
 
-    /// The engine's preemption check, at the start of the block at `pc`.
+    /// The engine's preemption check, at the start of the block at `pc`: a single load from
+    /// the safepoint page (`[mem - 256]`), which faults and redirects to `Stub::Poll` when armed.
     pub(super) fn poll(&mut self, pc: u64) {
-        let (t0, t1) = (self.regs.t0, self.regs.t1);
         let (at, back) = (self.code.label(), self.code.label());
-        self.code.emit(asm::ldur(t0, 29, slot::offset(slot::EPOCH)));
-        self.code.emit(asm::ldr(t0, t0, 0));
-        self.code.emit(asm::ldur(t1, 29, slot::offset(slot::DEADLINE)));
-        self.code.emit(asm::sub_reg(t0, t0, t1));
-        // Not negative: the deadline has come.
-        if self.f.very_near {
-            self.code.tbz(false, t0, 63, at);
-        } else {
-            self.code.emit(asm::lsr(t0, t0, 63));
-            self.jump_if_zero(t0, at);
-        }
+        self.code.safepoint(at);
+        self.code.emit(asm::ldur(asm::ZR, self.regs.mem, -256));
         self.code.bind(back);
         self.later(Stub::Poll { at, back, pc });
     }
