@@ -153,8 +153,15 @@ impl Emit<'_> {
             self.code.trap(Trap::Memory);
         }
         self.code.emit(word);
+        // Store frame-resident destinations before `SP` / `Base`: `stack_written` and
+        // `base_written` clobber the other scratch register and may bail after the instruction.
         for &(reg, host) in &stand_ins {
-            if defs & xbit(reg) != 0 {
+            if defs & xbit(reg) != 0 && reg != SP && !self.regs.is_base(reg) {
+                self.written(reg, host);
+            }
+        }
+        for &(reg, host) in &stand_ins {
+            if defs & xbit(reg) != 0 && (reg == SP || self.regs.is_base(reg)) {
                 self.written(reg, host);
             }
         }

@@ -510,3 +510,27 @@ fn arm64_host_without_lse_builds_own_code_and_skips_only_lse_blocks() {
     assert!(threads_no_lse.stats.skip_reasons.get(Skip::LseAtomics) > 0, "{:?}", threads_no_lse.stats);
     assert_eq!(verify(&threads_lse.blob, owned(&threads_lse), HOST_NO_LSE).map_err(|r| r.why), Err(Why::Instruction));
 }
+
+/// Pair loads split by `memory::halves` when one destination is `Home::Base` and the other is
+/// frame-resident must run the `Home::Base` write last so `base_written` does not clobber `t0`
+/// before the second half reads `[t0, #off]`.
+#[test]
+fn pair_load_into_base_and_frame_verifies() {
+    let mut words: Vec<u32> = vec![0xf940_0b80; 512]; // ldr x0, [x28, #16] -> promotes x28 to Home::Base
+    for r in 0_u32..27 {
+        let add = 0x9100_0400 | (r << 5) | r; // add xr, xr, #1 -> keeps x0..x26 hotter than x27
+        words.extend([add; 5]);
+    }
+    words.push(0x6943_6c1c); // ldpsw x28, x27, [x0, #24]  (low=Base, high=Frame)
+    words.push(0xa941_f01b); // ldp   x27, x28, [x0, #24]  (low=Frame, high=Base)
+    words.push(0xb400_0061); // cbz   x1, +12              (isolate conflicting pair in own block)
+    words.push(0x6943_6f7c); // ldpsw x28, x27, [x27, #24] (low=Base, high=rn -> skipped cleanly)
+    words.push(0xd65f_03c0); // ret
+    words.push(0xd65f_03c0); // ret
+    let built = native_code(&executable(&words), HOST).unwrap_or_else(|e| panic!("build: {e}"));
+    assert!(built.is_built(), "{:?}", built.not_built());
+    assert!(built.regs.base().is_some_and(|(reg, _)| reg == 28), "expected x28 as Home::Base");
+    assert!(built.regs.host(27).is_none() && !built.regs.is_base(27), "expected x27 in frame");
+    assert_eq!(built.stats.skipped, 1, "only the conflicting pair block skips: {:?}", built.stats);
+    assert_eq!(verify(&built.blob, owned(&built), HOST), Ok(()));
+}

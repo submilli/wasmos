@@ -465,8 +465,14 @@ impl Emit<'_> {
     fn halves(&mut self, plain: &Inst, fallback: Skip) -> Result<(), Skip> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
         let [low, high] = encode::halves(plain).ok_or(fallback)?;
-        let loads_base = plain.op != Op::Stp && low.rd == plain.rn;
-        for half in if loads_base { [high, low] } else { [low, high] } {
+        // Put the half that loads `plain.rn` (so a fault in the second leaves the base
+        // intact) or writes `Home::Base` (whose `base_written` clobbers `t0`) last.
+        let low_last = plain.op != Op::Stp && (low.rd == plain.rn || self.regs.is_base(low.rd));
+        let high_last = plain.op != Op::Stp && (high.rd == plain.rn || self.regs.is_base(high.rd));
+        if low_last && high_last {
+            return Err(fallback);
+        }
+        for half in if low_last { [high, low] } else { [low, high] } {
             self.renamed(&half, Some((Field::Rn, t0)), &[t1], true)?;
         }
         Ok(())
