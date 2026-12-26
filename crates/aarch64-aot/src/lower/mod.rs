@@ -32,6 +32,7 @@ mod ops;
 mod region;
 mod signal;
 mod simd;
+mod simd_fp;
 mod simd_lanes;
 mod simd_mem;
 mod slow;

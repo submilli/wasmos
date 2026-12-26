@@ -46,7 +46,7 @@ mod shift;
 mod tests;
 
 use crate::bus::{Bus, BusFault};
-pub use form::{form, Compiled, Form, Lane, Transfer};
+pub use form::{form, Compiled, Form, Fp, Lane, Transfer};
 use plan::Op;
 
 /// The registers `v0`..`v31`, each 128 bits. Bit 0 of a register is bit 0 of its lowest

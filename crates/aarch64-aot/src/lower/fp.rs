@@ -76,7 +76,7 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// `value` as it is written: a NaN is the default NaN.
-    fn canonical(&mut self, value: Value) -> Value {
+    pub(super) fn canonical(&mut self, value: Value) -> Value {
         let default = self.default_nan(self.cx.builder.func.dfg.value_type(value));
         let nan = self.cx.builder.ins().fcmp(FloatCC::Unordered, value, value);
         self.cx.builder.ins().select(nan, default, value)

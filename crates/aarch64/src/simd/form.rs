@@ -9,11 +9,42 @@
 //! holds the two to one answer. A word it does not describe stays on the executor.
 
 use super::elem::Elem;
+use super::fpvec;
 use super::int::Int;
 use super::lanes::{bits, Shape};
 use super::mem::{Access, Elements};
 use super::plan::{ImmOp, Op, Plan};
 use super::sat::{ByImm, Clamp, Shift};
+use crate::decode::Rounding;
+
+/// A floating-point operation on lanes of 32 or 64 bits (`double` false or true), of the
+/// destination's `d` and the sources' `n` and `m`. Arithmetic follows the fixed model of
+/// `crate::fp` (round to nearest, default NaN, no flags); `Abs` and `Neg` keep a NaN's bits.
+/// Comparisons give all ones where they hold and zeros elsewhere; integer conversions
+/// saturate at the destination's range and take NaN to zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[rustfmt::skip]
+pub enum Fp {
+    Add, Sub, Mul, Div,
+    /// `d + n * m` and `d - n * m`, rounded once.
+    Mla, Mls,
+    Max, Min, Maxnm, Minnm,
+    /// `|n - m|`.
+    Abd,
+    Cmeq, Cmge, Cmgt,
+    /// `|n| >= |m|` and `|n| > |m|`.
+    Acge, Acgt,
+    /// `n` against zero: `==`, `>=`, `>`, `<=`, `<`.
+    Cmeq0, Cmge0, Cmgt0, Cmle0, Cmlt0,
+    Abs, Neg, Sqrt,
+    /// Round to an integral value (`Nearest`, `Up`, `Down`, `Zero`).
+    Rint(Rounding),
+    /// Signed or unsigned integer lane to floating point of the same width.
+    FromSigned, FromUnsigned,
+    /// Floating point to signed or unsigned integer of the same width (`Nearest`, `Up`,
+    /// `Down`, `Zero`), saturating, with NaN to zero.
+    ToSigned(Rounding), ToUnsigned(Rounding),
+}
 
 /// An operation on the lanes of one size, of the destination's `d` and the sources' `n` and
 /// `m`. The comparisons give all ones where they hold and zeros elsewhere.
@@ -86,11 +117,27 @@ impl Transfer {
 pub enum Form {
     /// `rd` from the same lanes of `rd`, `rn` and `rm`.
     Lanes { op: Lane, size: u8, q: bool },
+    /// Floating-point `op` on `count` lanes of 64 bits if `double` and 32 if not, from `rd`,
+    /// `rn` and `rm`; the rest of `rd` is cleared. With `pick`, lane `index` of `rm` supplies
+    /// `m` for every lane.
+    FpLanes { op: Fp, double: bool, count: u8, pick: Option<u8> },
     /// Lane `i` of `rd` from lanes `2i` and `2i + 1` of `rn` followed by `rm`, as `n` and `m`.
     Pairs { op: Lane, size: u8, q: bool },
+    /// Floating-point pairwise `op` (`Add`, `Max`, `Min`, `Maxnm`, `Minnm`) of `rn` followed
+    /// by `rm`.
+    FpPairs { op: Fp, double: bool, q: bool },
     /// Lane 0 of `rd` from all the lanes of `rn`, combined by `op` (`Add`, `Smax`, `Smin`,
     /// `Umax`, `Umin`); the rest of `rd` cleared.
     Reduce { op: Lane, size: u8, q: bool },
+    /// Lane 0 of `rd` from the first `count` lanes of `rn`, combined pairwise in a tree by
+    /// floating-point `op` (`Add`, `Max`, `Min`, `Maxnm`, `Minnm`); the rest of `rd` cleared.
+    FpReduce { op: Fp, double: bool, count: u8 },
+    /// `fcvtl`/`fcvtl2`: the two single-precision lanes in one half of `rn` (the upper if
+    /// `upper`) promoted to double precision in `rd`.
+    FpWiden { upper: bool },
+    /// `fcvtn`/`fcvtn2`: the two double-precision lanes of `rn` demoted to single precision in
+    /// the lower half of `rd` (upper cleared), or if `upper` in the upper half (lower kept).
+    FpNarrow { upper: bool },
     /// Lane 0 of `rd`, of twice `size`, is the sum of all the lanes of `rn`, each extended
     /// with its sign if `signed`; the rest of `rd` cleared.
     ReduceLong { size: u8, q: bool, signed: bool },
@@ -140,19 +187,39 @@ pub struct Compiled {
 #[must_use]
 pub fn form(word: u32) -> Option<Compiled> {
     let plan = super::decode::decode(word)?;
-    // An instruction by element takes one lane of `rm` for all of them: not a form here.
-    if plan.pick.is_some() {
-        return None;
+    if let Some((pick_size, index)) = plan.pick {
+        let Op::Map { f: Elem::Fp(op), shape } = plan.op else { return None };
+        let double = fp_double(shape.size)?;
+        if pick_size != shape.size {
+            return None;
+        }
+        let form = Form::FpLanes { op: fp_op(op)?, double, count: shape.count, pick: Some(index) };
+        return Some(Compiled { form, rd: plan.rd, rn: plan.rn, rm: plan.rm });
     }
     let form = match plan.op {
+        Op::Map { f: Elem::Fp(op), shape } => {
+            Form::FpLanes { op: fp_op(op)?, double: fp_double(shape.size)?, count: shape.count, pick: None }
+        }
         Op::Map { f, shape } => {
             let q = width(shape)?;
             Form::Lanes { op: lane(f, shape.size)?, size: shape.size, q }
+        }
+        Op::Pair { f: Elem::Fp(op), shape } => {
+            let op = fp_op(op)?;
+            let double = fp_double(shape.size)?;
+            matches!(op, Fp::Add | Fp::Max | Fp::Min | Fp::Maxnm | Fp::Minnm)
+                .then_some(Form::FpPairs { op, double, q: width(shape)? })?
         }
         Op::Pair { f, shape } => {
             let op = lane(f, shape.size)?;
             matches!(op, Lane::Add | Lane::Smax | Lane::Smin | Lane::Umax | Lane::Umin)
                 .then_some(Form::Pairs { op, size: shape.size, q: width(shape)? })?
+        }
+        Op::Across { f: Elem::Fp(op), shape } => {
+            let op = fp_op(op)?;
+            let double = fp_double(shape.size)?;
+            matches!(op, Fp::Add | Fp::Max | Fp::Min | Fp::Maxnm | Fp::Minnm)
+                .then_some(Form::FpReduce { op, double, count: shape.count })?
         }
         Op::Across { f, shape } => {
             let op = lane(f, shape.size)?;
@@ -165,6 +232,7 @@ pub fn form(word: u32) -> Option<Compiled> {
             Form::ReduceLong { size: shape.size, q, signed }
         }
         Op::Table { len, keep, q } => Form::Table { len, keep, q },
+        Op::Long { f: Elem::Fp(fpvec::Fp::Widen), size: 2, count: 2, upper, .. } => Form::FpWiden { upper },
         Op::Long { f, size, count, upper, signed, wide_n } => {
             let wide = size.wrapping_add(1);
             // Lanes of the whole register; the scalar forms have one.
@@ -175,6 +243,7 @@ pub fn form(word: u32) -> Option<Compiled> {
             let fits = matches!(op, Lane::Add | Lane::Sub | Lane::Mul | Lane::Mla | Lane::Mls | Lane::Shl(_));
             fits.then_some(Form::Long { op, size, upper, signed, wide_n })?
         }
+        Op::Narrow { f: Elem::Fp(fpvec::Fp::Narrow), size: 2, count: 2, upper } => Form::FpNarrow { upper },
         Op::Narrow { f: Elem::Shift(Shift::ByImm(shift)), size, count, upper } => {
             let plain = ByImm { amount: shift.amount, ..WRAP_NARROW };
             let whole = u32::from(count).wrapping_mul(bits(size)) == 64;
@@ -211,6 +280,45 @@ fn width(shape: Shape) -> Option<bool> {
         64 => Some(false),
         _ => None,
     }
+}
+
+const fn fp_double(size: u8) -> Option<bool> {
+    match size {
+        2 => Some(false),
+        3 => Some(true),
+        _ => None,
+    }
+}
+
+const fn fp_rounding(rounding: Rounding) -> Option<Rounding> {
+    match rounding {
+        Rounding::Nearest | Rounding::Current => Some(Rounding::Nearest),
+        Rounding::Up | Rounding::Down | Rounding::Zero => Some(rounding),
+        Rounding::Away => None,
+    }
+}
+
+#[rustfmt::skip]
+fn fp_op(op: fpvec::Fp) -> Option<Fp> {
+    Some(match op {
+        fpvec::Fp::Add => Fp::Add, fpvec::Fp::Sub => Fp::Sub,
+        fpvec::Fp::Mul => Fp::Mul, fpvec::Fp::Div => Fp::Div,
+        fpvec::Fp::Mla => Fp::Mla, fpvec::Fp::Mls => Fp::Mls,
+        fpvec::Fp::Max => Fp::Max, fpvec::Fp::Min => Fp::Min,
+        fpvec::Fp::Maxnm => Fp::Maxnm, fpvec::Fp::Minnm => Fp::Minnm,
+        fpvec::Fp::Abd => Fp::Abd,
+        fpvec::Fp::Cmeq => Fp::Cmeq, fpvec::Fp::Cmge => Fp::Cmge, fpvec::Fp::Cmgt => Fp::Cmgt,
+        fpvec::Fp::Acge => Fp::Acge, fpvec::Fp::Acgt => Fp::Acgt,
+        fpvec::Fp::Cmeq0 => Fp::Cmeq0, fpvec::Fp::Cmge0 => Fp::Cmge0, fpvec::Fp::Cmgt0 => Fp::Cmgt0,
+        fpvec::Fp::Cmle0 => Fp::Cmle0, fpvec::Fp::Cmlt0 => Fp::Cmlt0,
+        fpvec::Fp::Abs => Fp::Abs, fpvec::Fp::Neg => Fp::Neg, fpvec::Fp::Sqrt => Fp::Sqrt,
+        fpvec::Fp::Rint(r) => Fp::Rint(fp_rounding(r)?),
+        fpvec::Fp::FromSigned(0) => Fp::FromSigned,
+        fpvec::Fp::FromUnsigned(0) => Fp::FromUnsigned,
+        fpvec::Fp::ToSigned(r, 0) => Fp::ToSigned(fp_rounding(r)?),
+        fpvec::Fp::ToUnsigned(r, 0) => Fp::ToUnsigned(fp_rounding(r)?),
+        _ => return None,
+    })
 }
 
 /// The lane operation `f` is on lanes of `size`, if it is one.

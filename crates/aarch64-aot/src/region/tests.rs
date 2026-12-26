@@ -122,18 +122,19 @@ fn what_translated_code_runs_on_the_executor_is_not_in_a_region() {
 #[test]
 fn advanced_simd_that_is_compiled_is_in_a_region() {
     // `ld1 {v0.16b}, [x0]`, `add v0.4s, v1.4s, v2.4s`, `cmeq v0.16b, v1.16b, v2.16b`,
-    // `umov x0, v1.d[0]`, `tbl v0.16b, {v1.16b}, v2.16b`.
-    for word in [0x4c40_7000_u32, 0x4ea2_8420, 0x6e22_8c20, 0x4e08_3c20, 0x4e02_0020] {
+    // `umov x0, v1.d[0]`, `tbl v0.16b, {v1.16b}, v2.16b`, `fadd v0.4s, v1.4s, v2.4s`.
+    for word in [0x4c40_7000_u32, 0x4ea2_8420, 0x6e22_8c20, 0x4e08_3c20, 0x4e02_0020, 0x4e22_d420] {
         let inst = decode::decode_word(word);
         assert!(!lower::on_executor(&inst), "{word:#010x} is {:?}", inst.op);
         assert_eq!(region(&[word, RET], BASE).insts, 2, "{word:#010x}");
     }
-    // `fadd v0.4s, v1.4s, v2.4s` is not in Cranelift regions, but is in arm64 own-code regions.
-    let fadd = decode::decode_word(0x4e22_d420);
-    assert!(lower::on_executor(&fadd));
-    assert!(!translates(&fadd));
-    assert!(translates_native(&fadd));
-    let bytes: Vec<u8> = [0x4e22_d420_u32, RET].iter().flat_map(|w| w.to_le_bytes()).collect();
+    // `frecpe v0.4s, v1.4s` is not in Cranelift regions, but is in arm64 own-code regions.
+    const FRECPE: u32 = 0x4ea1_d820;
+    let frecpe = decode::decode_word(FRECPE);
+    assert!(lower::on_executor(&frecpe));
+    assert!(!translates(&frecpe));
+    assert!(translates_native(&frecpe));
+    let bytes: Vec<u8> = [FRECPE, RET].iter().flat_map(|w| w.to_le_bytes()).collect();
     let native_region = discover_with(BASE, 256, true, &mut |addr, buf| {
         let Some(at) = addr.checked_sub(BASE).and_then(|at| usize::try_from(at).ok()) else { return false };
         match bytes.get(at..at + buf.len()) {
@@ -144,7 +145,7 @@ fn advanced_simd_that_is_compiled_is_in_a_region() {
             None => false,
         }
     })
-    .unwrap_or_else(|| panic!("native region should accept fadd"));
+    .unwrap_or_else(|| panic!("native region should accept frecpe"));
     assert_eq!(native_region.insts, 2);
     assert!(native_region.native_only);
 
@@ -153,7 +154,7 @@ fn advanced_simd_that_is_compiled_is_in_a_region() {
     assert!(translates(&ldadd));
     assert!(translates_native_with(&ldadd, true));
     assert!(!translates_native_with(&ldadd, false));
-    let mixed: Vec<u8> = [0x4e22_d420_u32, 0xf821_0002, RET].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mixed: Vec<u8> = [FRECPE, 0xf821_0002, RET].iter().flat_map(|w| w.to_le_bytes()).collect();
     let no_lse_region = discover_native(BASE, 256, false, &mut |addr, buf| {
         let Some(at) = addr.checked_sub(BASE).and_then(|at| usize::try_from(at).ok()) else { return false };
         match mixed.get(at..at + buf.len()) {
@@ -164,7 +165,7 @@ fn advanced_simd_that_is_compiled_is_in_a_region() {
             None => false,
         }
     })
-    .unwrap_or_else(|| panic!("native region without LSE should still discover fadd"));
+    .unwrap_or_else(|| panic!("native region without LSE should still discover frecpe"));
     assert_eq!(no_lse_region.insts, 1);
     assert!(no_lse_region.native_only);
 }

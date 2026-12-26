@@ -3,9 +3,11 @@
 //! `eval` is a second reading of a `Form`, written from its documentation alone, on the
 //! registers as numbers. Random words of the unit run both ways from random registers.
 
-use super::form::{form, Compiled, Form, Lane, Transfer};
+use super::form::{form, Compiled, Form, Fp, Lane, Transfer};
 use super::tests::{Ram, Random};
 use super::{execute, Vregs};
+use crate::decode::Rounding;
+use crate::fp;
 
 fn lane_bits(size: u8) -> u32 {
     8 << size
@@ -94,6 +96,59 @@ fn apply(op: Lane, d: u64, n: u64, m: u64, bits: u32) -> u64 {
     r & mask(bits)
 }
 
+/// Floating-point `op` on one 32-bit or 64-bit lane.
+fn apply_fp(op: Fp, d: u64, n: u64, m: u64, double: bool) -> u64 {
+    macro_rules! eval_lane {
+        ($f:ty, $u:ty, $i:ty, $sign:expr, $d:expr, $n:expr, $m:expr) => {{
+            let (fd, fn_, fm) = (<$f>::from_bits($d), <$f>::from_bits($n), <$f>::from_bits($m));
+            let flag = |holds: bool| if holds { <$u>::MAX } else { 0 };
+            let round = |v: $f, r: Rounding| match r {
+                Rounding::Nearest | Rounding::Current => v.round_ties_even(),
+                Rounding::Up => v.ceil(),
+                Rounding::Down => v.floor(),
+                Rounding::Zero => v.trunc(),
+                Rounding::Away => v,
+            };
+            match op {
+                Fp::Add => fp::canonical(fn_ + fm),
+                Fp::Sub => fp::canonical(fn_ - fm),
+                Fp::Mul => fp::canonical(fn_ * fm),
+                Fp::Div => fp::canonical(fn_ / fm),
+                Fp::Mla => fp::canonical(fn_.mul_add(fm, fd)),
+                Fp::Mls => fp::canonical((-fn_).mul_add(fm, fd)),
+                Fp::Max => fp::max(fn_, fm),
+                Fp::Min => fp::min(fn_, fm),
+                Fp::Maxnm => fp::max_number(fn_, fm),
+                Fp::Minnm => fp::min_number(fn_, fm),
+                Fp::Abd => fp::canonical((fn_ - fm).abs()),
+                Fp::Cmeq => flag(fn_ == fm),
+                Fp::Cmge => flag(fn_ >= fm),
+                Fp::Cmgt => flag(fn_ > fm),
+                Fp::Acge => flag(fn_.abs() >= fm.abs()),
+                Fp::Acgt => flag(fn_.abs() > fm.abs()),
+                Fp::Cmeq0 => flag(fn_ == 0.0),
+                Fp::Cmge0 => flag(fn_ >= 0.0),
+                Fp::Cmgt0 => flag(fn_ > 0.0),
+                Fp::Cmle0 => flag(fn_ <= 0.0),
+                Fp::Cmlt0 => flag(fn_ < 0.0),
+                Fp::Abs => $n & !($sign),
+                Fp::Neg => $n ^ ($sign),
+                Fp::Sqrt => fp::canonical(fn_.sqrt()),
+                Fp::Rint(r) => fp::canonical(round(fn_, r)),
+                Fp::FromSigned => ($n as $i as $f).to_bits(),
+                Fp::FromUnsigned => ($n as $f).to_bits(),
+                Fp::ToSigned(r) => (round(fn_, r) as $i) as $u,
+                Fp::ToUnsigned(r) => round(fn_, r) as $u,
+            }
+        }};
+    }
+    if double {
+        eval_lane!(f64, u64, i64, 1_u64 << 63, d, n, m)
+    } else {
+        eval_lane!(f32, u32, i32, 1_u32 << 31, d as u32, n as u32, m as u32) as u64
+    }
+}
+
 /// The registers after `compiled`, and what it writes to a general register; `None` for a
 /// form this does not evaluate (loads and stores, which `eval_memory` does).
 fn eval(c: &Compiled, regs: &Vregs, x: u64) -> Option<(Vregs, u64)> {
@@ -108,6 +163,15 @@ fn eval(c: &Compiled, regs: &Vregs, x: u64) -> Option<(Vregs, u64)> {
             }
             v
         }
+        Form::FpLanes { op, double, count, pick } => {
+            let size = if double { 3 } else { 2 };
+            let mut v = 0;
+            for i in 0..u32::from(count) {
+                let mi = pick.map_or(i, u32::from);
+                v = put(v, size, i, apply_fp(op, get(d, size, i), get(n, size, i), get(m, size, mi), double));
+            }
+            v
+        }
         Form::Pairs { op, size, q } => {
             let count = lanes(size, q);
             let both = |j: u32| if j < count { get(n, size, j) } else { get(m, size, j - count) };
@@ -117,12 +181,49 @@ fn eval(c: &Compiled, regs: &Vregs, x: u64) -> Option<(Vregs, u64)> {
             }
             v
         }
+        Form::FpPairs { op, double, q } => {
+            let size = if double { 3 } else { 2 };
+            let count = lanes(size, q);
+            let both = |j: u32| if j < count { get(n, size, j) } else { get(m, size, j - count) };
+            let mut v = 0;
+            for i in 0..count {
+                v = put(v, size, i, apply_fp(op, 0, both(2 * i), both(2 * i + 1), double));
+            }
+            v
+        }
         Form::Reduce { op, size, q } => {
             let mut acc = get(n, size, 0);
             for i in 1..lanes(size, q) {
                 acc = apply(op, 0, acc, get(n, size, i), lane_bits(size));
             }
             u128::from(acc)
+        }
+        Form::FpReduce { op, double, count } => {
+            let size = if double { 3 } else { 2 };
+            let pair = |a, b| apply_fp(op, 0, a, b, double);
+            let acc = if count == 4 {
+                pair(pair(get(n, size, 0), get(n, size, 1)), pair(get(n, size, 2), get(n, size, 3)))
+            } else {
+                pair(get(n, size, 0), get(n, size, 1))
+            };
+            u128::from(acc)
+        }
+        Form::FpWiden { upper } => {
+            let base = if upper { 2 } else { 0 };
+            let mut v = 0;
+            for i in 0..2_u32 {
+                let f = f64::from(f32::from_bits(get(n, 2, base + i) as u32));
+                v = put(v, 3, i, fp::canonical(f));
+            }
+            v
+        }
+        Form::FpNarrow { upper } => {
+            let mut v = 0;
+            for i in 0..2_u32 {
+                let f = f64::from_bits(get(n, 3, i)) as f32;
+                v = put(v, 2, i, u64::from(fp::canonical(f)));
+            }
+            if upper { (d & u128::from(u64::MAX)) | (v << 64) } else { v }
         }
         Form::ReduceLong { size, q, signed: s } => {
             let bits = lane_bits(size);
@@ -260,15 +361,20 @@ fn forms_compute_what_the_executor_does() {
     let mut random = Random(7);
     let mut described = 0_u32;
     let mut seen = std::collections::BTreeSet::new();
-    for round in 0..600_000_u32 {
+    for round in 0..900_000_u32 {
         let bits = random.next() as u32;
-        let word = if round & 1 == 0 { (bits & 0x7fff_ffff) | 0x0e00_0000 } else { (bits & 0x41ff_ffff) | 0x0c00_0000 };
+        let word = match round % 3 {
+            0 => (bits & 0x7fff_ffff) | 0x0e00_0000,
+            1 => (bits & 0x41ff_ffff) | 0x0c00_0000,
+            // Two-register misc and across forms (`fcvtl`, `fcvtn`, `fmaxv`, `faddp` scalar).
+            _ => (bits & 0x70c7_ffff) | 0x0e20_0800,
+        };
         let Some(compiled) = form(word) else { continue };
         described += 1;
         seen.insert(kind(&compiled.form));
         let mut regs = Vregs::new();
         for reg in 0..32 {
-            regs.set(reg, u128::from(random.next()) << 64 | u128::from(random.next()));
+            regs.set(reg, fp_or_random(&mut random, round));
         }
         let x = 0x1000 | (random.next() & 0x3f);
         let mut want = regs.clone();
@@ -299,7 +405,33 @@ fn forms_compute_what_the_executor_does() {
     assert_eq!(seen.len(), KINDS, "{seen:?}");
 }
 
-const KINDS: usize = 18;
+const KINDS: usize = 23;
+
+/// Edge-case floating-point bit patterns mixed with random lanes so NaNs (quiet and
+/// signaling), signed zeros, infinities, ties and integer-conversion boundaries are hit.
+fn fp_or_random(random: &mut Random, round: u32) -> u128 {
+    const F32_EDGES: &[u32] = &[
+        0x0000_0000, 0x8000_0000, 0x3f80_0000, 0xbf80_0000, 0x3fc0_0000, 0xbfc0_0000,
+        0x4020_0000, 0xc020_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_0001, 0xffc0_0002,
+        0x7f80_0001, 0xff80_0001, 0x4f00_0000, 0xcf00_0000, 0x4f80_0000, 0x0000_0001,
+    ];
+    const F64_EDGES: &[u64] = &[
+        0x0000_0000_0000_0000, 0x8000_0000_0000_0000, 0x3ff0_0000_0000_0000, 0xbff0_0000_0000_0000,
+        0x3ff8_0000_0000_0000, 0xbff8_0000_0000_0000, 0x4004_0000_0000_0000, 0xc004_0000_0000_0000,
+        0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0x7ff8_0000_0000_0001, 0xfff8_0000_0000_0002,
+        0x7ff0_0000_0000_0001, 0xfff0_0000_0000_0001, 0x43e0_0000_0000_0000, 0xc3e0_0000_0000_0000,
+        0x43f0_0000_0000_0000, 0x0000_0000_0000_0001,
+    ];
+    match round & 7 {
+        0 => (0..4_u32).fold(0_u128, |v, i| {
+            v | (u128::from(F32_EDGES[(random.next() as usize) % F32_EDGES.len()]) << (32 * i))
+        }),
+        1 => (0..2_u32).fold(0_u128, |v, i| {
+            v | (u128::from(F64_EDGES[(random.next() as usize) % F64_EDGES.len()]) << (64 * i))
+        }),
+        _ => u128::from(random.next()) << 64 | u128::from(random.next()),
+    }
+}
 
 /// The form's variant, and a transfer's.
 fn kind(form: &Form) -> String {

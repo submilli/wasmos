@@ -91,12 +91,20 @@ impl Lower<'_, '_, '_, '_> {
                 let value = self.bytes(value);
                 self.half(value, q)
             }
+            Form::FpLanes { op, double, count, pick } => self.fp_lanes(op, double, count, pick, rd, rn, rm),
             Form::Pairs { op, size, q } => self.pairs(op, size, q, rn, rm),
+            Form::FpPairs { op, double, q } => self.fp_pairs(op, double, q, rn, rm),
             Form::Reduce { op, size, q } => {
                 let n = self.v(rn);
                 let reduced = self.reduce(op, size, count(size, q), n);
                 self.only_lane_0(reduced, lane_bits(size))
             }
+            Form::FpReduce { op, double, count } => {
+                self.fp_reduce(op, double, count, rd, rn);
+                return Ok(());
+            }
+            Form::FpWiden { upper } => self.fp_widen(upper, rn),
+            Form::FpNarrow { upper } => self.fp_narrow(upper, rd, rn),
             Form::ReduceLong { size, q, signed } => self.reduce_long(size, q, signed, rn),
             Form::Long { op, size, upper, signed, wide_n } => self.long(op, size, upper, signed, wide_n, rd, rn, rm),
             Form::Narrow { shift, size, upper } => self.narrow_lanes(shift, size, upper, rd, rn),
@@ -160,7 +168,7 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// `value` in every lane of `ty`.
-    fn splat_const(&mut self, ty: Type, value: u64) -> Value {
+    pub(super) fn splat_const(&mut self, ty: Type, value: u64) -> Value {
         let size = match ty.lane_bits() {
             8 => 0,
             16 => 1,
@@ -310,7 +318,7 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// Lane 0 of `value`, of `bits` bits, in a register otherwise clear.
-    fn only_lane_0(&mut self, value: Value, bits: u32) -> Value {
+    pub(super) fn only_lane_0(&mut self, value: Value, bits: u32) -> Value {
         let value = self.bytes(value);
         let low = self.vector_const(u128::from(ones(bits)));
         self.cx.builder.ins().band(value, low)
