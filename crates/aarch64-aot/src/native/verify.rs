@@ -39,9 +39,12 @@
 //! Not shown here: that no address of the host ends up in a guest register, which gives
 //! nothing a way out of the memory.
 
+#[cfg(test)]
+mod base_sp_tests;
 mod far;
 #[cfg(test)]
 mod far_tests;
+mod plain;
 #[cfg(test)]
 mod record_tests;
 mod regions;
@@ -156,12 +159,13 @@ impl fmt::Display for Refused {
     }
 }
 
-/// The host registers that are neither the guest's nor the host's to the code: the two it
-/// keeps an address in, and the two it computes in.
+/// The host registers that are neither the guest's nor the host's to the code: the address
+/// registers (`mem`, `stack`, optional read-mostly `base`) and the two scratch registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owned {
     pub mem: u8,
     pub stack: u8,
+    pub base: Option<u8>,
     pub t0: u8,
     pub t1: u8,
 }
@@ -357,7 +361,7 @@ impl Verifier<'_> {
     /// Merges `incoming` into `states[to]`. Returns `true` if `to` needs to be (re-)visited.
     fn merge(&self, states: &mut [Option<State>], from: u32, to: u32, mut incoming: State, fallthrough: bool) -> Result<bool, Refused> {
         if self.marked(to, UNKNOWN) {
-            if incoming.drift != 0 {
+            if !incoming.settled() {
                 return Err(Refused { at: if fallthrough { to } else { from }, why: Why::Stack });
             }
             incoming = State::for_record(incoming.record);

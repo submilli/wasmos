@@ -29,7 +29,13 @@ fn built(name: &str) -> Native {
 }
 
 fn owned(native: &Native) -> Owned {
-    Owned { mem: native.regs.mem, stack: native.regs.stack(), t0: native.regs.t0, t1: native.regs.t1 }
+    Owned {
+        mem: native.regs.mem,
+        stack: native.regs.stack(),
+        base: native.regs.base().map(|(_, host)| host),
+        t0: native.regs.t0,
+        t1: native.regs.t1,
+    }
 }
 
 /// What is built for each fixture is code of nearly all of its blocks, and code the

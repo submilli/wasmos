@@ -21,12 +21,31 @@ use wasmos_aarch64::encode::{self, asm, After, Field};
 
 use super::buffer::Trap;
 use super::checked::{BlockCheck, Precheck};
-use super::emit::{Emit, Held, Stub, DRIFT};
+use super::emit::{Emit, Stub, DRIFT};
 use super::inst::tested;
 use super::stats::Skip;
 use super::NULL_PAGE;
 use crate::decode::sysreg::ZVA_BYTES;
 use crate::decode::{xbit, Inst, Mode, Op, Reg, RegSet, SP, ZR};
+
+/// A guest address, by the registers an access makes it of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Held {
+    /// The value of a register.
+    Base(Reg),
+    /// `rn` plus `rm`, extended and shifted as an access says.
+    Indexed { rn: Reg, rm: Reg, extend: u8, amount: u8 },
+}
+
+impl Held {
+    /// The registers it is no longer the same address without.
+    pub fn regs(self) -> RegSet {
+        match self {
+            Self::Base(reg) => xbit(reg),
+            Self::Indexed { rn, rm, .. } => xbit(rn) | xbit(rm),
+        }
+    }
+}
 
 /// What `t0` currently holds from a previous memory access in the same block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,9 +263,19 @@ impl Emit<'_> {
             return Err(Skip::Memory);
         }
         let based = !matches!(inst.mode, Mode::Literal | Mode::Extended);
-        // The stack pointer is a host address already.
+        // The stack pointer (and any `Home::Base` register at non-negative offset without
+        // writeback) is already a verified host address.
         let stack = (based && inst.rn == SP).then(|| self.regs.stack());
         let orig_imm = plain.imm;
+        let base_host = if based && stack.is_none() && orig_imm >= 0 && after == After::Nothing {
+            match self.regs.home(inst.rn) {
+                super::plan::Home::Base(host) => Some(host),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let direct_host = stack.or(base_host);
         // What `t0` still holds from the last access, if it was at the same registers.
         let key = match inst.mode {
             Mode::Literal => None,
@@ -259,7 +288,7 @@ impl Emit<'_> {
             .and_then(|h| encode::shifted(&plain, h.moved).filter(|s| s.imm >= 0).map(|s| (s, h.offset_only)));
         let mut use_indexed = false;
         match (reused, inst.mode) {
-            _ if stack.is_some() => {}
+            _ if direct_host.is_some() => {}
             (Some((shifted, offset_only)), _) => {
                 plain = shifted;
                 if offset_only {
@@ -325,17 +354,34 @@ impl Emit<'_> {
         }
         // If this SP-based writeback access would exceed `DRIFT`, settle before emitting the
         // access so a bailout resumes at `pc` without re-executing the memory operation.
+        let proves_below = stack.is_some()
+            && (-512..=0).contains(&plain.imm)
+            && !matches!(plain.op, Op::Stxr | Op::Stxp);
         if stack.is_some() {
             if let After::Add(by) = after {
-                if let Ok(size) = u32::try_from(by.unsigned_abs()) {
-                    if size <= DRIFT && self.drift.saturating_add(size) > DRIFT {
-                        self.stack_settled(pc);
+                if let Ok(size) = i32::try_from(by.unsigned_abs()) {
+                    let lim = DRIFT as i32;
+                    if size <= lim {
+                        let post_lo = if proves_below { self.lo_drift.min(plain.imm as i32) } else { self.lo_drift };
+                        let exceeds = if by < 0 {
+                            post_lo.saturating_add(size) > lim
+                        } else {
+                            self.hi_drift.saturating_add(size) > lim
+                        };
+                        if exceeds {
+                            self.stack_settled(pc);
+                        }
                     }
                 }
             }
         }
-        match stack {
-            Some(stack) => self.renamed(&plain, Some((Field::Rn, stack)), &[t0, t1], true)?,
+        match direct_host {
+            Some(host) => {
+                self.renamed(&plain, Some((Field::Rn, host)), &[t0, t1], true)?;
+                if proves_below {
+                    self.lo_drift = self.lo_drift.min(plain.imm as i32);
+                }
+            }
             None if use_indexed => self.emit_indexed(&plain)?,
             // One register is left to stand in for what lives in the frame, and a pair may
             // name two of those.

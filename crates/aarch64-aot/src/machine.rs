@@ -24,7 +24,7 @@ fn unsupported(what: &str) -> WasmError {
     WasmError::Unsupported(format!("native AArch64 code: {what}"))
 }
 
-fn thunk_vm(vm: &Vm) -> ThunkVm<'_> {
+fn thunk_vm(vm: &Vm, base_reg: Option<u8>) -> ThunkVm<'_> {
     ThunkVm {
         globals: &vm.globals,
         imported: vm.imported,
@@ -35,6 +35,7 @@ fn thunk_vm(vm: &Vm) -> ThunkVm<'_> {
         epoch: vm.epoch,
         deadline: vm.deadline,
         stack_limit: vm.stack_limit,
+        base_reg,
     }
 }
 
@@ -50,7 +51,15 @@ pub(crate) fn body(
     cx: &ForeignMachineCx<'_>,
 ) -> WasmResult<ForeignMachineCode> {
     let too_large = || unsupported("the context is too large");
-    let owned = Owned { mem: native.regs.mem, stack: native.regs.stack(), t0: native.regs.t0, t1: native.regs.t1 };
+    let base = native.regs.base();
+    let owned = Owned {
+        mem: native.regs.mem,
+        stack: native.regs.stack(),
+        base: base.map(|(_, host)| host),
+        t0: native.regs.t0,
+        t1: native.regs.t1,
+    };
+    let base_reg = base.map(|(reg, _)| reg);
     let made;
     let (blob, alignment) = match role {
         // The code finds its table from the page it is in.
@@ -65,21 +74,21 @@ pub(crate) fn body(
         Role::Enter => {
             let layout = vm(cx, code_directory)?;
             made = thunk::enter(&native.regs, &layout, native.host).ok_or_else(too_large)?;
-            verify::verify_thunk(&made, ThunkKind::Enter, owned, &thunk_vm(&layout), native.host)
+            verify::verify_thunk(&made, ThunkKind::Enter, owned, &thunk_vm(&layout, base_reg), native.host)
                 .map_err(|refused| unsupported(&format!("entry thunk verifier refused at {refused}")))?;
             (&made, None)
         }
         Role::Run => {
             let layout = vm(cx, code_directory)?;
             made = thunk::run(&native.regs, &layout, native.host).ok_or_else(too_large)?;
-            verify::verify_thunk(&made, ThunkKind::Run, owned, &thunk_vm(&layout), native.host)
+            verify::verify_thunk(&made, ThunkKind::Run, owned, &thunk_vm(&layout, base_reg), native.host)
                 .map_err(|refused| unsupported(&format!("run thunk verifier refused at {refused}")))?;
             (&made, None)
         }
         Role::Callee(Callee::Thunk(helper) | Callee::Compiled(helper)) => {
             let layout = vm(cx, code_directory)?;
             made = thunk::helper(&native.regs, &layout, native.host, helper).ok_or_else(too_large)?;
-            verify::verify_thunk(&made, ThunkKind::Helper(helper), owned, &thunk_vm(&layout), native.host)
+            verify::verify_thunk(&made, ThunkKind::Helper(helper), owned, &thunk_vm(&layout, base_reg), native.host)
                 .map_err(|refused| unsupported(&format!("helper thunk verifier refused at {refused}")))?;
             (&made, None)
         }

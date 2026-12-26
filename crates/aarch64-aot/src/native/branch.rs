@@ -261,6 +261,14 @@ impl Emit<'_> {
     /// (`lower::control`), and whether it is what the caller expects.
     fn ret(&mut self, inst: &Inst) -> Result<(), Skip> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
+        if !self.f.framed && inst.rn == LR {
+            let link = self.regs.link();
+            self.code.emit(asm::and_imm(t0, link, !3).ok_or(Skip::Rewrite)?);
+            self.code.emit(asm::mov_reg(t1, asm::ZR));
+            self.give_back();
+            self.code.emit(asm::RET);
+            return Ok(());
+        }
         let to = self.read(inst.rn, t0);
         self.code.emit(asm::and_imm(t0, to, !3).ok_or(Skip::Rewrite)?);
         if self.f.framed {

@@ -12,6 +12,7 @@
 mod bounded;
 mod branch;
 mod buffer;
+mod call_plan;
 mod checked;
 mod checked_dispatch;
 mod checked_ind;
@@ -428,7 +429,13 @@ fn built(program: &Program, host: Host) -> Result<Native, NotBuilt> {
     let spans = table::plan_spans(&program.image.exec_ranges)?;
     let native = emit::Emit::run(program, host, &spans).map_err(NotBuilt::Emit)?;
     // What is not accepted does not run: compiled code does.
-    let owned = verify::Owned { mem: native.regs.mem, stack: native.regs.stack(), t0: native.regs.t0, t1: native.regs.t1 };
+    let owned = verify::Owned {
+        mem: native.regs.mem,
+        stack: native.regs.stack(),
+        base: native.regs.base().map(|(_, host)| host),
+        t0: native.regs.t0,
+        t1: native.regs.t1,
+    };
     verify::verify(&native.blob, owned, host).map_err(NotBuilt::Verifier)?;
     Ok(native)
 }
@@ -460,7 +467,7 @@ mod far_tests {
     #[test]
     fn nothing_of_a_linked_program_is_accepted() {
         let regs = Regs::linked();
-        let owned = verify::Owned { mem: regs.mem, stack: regs.stack(), t0: regs.t0, t1: regs.t1 };
+        let owned = verify::Owned { mem: regs.mem, stack: regs.stack(), base: None, t0: regs.t0, t1: regs.t1 };
         assert_eq!(verify::verify(&far::nothing(&regs), owned, Host { address_bits: 38, lse: true }), Ok(()));
         assert_eq!(verify::verify(&far::nothing(&regs), owned, Host { address_bits: 38, lse: false }), Ok(()));
     }

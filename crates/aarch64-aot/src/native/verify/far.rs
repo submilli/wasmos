@@ -99,7 +99,7 @@ impl Verifier<'_> {
             && jump.rn == t1;
         let Some(way) = way else { return refused() };
         let expected_op = if way == header::CALL { Op::Blr } else { Op::Br };
-        if !well_formed || state.drift != 0 || jump.op != expected_op {
+        if !well_formed || !state.settled() || jump.op != expected_op {
             return refused();
         }
         let expected_record = if way == header::JUMP { Record::Unframed } else { Record::Framed };

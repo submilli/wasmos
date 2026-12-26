@@ -152,7 +152,18 @@ impl Emit<'_> {
         self.code.emit(asm::RET);
 
         // Same, for leaving own code with an out-of-range guest stack pointer in `slot::ADDR`.
+        // When a `Home::Base` register is active, its guest value is placed in `t1` for `bail`.
         for bail in [self.shared.bail_framed, self.shared.bail_unframed] {
+            self.code.bind(bail);
+            if let Some((_, base_host)) = self.canon.base() {
+                self.code.emit(asm::sub_reg(t1, base_host, self.regs.mem));
+            }
+            self.code.emit(asm::sub_imm(asm::SP, 29, slot::FRAME, false));
+            self.code.emit(asm::ldur(30, 29, slot::offset(slot::BAIL)));
+            self.code.emit(asm::RET);
+        }
+        // Same, when `Home::Base` itself bailed out (its exact guest value is already in `t1`).
+        for bail in [self.shared.bail_base_framed, self.shared.bail_base_unframed] {
             self.code.bind(bail);
             self.code.emit(asm::sub_imm(asm::SP, 29, slot::FRAME, false));
             self.code.emit(asm::ldur(30, 29, slot::offset(slot::BAIL)));

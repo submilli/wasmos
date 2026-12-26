@@ -176,6 +176,11 @@ impl Windows {
         &self.groups
     }
 
+    /// Whether an access emitted at the start of `pc` would fall inside an exclusive window.
+    pub fn in_window(&self, pc: u64) -> bool {
+        self.inside.get(&pc).is_some_and(|&sides| sides & BEFORE != 0)
+    }
+
     /// General registers (`x0`..`x29`) read before an instruction with `BEFORE` or written
     /// after an instruction with `AFTER` in blocks matching `inside`. Any of these living in
     /// the frame would spoil the reservation.

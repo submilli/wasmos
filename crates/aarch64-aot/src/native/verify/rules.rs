@@ -7,6 +7,7 @@
 
 use wasmos_aarch64::decode::{xbit, Inst, Mode, Op, RegSet, LR, SP, ZR};
 
+use super::plain::Flow;
 use super::state::{First, Record, Second, State};
 use super::{Owned, Refused, Step, TableKind, Verifier, Why, TARGET};
 use crate::native::buffer::Trap;
@@ -15,11 +16,6 @@ use crate::native::{slot, NULL_PAGE};
 /// The most the stack pointer is from an address of the process: the largest constant an
 /// instruction adds.
 const DRIFT: u32 = 4095;
-/// `NZCV`, as `mrs` and `msr` name it.
-const NZCV: i64 = 0x5a10;
-
-/// Whether execution goes on behind an instruction, and where it branches to with what.
-type Flow = (bool, Option<(u32, State)>);
 
 impl Verifier<'_> {
     pub(super) fn refuse<T>(at: u32, why: Why) -> Result<T, Refused> {
@@ -27,8 +23,14 @@ impl Verifier<'_> {
     }
 
     /// Registers no instruction of the guest's names.
-    fn hosts(&self) -> RegSet {
-        xbit(self.owned.mem) | xbit(self.owned.stack) | xbit(18) | xbit(29) | xbit(LR) | xbit(SP)
+    pub(super) fn hosts(&self) -> RegSet {
+        xbit(self.owned.mem)
+            | xbit(self.owned.stack)
+            | self.owned.base.map_or(0, xbit)
+            | xbit(18)
+            | xbit(29)
+            | xbit(LR)
+            | xbit(SP)
     }
 
     /// The instruction `ahead` words on, if it is part of the same sequence: nothing
@@ -53,7 +55,7 @@ impl Verifier<'_> {
             if !ok {
                 return Self::refuse(at, Why::Access);
             }
-            if state.drift != 0 {
+            if !state.settled() {
                 return Self::refuse(at, Why::Stack);
             }
             return Ok(Step { words: 1, falls: Some(state), edge: Some((stub, state)) });
@@ -98,7 +100,7 @@ impl Verifier<'_> {
     }
 
     /// `rd = rn op rm`, 64 bits, nothing shifted.
-    fn reg(inst: &Inst, op: Op, rd: u8, rn: u8, rm: u8) -> bool {
+    pub(super) fn reg(inst: &Inst, op: Op, rd: u8, rn: u8, rm: u8) -> bool {
         let unshifted = inst.mode == Mode::Shifted && inst.shift == 0 && inst.amount == 0;
         inst.op == op && inst.sf && unshifted && inst.rd == rd && inst.rn == rn && inst.rm == rm
     }
@@ -156,7 +158,7 @@ impl Verifier<'_> {
 
     /// The sequences of more than one instruction, which are read as one.
     fn sequence(&self, at: u32, inst: &Inst, state: State) -> Result<Option<Step>, Refused> {
-        let Owned { mem, stack, t0, t1 } = self.owned;
+        let Owned { mem, stack, base, t0, t1 } = self.owned;
         let space = self.host.space();
         let done = |words: u32, state: State| Ok(Some(Step { words, falls: Some(state), edge: None }));
         let next = |ahead: u32| self.next(at, ahead);
@@ -171,17 +173,40 @@ impl Verifier<'_> {
                 return done(words, State { first, second: Second::Slot, ..state });
             }
         }
+        // A `Home::Base` register read as a guest number (`sub t0|t1, base, mem`) or written
+        // safely (`and base, rn, #space; add base, mem, base`).
+        if let Some(base) = base {
+            if (inst.rd == t0 || inst.rd == t1) && Self::reg(inst, Op::Sub, inst.rd, base, mem) {
+                let mut after = state;
+                if inst.rd == t0 {
+                    after.first = First::Anything;
+                } else {
+                    after.second = Second::Anything;
+                }
+                return done(1, after);
+            }
+            if inst.rd == base && inst.op == Op::And {
+                let cut = Self::imm(inst, Op::And, base, inst.rn, space) && xbit(inst.rn) & self.hosts() == 0;
+                let based = next(1).is_some_and(|add| Self::reg(&add, Op::Add, base, mem, base));
+                return if cut && based { done(2, state) } else { Self::refuse(at, Why::Register) };
+            }
+        }
         // The stack pointer as a number, and the test that it is an address of the process.
         if (inst.rd == t0 || inst.rd == t1) && Self::reg(inst, Op::Sub, inst.rd, stack, mem) {
+            let is_lsr = |u: &Inst| {
+                (u.op, u.sf, u.rd, u.rn) == (Op::Ubfm, true, t1, t1)
+                    && u32::from(u.amount) == self.host.address_bits
+                    && u.flags == 63
+            };
             let lowered = next(1).is_some_and(|sub| Self::imm(&sub, Op::Sub, t1, t1, NULL_PAGE));
-            let shifted = next(2).is_some_and(|lsr| {
-                let all = (lsr.op, lsr.sf, lsr.rd, lsr.rn) == (Op::Ubfm, true, t1, t1);
-                all && u32::from(lsr.amount) == self.host.address_bits && lsr.flags == 63
-            });
             let mut after = state;
-            if inst.rd == t1 && lowered && shifted {
+            if inst.rd == t1 && lowered && next(2).is_some_and(|u| is_lsr(&u)) {
                 after.second = Second::StackTest;
                 return done(3, after);
+            }
+            if inst.rd == t1 && next(1).is_some_and(|u| is_lsr(&u)) {
+                after.second = Second::StackHiTest;
+                return done(2, after);
             }
             if inst.rd == t0 {
                 after.first = First::Anything;
@@ -196,7 +221,11 @@ impl Verifier<'_> {
             let cut = next(1).is_some_and(|and| Self::imm(&and, Op::And, stack, stack, space));
             let based = next(2).is_some_and(|add| Self::reg(&add, Op::Add, stack, mem, stack));
             let raised = next(3).is_some_and(|add| Self::imm(&add, Op::Add, stack, stack, NULL_PAGE));
-            return if from && cut && based && raised { done(4, State { drift: 0, ..state }) } else { Self::refuse(at, Why::Stack) };
+            return if from && cut && based && raised {
+                done(4, State { lo_drift: 0, hi_drift: 0, ..state })
+            } else {
+                Self::refuse(at, Why::Stack)
+            };
         }
         // Back to the function that entered the code, with the host stack as that left it and
         // the place it left in its slot, which nothing else reads or writes: every record on
@@ -206,7 +235,7 @@ impl Verifier<'_> {
             let back = next(1).is_some_and(|load| Self::load(&load, LR, 29, i64::from(slot::offset(slot::RETURN))));
             let bail = next(1).is_some_and(|load| Self::load(&load, LR, 29, i64::from(slot::offset(slot::BAIL))));
             let ret = next(2).is_some_and(|ret| ret.op == Op::Ret && ret.rn == LR);
-            return if ret && ((back && state.drift == 0) || bail) {
+            return if ret && ((back && state.settled()) || bail) {
                 Ok(Some(Step { words: 3, falls: None, edge: None }))
             } else {
                 Self::refuse(at, Why::Stack)
@@ -217,11 +246,11 @@ impl Verifier<'_> {
 
     /// The single instructions that name a register of the host's, and the branches.
     fn host_form(&self, at: u32, inst: &Inst, state: &mut State) -> Result<Option<Flow>, Refused> {
-        let Owned { mem, stack, t0, t1 } = self.owned;
+        let Owned { mem, stack, base: base_reg, t0, t1 } = self.owned;
         let (uses, defs) = inst.uses_defs();
         let goes_on = Ok(Some((true, None)));
         let ends = Ok(Some((false, None)));
-        let settled = |state: &State| if state.drift == 0 { Ok(()) } else { Self::refuse(at, Why::Stack) };
+        let settled = |state: &State| if state.settled() { Ok(()) } else { Self::refuse(at, Why::Stack) };
         match inst.op {
             // Turning a cut guest offset in `t0` into a host address of the memory.
             Op::Add if state.first == First::Offset && Self::reg(inst, Op::Add, t0, mem, t0) => {
@@ -238,8 +267,17 @@ impl Verifier<'_> {
             // The stack pointer moved by a constant.
             Op::Add | Op::Sub if inst.rd == stack => {
                 let small = inst.sf && inst.mode == Mode::Imm && inst.rn == stack && (0..=i64::from(DRIFT)).contains(&inst.imm);
-                state.drift = state.drift.saturating_add(inst.imm as u32);
-                if small && state.drift <= DRIFT { goes_on } else { Self::refuse(at, Why::Stack) }
+                let d = inst.imm as i32;
+                let lim = DRIFT as i32;
+                let neg_lim = lim.saturating_neg();
+                if inst.op == Op::Sub {
+                    state.lo_drift = state.lo_drift.saturating_add(d);
+                    state.hi_drift = state.hi_drift.saturating_sub(d).max(neg_lim);
+                } else {
+                    state.lo_drift = state.lo_drift.saturating_sub(d).max(neg_lim);
+                    state.hi_drift = state.hi_drift.saturating_add(d);
+                }
+                if small && state.lo_drift <= lim && state.hi_drift <= lim { goes_on } else { Self::refuse(at, Why::Stack) }
             }
             // A slot of the frame.
             Op::Ldr | Op::Str if inst.rn == 29 => {
@@ -321,12 +359,17 @@ impl Verifier<'_> {
                     return Self::refuse(at, Why::Register);
                 }
                 let mut taken = *state;
-                // The test of the stack pointer: zero is an address of the process.
-                if state.second == Second::StackTest && inst.rd == t1 && matches!(inst.op, Op::Cbz | Op::Cbnz) {
-                    if inst.op == Op::Cbz {
-                        taken.drift = 0;
-                    } else {
-                        state.drift = 0;
+                // The test of the stack pointer: zero proves the tested bound(s).
+                if inst.rd == t1 && matches!(inst.op, Op::Cbz | Op::Cbnz) {
+                    let second = state.second;
+                    let zero = if inst.op == Op::Cbz { &mut taken } else { &mut *state };
+                    match second {
+                        Second::StackTest => {
+                            zero.lo_drift = zero.lo_drift.min(0);
+                            zero.hi_drift = zero.hi_drift.min(0);
+                        }
+                        Second::StackHiTest => zero.hi_drift = zero.hi_drift.min(0),
+                        _ => {}
                     }
                 }
                 // A nonzero table entry tested for bit 0: 1 needs a frame, 0 does not.
@@ -402,8 +445,9 @@ impl Verifier<'_> {
                     return goes_on;
                 }
                 let base = xbit(inst.rn);
-                let through =
-                    (inst.rn == t0 && state.first == First::Memory && inst.imm >= 0) || inst.rn == stack;
+                let through = (inst.rn == t0 && state.first == First::Memory && inst.imm >= 0)
+                    || inst.rn == stack
+                    || (base_reg == Some(inst.rn) && inst.imm >= 0);
                 let others = (uses | defs) & !base & self.hosts() == 0;
                 if !through || inst.mode != Mode::Imm || defs & base != 0 {
                     return Self::refuse(at, Why::Access);
@@ -414,89 +458,16 @@ impl Verifier<'_> {
                 if self.traps.get(&at) != Some(&Trap::Memory) {
                     return Self::refuse(at, Why::TrapSite);
                 }
+                // An unconditional trapping access at `[stack + imm]` (`-512 <= imm <= 0`)
+                // lies above `mem` (`NULL_PAGE - DRIFT - 512 > 0`); not trapping in the
+                // `PROT_NONE` null page proves `stack + imm >= mem + NULL_PAGE`.
+                if inst.rn == stack && (-512..=0).contains(&inst.imm) && !matches!(inst.op, Op::Stxr | Op::Stxp) {
+                    state.lo_drift = state.lo_drift.min(inst.imm as i32);
+                }
                 self.computed(inst, state);
                 goes_on
             }
             _ => Ok(None),
         }
-    }
-
-    fn accesses(&self, inst: &Inst) -> bool {
-        use Op::*;
-        let pairs = matches!(inst.op, Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV);
-        let exclusive = matches!(inst.op, Ldxr | Stxr | Ldxp | Stxp);
-        let lse = matches!(inst.op, Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset)
-            || matches!(inst.op, Ldsmax | Ldsmin | Ldumax | Ldumin);
-        pairs || exclusive || (self.host.lse && lse) || matches!(inst.op, SimdLoad | SimdStore)
-    }
-
-    /// What is known of the code's two registers after `inst` wrote what it writes.
-    fn computed(&self, inst: &Inst, state: &mut State) {
-        let (_, defs) = inst.uses_defs();
-        if defs & xbit(self.owned.t0) != 0 {
-            state.first = First::Anything;
-        }
-        if defs & xbit(self.owned.t1) != 0 {
-            state.second = Second::Anything;
-        }
-    }
-
-    /// An instruction of the guest's: one that computes with registers, and with none of
-    /// the host's.
-    fn plain(&self, at: u32, inst: &Inst, state: &mut State) -> Result<Flow, Refused> {
-        use Op::*;
-        let Owned { t0, t1, .. } = self.owned;
-        let (uses, defs) = inst.uses_defs();
-        let allowed = match inst.op {
-            Add | Adds | Sub | Subs | Adc | Adcs | Sbc | Sbcs => true,
-            And | Ands | Orr | Eor | Bic | Bics | Orn | Eon => true,
-            MovImm | Movk | Sbfm | Bfm | Ubfm | Extr => true,
-            Lslv | Lsrv | Asrv | Rorv | Udiv | Sdiv => true,
-            Madd | Msub | Smaddl | Smsubl | Umaddl | Umsubl | Smulh | Umulh => true,
-            Rbit | Rev16 | Rev32 | Rev | Clz | Cls => true,
-            Csel | Csinc | Csinv | Csneg | Ccmn | Ccmp | Crc32 | Crc32c => true,
-            Fmov | Fabs | Fneg | Fsqrt | Fcvt | Frint => true,
-            Fadd | Fsub | Fmul | Fdiv | Fnmul | Fmax | Fmin | Fmaxnm | Fminnm => true,
-            Fmadd | Fmsub | Fnmadd | Fnmsub | Fcmp | Fccmp | Fcsel | FmovImm => true,
-            Scvtf | Ucvtf | Fcvts | Fcvtu | FmovToInt | FmovFromInt => true,
-            SimdV | SimdFromX | SimdToX | Clrex => true,
-            // An address of this code, for the code's own use.
-            Adr | Adrp => inst.rd == t0 || inst.rd == t1,
-            // The flags are the guest's; every other system register is the host's.
-            Mrs | Msr => inst.imm == NZCV,
-            // Everything that reaches memory or branches was tried before this, and the
-            // rest asks something of the host.
-            Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV => false,
-            Ldxr | Stxr | Ldxp | Stxp | Cas | Casp => false,
-            Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => false,
-            SimdLoad | SimdStore => false,
-            B | Bl | Bcond | Cbz | Cbnz | Tbz | Tbnz | Br | Blr | Ret => false,
-            Svc | Brk | Nop | DcZva | IcIvau | Illegal => false,
-        };
-        if !allowed {
-            return Self::refuse(at, Why::Instruction);
-        }
-        if (uses | defs) & self.hosts() != 0 {
-            return Self::refuse(at, Why::Register);
-        }
-        // From an entry of the table to the code it stands for, and past the flag in it.
-        let code = match (state.first, state.second) {
-            (First::EntryUnframed, Second::Slot) if Self::reg(inst, Add, t0, t1, t0) => Some(First::CodeUnframed),
-            (First::EntryFramed, Second::Slot) if Self::reg(inst, Add, t0, t1, t0) => Some(First::CodeFlagged),
-            (First::CodeFlagged, _) if Self::imm(inst, Sub, t0, t0, 1) => Some(First::CodeFramed),
-            _ => None,
-        };
-        let cut = inst.op == And
-            && inst.sf
-            && inst.mode == Mode::Imm
-            && inst.rd == t0
-            && inst.imm as u64 & !self.host.space() == 0;
-        self.computed(inst, state);
-        if let Some(code) = code {
-            state.first = code;
-        } else if cut {
-            state.first = First::Offset;
-        }
-        Ok((true, None))
     }
 }

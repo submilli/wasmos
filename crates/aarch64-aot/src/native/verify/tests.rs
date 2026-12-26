@@ -7,7 +7,7 @@ use super::{verify, Owned, Why};
 use crate::native::buffer::{Blob, Trap};
 use crate::native::{header, slot, Host};
 
-pub(super) const OWNED: Owned = Owned { mem: 23, stack: 22, t0: 26, t1: 28 };
+pub(super) const OWNED: Owned = Owned { mem: 23, stack: 22, base: None, t0: 26, t1: 28 };
 pub(super) const HOST: Host = Host { address_bits: 38, lse: true };
 const HOST_NO_LSE: Host = Host { address_bits: 38, lse: false };
 pub(super) const SPACE: u64 = (1 << 38) - 1;

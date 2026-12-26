@@ -170,9 +170,9 @@ impl Thunk<'_> {
     }
 
     /// The thread's registers, from the globals to where the guest's code has them.
-    /// Uses `x30`. With `tested`, a stack pointer that is no address of the process goes
-    /// there; without, it was tested before.
-    fn load_registers(&mut self, tested: Option<Label>) -> Option<()> {
+    /// Uses `x30`. With `tested = Some((lost_sp, lost_base))`, an out-of-range stack pointer
+    /// or [`Home::Base`] register branches there; without, both were tested before.
+    fn load_registers(&mut self, tested: Option<(Label, Label)>) -> Option<()> {
         let (t0, mem) = (self.regs.t0, self.regs.mem);
         // What the engine wants the code to stop at may have moved.
         self.slot_load(t0, slot::VMCTX);
@@ -192,7 +192,9 @@ impl Thunk<'_> {
             self.code.emit(asm::ldr_q(reg, 30, self.global(first, Layout::v_global(reg), 16)?));
         }
         self.slot_load(mem, slot::MEM);
-        for reg in (0..31).chain([SP]) {
+        // Load all plain/frame registers first so that if `Base` or `SP` fails its range
+        // check on helper return, every other register is already loaded for `bail`.
+        for reg in 0..31_u8 {
             let offset = self.global(first, Layout::x_global(reg), 8)?;
             match self.regs.home(reg) {
                 Home::Reg(host) => self.code.emit(asm::ldr(host, 30, offset)),
@@ -200,28 +202,41 @@ impl Thunk<'_> {
                     self.code.emit(asm::ldr(t0, 30, offset));
                     self.slot_store(t0, slot::GUEST.checked_add(n)?);
                 }
-                // As the code keeps it (`value`): the address of the memory and its
-                // null page, plus the stack pointer less the null page, cut to the size
-                // of the address space.
-                Home::Stack(host) => {
-                    self.code.emit(asm::ldr(t0, 30, offset));
-                    self.code.emit(asm::sub_imm(t0, t0, NULL_PAGES, true));
-                    if let Some(tested) = tested {
-                        self.code.emit(asm::lsr(self.regs.t1, t0, self.bits));
-                        self.code.cbz(true, true, self.regs.t1, tested);
-                    }
-                    self.code.emit(asm::and_imm(host, t0, self.space)?);
-                    self.code.emit(asm::add_reg(host, mem, host));
-                    self.code.emit(asm::add_imm(host, host, NULL_PAGES, true));
-                }
+                Home::Base(_) | Home::Stack(_) => {}
             }
+        }
+        if let Some((base_reg, host)) = self.regs.base() {
+            let offset = self.global(first, Layout::x_global(base_reg), 8)?;
+            self.code.emit(asm::ldr(t0, 30, offset));
+            if let Some((_, lost_base)) = tested {
+                self.code.emit(asm::lsr(self.regs.t1, t0, self.bits));
+                self.code.cbz(true, true, self.regs.t1, lost_base);
+            }
+            self.code.emit(asm::and_imm(host, t0, self.space)?);
+            self.code.emit(asm::add_reg(host, mem, host));
+        }
+        let sp_offset = self.global(first, Layout::x_global(SP), 8)?;
+        if let Home::Stack(host) = self.regs.home(SP) {
+            // As the code keeps it (`value`): the address of the memory and its
+            // null page, plus the stack pointer less the null page, cut to the size
+            // of the address space.
+            self.code.emit(asm::ldr(t0, 30, sp_offset));
+            self.code.emit(asm::sub_imm(t0, t0, NULL_PAGES, true));
+            if let Some((lost_sp, _)) = tested {
+                self.code.emit(asm::lsr(self.regs.t1, t0, self.bits));
+                self.code.cbz(true, true, self.regs.t1, lost_sp);
+            }
+            self.code.emit(asm::and_imm(host, t0, self.space)?);
+            self.code.emit(asm::add_reg(host, mem, host));
+            self.code.emit(asm::add_imm(host, host, NULL_PAGES, true));
         }
         Some(())
     }
 
-    /// The other way. Uses `x30` and the code's two registers. With `sp_in_addr`, the guest
-    /// stack pointer is taken from `slot::ADDR` instead of `host_sp - mem`.
-    fn store_registers(&mut self, sp_in_addr: bool) -> Option<()> {
+    /// The other way. Uses `x30` and `t0` (leaving `t1` untouched). With `from_bail`, the
+    /// guest stack pointer is taken from `slot::ADDR` and any [`Home::Base`] guest value is
+    /// taken from `t1`.
+    fn store_registers(&mut self, from_bail: bool) -> Option<()> {
         let t0 = self.regs.t0;
         let first = self.globals()?;
         self.code.emit(asm::mrs(t0, SysReg::NZCV));
@@ -242,12 +257,20 @@ impl Thunk<'_> {
                     self.code.emit(asm::str(t0, 30, offset));
                 }
                 Home::Stack(host) => {
-                    if sp_in_addr {
+                    if from_bail {
                         self.slot_load(t0, slot::ADDR);
                     } else {
                         self.code.emit(asm::sub_reg(t0, host, self.regs.mem));
                     }
                     self.code.emit(asm::str(t0, 30, offset));
+                }
+                Home::Base(host) => {
+                    if from_bail {
+                        self.code.emit(asm::str(self.regs.t1, 30, offset));
+                    } else {
+                        self.code.emit(asm::sub_reg(t0, host, self.regs.mem));
+                        self.code.emit(asm::str(t0, 30, offset));
+                    }
                 }
             }
         }
@@ -330,8 +353,8 @@ fn entry(regs: &Regs, vm: &Vm, host: Host, loop_back: bool) -> Option<Blob> {
     let mut thunk = Thunk::new(regs, vm, host);
     let [limit, store, other] = SCRATCH;
     let (overflow, compiled) = (thunk.code.label(), thunk.code.label());
-    // The guest's code has the stack pointer as an address of the memory. With one that
-    // is none, compiled code runs instead, which has it as a number.
+    // The guest's code has the stack pointer (and any `Home::Base` register) as an address
+    // of the memory. With one that is out of range, compiled code runs instead.
     let stack = *vm.globals.get(Layout::x_global(SP) as usize)?;
     let first = thunk.first_global(other, VMCTX, limit)?;
     thunk.code.emit_all(mov_imm(limit, u64::from(stack.checked_sub(first)?)).as_slice());
@@ -340,6 +363,15 @@ fn entry(regs: &Regs, vm: &Vm, host: Host, loop_back: bool) -> Option<Blob> {
     thunk.code.emit(asm::sub_imm(other, other, NULL_PAGES, true));
     thunk.code.emit(asm::lsr(other, other, thunk.bits));
     thunk.code.cbz(true, true, other, compiled);
+    if let Some((base_reg, _)) = regs.base() {
+        let base = *vm.globals.get(Layout::x_global(base_reg) as usize)?;
+        let first = thunk.first_global(other, VMCTX, limit)?;
+        thunk.code.emit_all(mov_imm(limit, u64::from(base.checked_sub(first)?)).as_slice());
+        thunk.code.emit(asm::add_reg(other, other, limit));
+        thunk.load(other, other, 0)?;
+        thunk.code.emit(asm::lsr(other, other, thunk.bits));
+        thunk.code.cbz(true, true, other, compiled);
+    }
     thunk.code.emit(asm::stp(asm::Index::Pre, 29, 30, asm::SP, -16));
     thunk.code.emit(asm::add_imm(29, asm::SP, 0, false));
     thunk.code.emit(asm::sub_imm(asm::SP, asm::SP, FRAME, false));
@@ -386,6 +418,9 @@ fn entry(regs: &Regs, vm: &Vm, host: Host, loop_back: bool) -> Option<Blob> {
     }
     thunk.code.emit(asm::sub_reg(regs.t1, regs.stack(), regs.mem));
     thunk.slot_store(regs.t1, slot::ADDR);
+    if let Some((_, base_host)) = regs.base() {
+        thunk.code.emit(asm::sub_reg(regs.t1, base_host, regs.mem));
+    }
     thunk.code.bind(bail);
     thunk.slot_store(regs.t0, slot::ARG);
     thunk.store_registers(true)?;
@@ -420,21 +455,37 @@ pub fn helper(regs: &Regs, vm: &Vm, host: Host, helper: Helper) -> Option<Blob> 
     thunk.code.call(Callee::Compiled(helper));
     thunk.slot_store(RESULT, slot::ARG);
     thunk.code_directory()?;
-    // The function may have changed the stack pointer, as `rt_sigreturn` or a compiled
-    // function can. If it is outside the process, leave own code via `slot::BAIL` with the
-    // exact guest stack pointer in `slot::ADDR` and the returned guest PC in `t0`.
-    let lost = thunk.code.label();
-    thunk.load_registers(Some(lost))?;
+    // The function may have changed the stack pointer or `Home::Base` register, as
+    // `rt_sigreturn` or a compiled function can. If either is outside the process, leave
+    // own code via `slot::BAIL` with exact guest `sp` in `slot::ADDR`, exact guest `base`
+    // in `t1` (if active), and the returned guest PC in `t0`.
+    let (lost_sp, lost_base) = (thunk.code.label(), thunk.code.label());
+    thunk.load_registers(Some((lost_sp, lost_base)))?;
     thunk.slot_load(regs.t0, slot::ARG);
     thunk.code.emit(asm::ldp(asm::Index::Post, 30, regs.t1, asm::SP, 16));
     thunk.code.emit(asm::RET);
-    thunk.code.bind(lost);
+    thunk.code.bind(lost_sp);
     thunk.code.emit(asm::add_imm(regs.t0, regs.t0, NULL_PAGES, true));
     thunk.slot_store(regs.t0, slot::ADDR);
+    if let Some((_, base_host)) = regs.base() {
+        thunk.code.emit(asm::sub_reg(regs.t1, base_host, regs.mem));
+    }
     thunk.slot_load(regs.t0, slot::ARG);
     thunk.code.emit(asm::sub_imm(asm::SP, 29, FRAME, false));
     thunk.slot_load(30, slot::BAIL);
     thunk.code.emit(asm::RET);
+    if regs.base().is_some() {
+        let first = *vm.globals.get(Layout::FIRST_DEFINED_GLOBAL as usize)?;
+        let sp_offset = thunk.global(first, Layout::x_global(SP), 8)?;
+        thunk.code.bind(lost_base);
+        thunk.code.emit(asm::mov_reg(regs.t1, regs.t0));
+        thunk.code.emit(asm::ldr(regs.t0, 30, sp_offset));
+        thunk.slot_store(regs.t0, slot::ADDR);
+        thunk.slot_load(regs.t0, slot::ARG);
+        thunk.code.emit(asm::sub_imm(asm::SP, 29, FRAME, false));
+        thunk.slot_load(30, slot::BAIL);
+        thunk.code.emit(asm::RET);
+    }
     thunk.code.finish().ok()
 }
 

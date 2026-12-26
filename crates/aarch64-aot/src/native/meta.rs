@@ -19,7 +19,7 @@ use super::slot;
 /// Trailer magic word (`"A64M"` in little-endian).
 const MAGIC: u32 = 0x4d34_3641;
 /// Format version tag.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// A borrowing loop's guest PC range and register loans (`native::lend`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +43,7 @@ fn encode_home(home: Home) -> u8 {
         Home::Reg(host) => host & 0x3f,
         Home::Frame(n) => 0x40 | (n & 0x3f),
         Home::Stack(host) => 0x80 | (host & 0x3f),
+        Home::Base(host) => 0xc0 | (host & 0x3f),
     }
 }
 
@@ -52,6 +53,7 @@ fn decode_home(byte: u8) -> Option<Home> {
         0x00 => Some(Home::Reg(val)),
         0x40 => Some(Home::Frame(val)),
         0x80 => Some(Home::Stack(val)),
+        0xc0 => Some(Home::Base(val)),
         _ => None,
     }
 }
@@ -224,12 +226,12 @@ pub fn recover_cpu(
         let val = match regs.home(reg) {
             Home::Reg(h) => read_host(h)?,
             Home::Frame(n) => read_slot(slot::GUEST.checked_add(n)?)?,
-            Home::Stack(h) => read_host(h)?.wrapping_sub(mem_base),
+            Home::Stack(h) | Home::Base(h) => read_host(h)?.wrapping_sub(mem_base),
         };
         cpu.set_x(reg, val);
     }
     let sp = match regs.home(SP) {
-        Home::Stack(h) => read_host(h)?.wrapping_sub(mem_base),
+        Home::Stack(h) | Home::Base(h) => read_host(h)?.wrapping_sub(mem_base),
         Home::Reg(h) => read_host(h)?,
         Home::Frame(n) => read_slot(slot::GUEST.checked_add(n)?)?,
     };
@@ -254,7 +256,8 @@ mod tests {
         let mut counts = [1000_u64; 31];
         counts[3] = 0;
         counts[4] = 0;
-        let canon = Regs::assign(&counts);
+        let canon = Regs::assign_with_base(&counts, Some(28));
+        assert!(matches!(canon.home(28), Home::Base(_)));
         let mut uses = [50_u64; 31];
         uses[3] = 900;
         uses[27] = 0;
@@ -297,7 +300,7 @@ mod tests {
             match local.home(reg) {
                 Home::Reg(h) => host_x[usize::from(h)] = val,
                 Home::Frame(n) => set_slot(slot::GUEST + n, val),
-                Home::Stack(h) => host_x[usize::from(h)] = mem_base + val,
+                Home::Stack(h) | Home::Base(h) => host_x[usize::from(h)] = mem_base + val,
             }
         }
         let mut host_v = [0_u128; 32];

@@ -88,7 +88,7 @@ impl Emit<'_> {
         if self.held == held && held.is_some_and(|h| defs & h.key.regs() != 0) {
             self.held = None;
         }
-        self.range.update(pc, inst, defs, self.drift, self.host.address_bits);
+        self.range.update(pc, inst, defs, self.hi_drift.max(0) as u32, self.host.address_bits);
         result
     }
 
@@ -118,9 +118,9 @@ impl Emit<'_> {
                 framed.push(reg);
             }
         }
-        // What is read first: each of those needs a register to itself. Put `SP` last among
-        // writes so any other destination is stored before `stack_written` could bail out.
-        framed.sort_by_key(|&reg| (uses & xbit(reg) == 0, reg == SP));
+        // What is read first: each of those needs a register to itself. Put `SP` / `Base` last
+        // among writes so any other destination is stored before a bailout can happen.
+        framed.sort_by_key(|&reg| (uses & xbit(reg) == 0, reg == SP || self.regs.is_base(reg)));
         let mut stand_ins: Vec<(Reg, u8)> = Vec::new();
         let mut free = free.iter().copied();
         for reg in framed {

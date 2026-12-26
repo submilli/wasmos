@@ -38,6 +38,8 @@ pub struct ThunkVm<'a> {
     pub epoch: u32,
     pub deadline: u32,
     pub stack_limit: u32,
+    /// Guest general register (`0..30`) kept as `Home::Base`, if any.
+    pub base_reg: Option<u8>,
 }
 
 /// Abstract value of a general-purpose host register (`x0`..`x30`) or frame slot.
@@ -97,6 +99,14 @@ pub(super) enum Val {
     GuestSpBased,
     /// `MemBase + ((GuestSp - NULL_PAGE) & space) + NULL_PAGE`.
     ValidStack,
+    /// Raw guest base register read from its global.
+    GuestBase,
+    /// `GuestBase >> address_bits` (0 iff `GuestBase` is in `[0, 2^address_bits)`).
+    GuestBaseTest,
+    /// `GuestBase & space` (after `GuestBase` was tested).
+    GuestBaseCut,
+    /// `MemBase + (GuestBase & space)`.
+    ValidBase,
     /// Host `FPCR` saved before switching to the guest floating-point model.
     HostFpcr,
     /// Address of word `target` in this thunk (`adr`).
@@ -153,13 +163,14 @@ pub(super) struct ThunkState {
     pub sp: SpState,
     pub fpcr: Fpcr,
     pub guest_sp_checked: bool,
+    pub guest_base_checked: bool,
     pub headroom_checked: Option<u64>,
     pub called: bool,
 }
 
 impl ThunkState {
     /// State at word 0 of `kind`.
-    pub fn initial(kind: ThunkKind, mem: u8, stack: u8, has_code_directory: bool) -> Self {
+    pub fn initial(kind: ThunkKind, mem: u8, stack: u8, base: Option<u8>, has_code_directory: bool) -> Self {
         let mut x = [Val::Any; 31];
         let mut d_saved = [DVal::Any; 8];
         let mut slots = [Val::Any; slot::COUNT as usize];
@@ -189,6 +200,7 @@ impl ThunkState {
                     sp: SpState::Entry,
                     fpcr: Fpcr::Host,
                     guest_sp_checked: false,
+                    guest_base_checked: base.is_none(),
                     headroom_checked: None,
                     called: false,
                 }
@@ -201,6 +213,11 @@ impl ThunkState {
                 }
                 if let Some(cell) = x.get_mut(usize::from(stack)) {
                     *cell = Val::ValidStack;
+                }
+                if let Some(base) = base {
+                    if let Some(cell) = x.get_mut(usize::from(base)) {
+                        *cell = Val::ValidBase;
+                    }
                 }
                 let set = |slots: &mut [Val], s: u8, v: Val| {
                     if let Some(cell) = slots.get_mut(usize::from(s)) {
@@ -229,6 +246,7 @@ impl ThunkState {
                     sp: SpState::HelperEntry,
                     fpcr: Fpcr::Guest,
                     guest_sp_checked: true,
+                    guest_base_checked: true,
                     headroom_checked: None,
                     called: false,
                 }
@@ -276,13 +294,14 @@ impl ThunkState {
             sp: self.sp,
             fpcr: self.fpcr,
             guest_sp_checked: self.guest_sp_checked && other.guest_sp_checked,
+            guest_base_checked: self.guest_base_checked && other.guest_base_checked,
             headroom_checked,
             called: self.called && other.called,
         })
     }
 
     /// State after `bl Callee::Code` returns in an entry thunk.
-    pub fn after_code_call(&self, mem: u8, stack: u8) -> Self {
+    pub fn after_code_call(&self, mem: u8, stack: u8, base: Option<u8>) -> Self {
         let mut x = [Val::Any; 31];
         x[29] = Val::FramePtr;
         if let Some(cell) = x.get_mut(usize::from(mem)) {
@@ -290,6 +309,11 @@ impl ThunkState {
         }
         if let Some(cell) = x.get_mut(usize::from(stack)) {
             *cell = Val::ValidStack;
+        }
+        if let Some(base) = base {
+            if let Some(cell) = x.get_mut(usize::from(base)) {
+                *cell = Val::ValidBase;
+            }
         }
         let mut slots = [Val::Any; slot::COUNT as usize];
         for keep in [
@@ -317,13 +341,14 @@ impl ThunkState {
             sp: SpState::Framed,
             fpcr: Fpcr::Guest,
             guest_sp_checked: self.guest_sp_checked,
+            guest_base_checked: self.guest_base_checked,
             headroom_checked: self.headroom_checked,
             called: true,
         }
     }
 
     /// State after `bl Callee::Compiled(helper)` returns in a helper thunk.
-    pub fn after_helper_call(&self) -> Self {
+    pub fn after_helper_call(&self, has_base: bool) -> Self {
         let mut x = [Val::Any; 31];
         x[29] = Val::FramePtr;
         let mut slots = [Val::Any; slot::COUNT as usize];
@@ -342,6 +367,7 @@ impl ThunkState {
             sp: SpState::HelperRecord,
             fpcr: Fpcr::Host,
             guest_sp_checked: false,
+            guest_base_checked: !has_base,
             headroom_checked: None,
             called: true,
         }

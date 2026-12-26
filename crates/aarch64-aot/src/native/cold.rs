@@ -35,6 +35,9 @@ pub(super) enum Stub {
     /// An instruction set the stack pointer (`guest`) to a value outside the process: leave
     /// own code at `next_pc` with `guest` as `sp` so execution faults only if `sp` is used.
     BadStack { at: Label, next_pc: u64, guest: u8 },
+    /// An instruction set the [`Home::Base`](super::Home::Base) register (`guest`) to a value
+    /// outside `[0, 2^address_bits)`: leave own code at `next_pc` with exact guest `sp` and `base`.
+    BadBase { at: Label, next_pc: u64, guest: u8 },
     /// A call of framed code (or `shared.miss_framed`): push a frame and jump to `t0`.
     CallMid { at: Label, guest_rn: Reg, back: Label },
     /// A jump from an unframed function to framed code (or `shared.miss_framed`).
@@ -130,12 +133,16 @@ impl Emit<'_> {
         }
     }
 
-    /// Puts the record of a function with a frame on the host stack, and goes to `overflow`
-    /// if that took the stack below the code's limit. Uses `t1`.
-    pub(super) fn push_record(&mut self, overflow: Label) {
-        let t1 = self.regs.t1;
+    /// Puts the record of a function with a frame on the host stack without checking the limit
+    /// (used at entry when the limit check is deferred to calling paths).
+    pub(super) fn push_record_only(&mut self) {
         let link = self.regs.link();
         self.code.emit(asm::stp(asm::Index::Pre, 30, link, asm::SP, -16));
+    }
+
+    /// Goes to `overflow` if the host stack is below `slot::LIMIT`. Uses `t1`.
+    pub(super) fn check_limit(&mut self, overflow: Label) {
+        let t1 = self.regs.t1;
         self.code.emit(asm::ldur(t1, 29, slot::offset(slot::LIMIT)));
         self.code.emit(asm::sub_ext(t1, asm::SP, t1, 3, 0));
         if self.f.very_near {
@@ -144,6 +151,13 @@ impl Emit<'_> {
             self.code.emit(asm::lsr(t1, t1, 63));
             self.jump_if_not_zero(t1, overflow);
         }
+    }
+
+    /// Puts the record of a function with a frame on the host stack, and goes to `overflow`
+    /// if that took the stack below the code's limit. Uses `t1`.
+    pub(super) fn push_record(&mut self, overflow: Label) {
+        self.push_record_only();
+        self.check_limit(overflow);
     }
 
     /// The engine's preemption check, at the start of the block at `pc`: a single load from
@@ -276,6 +290,21 @@ impl Emit<'_> {
                 self.give_back();
                 self.mov(t0, next_pc);
                 self.code.b(if self.f.framed { self.shared.bail_framed } else { self.shared.bail_unframed });
+            }
+            Stub::BadBase { at, next_pc, guest } => {
+                self.code.bind(at);
+                if guest != t1 {
+                    self.code.emit(asm::mov_reg(t1, guest));
+                }
+                self.code.emit(asm::sub_reg(t0, self.regs.stack(), self.regs.mem));
+                self.code.emit(asm::stur(t0, 29, slot::offset(slot::ADDR)));
+                self.give_back();
+                self.mov(t0, next_pc);
+                self.code.b(if self.f.framed {
+                    self.shared.bail_base_framed
+                } else {
+                    self.shared.bail_base_unframed
+                });
             }
             Stub::CallMid { at, guest_rn, back } => {
                 self.code.bind(at);

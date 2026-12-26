@@ -52,7 +52,7 @@ pub(super) struct RegionEmit<'a> {
     pub return_poll: Label,
     pub stubs: Vec<RegionStub>,
     pub checked: u64,
-    pub held: Option<(super::emit::Held, i64)>,
+    pub held: Option<(super::memory::Held, i64)>,
     pub dirty: RegSet,
 }
 

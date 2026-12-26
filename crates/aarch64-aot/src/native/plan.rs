@@ -40,6 +40,10 @@ pub enum Home {
     /// is that less where the memory is, and it is cut to the size of the address space
     /// whenever it is written (`memory`).
     Stack(u8),
+    /// A read-mostly base pointer (such as Go's `g` register `x28`): a host register holds
+    /// `mem + (guest & space)` with `0 <= guest < 2^address_bits` and zero drift, so any
+    /// non-negative immediate access through it is a single instruction.
+    Base(u8),
 }
 
 /// A host register a function has another guest register in than the program has: one
@@ -68,10 +72,23 @@ pub struct Regs {
 impl Regs {
     /// From how often the program names each of `x0`..`x30`.
     pub fn assign(counts: &[u64; 31]) -> Self {
+        Self::assign_with_base(counts, None)
+    }
+
+    /// Like [`Self::assign`], also keeping `base` (if any, `!= LR`) as [`Home::Base`].
+    pub fn assign_with_base(counts: &[u64; 31], base: Option<Reg>) -> Self {
+        let base = base.filter(|&r| r < LR);
         let mut order: Vec<u8> = (0..31).collect();
-        // The link register first: the code compares it with what a caller expects, with
-        // no register to spare for it.
-        let used = |reg: u8| if reg == LR { u64::MAX } else { counts.get(usize::from(reg)).copied().unwrap_or(0) };
+        // The link register first (and `base` right after): both stay in host registers.
+        let used = |reg: u8| {
+            if reg == LR {
+                u64::MAX
+            } else if base == Some(reg) {
+                u64::MAX - 1
+            } else {
+                counts.get(usize::from(reg)).copied().unwrap_or(0)
+            }
+        };
         order.sort_by_key(|&reg| (std::cmp::Reverse(used(reg)), reg));
         let mut pool: Vec<u8> = POOL.to_vec();
         let mut home = [Home::Frame(0); 32];
@@ -86,7 +103,8 @@ impl Regs {
             match pool.iter().position(|&host| host == reg) {
                 Some(at) => {
                     pool.remove(at);
-                    set(reg, Home::Reg(reg));
+                    let place = if base == Some(reg) { Home::Base(reg) } else { Home::Reg(reg) };
+                    set(reg, place);
                 }
                 None => moved.push(reg),
             }
@@ -95,7 +113,9 @@ impl Regs {
         // guest's `x18`, `x29` and `x30` did not find free, and the four of the code's own.
         let mut take = || if pool.is_empty() { 0 } else { pool.remove(0) };
         for reg in moved {
-            set(reg, Home::Reg(take()));
+            let host = take();
+            let place = if base == Some(reg) { Home::Base(host) } else { Home::Reg(host) };
+            set(reg, place);
         }
         set(31, Home::Stack(take()));
         let (mem, t0, t1) = (take(), take(), take());
@@ -207,14 +227,27 @@ impl Regs {
     pub fn host(&self, reg: Reg) -> Option<u8> {
         match self.home(reg) {
             Home::Reg(host) => Some(host),
-            Home::Frame(_) | Home::Stack(_) => None,
+            Home::Frame(_) | Home::Stack(_) | Home::Base(_) => None,
         }
+    }
+
+    /// The `(guest_reg, host_reg)` kept as [`Home::Base`], if any.
+    pub fn base(&self) -> Option<(Reg, u8)> {
+        (0..31_u8).find_map(|reg| match self.home(reg) {
+            Home::Base(host) => Some((reg, host)),
+            _ => None,
+        })
+    }
+
+    /// Whether `reg` is kept as [`Home::Base`].
+    pub fn is_base(&self, reg: Reg) -> bool {
+        matches!(self.home(reg), Home::Base(_))
     }
 
     /// The host register with the host address of the stack.
     pub fn stack(&self) -> u8 {
         match self.home(SP) {
-            Home::Reg(host) | Home::Stack(host) => host,
+            Home::Reg(host) | Home::Stack(host) | Home::Base(host) => host,
             Home::Frame(_) => self.t0,
         }
     }
@@ -253,7 +286,7 @@ mod tests {
         let mut slots = Vec::new();
         for reg in (0..31).chain([SP]) {
             match regs.home(reg) {
-                Home::Reg(host) | Home::Stack(host) => hosts.push(host),
+                Home::Reg(host) | Home::Stack(host) | Home::Base(host) => hosts.push(host),
                 Home::Frame(slot) => slots.push(slot),
             }
         }

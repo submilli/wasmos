@@ -168,7 +168,7 @@ impl Thread {
             match regs.home(reg) {
                 Home::Reg(host) => cpu.set_x(host, self.x(reg)),
                 Home::Frame(n) => memory.write(slot_at(frame, slot::GUEST + n), self.x(reg)),
-                Home::Stack(host) => cpu.set_x(host, MEMORY + self.x(reg)),
+                Home::Stack(host) | Home::Base(host) => cpu.set_x(host, MEMORY + self.x(reg)),
             }
         }
         for reg in 0..32 {
@@ -185,7 +185,7 @@ impl Thread {
             match regs.home(reg) {
                 Home::Reg(host) => assert_eq!(cpu.x(host), self.x(reg), "x{reg}"),
                 Home::Frame(n) => assert_eq!(memory.read(slot_at(frame, slot::GUEST + n)), self.x(reg), "x{reg}"),
-                Home::Stack(host) => assert_eq!(cpu.x(host), MEMORY + self.x(reg), "sp"),
+                Home::Stack(host) | Home::Base(host) => assert_eq!(cpu.x(host), MEMORY + self.x(reg), "x{reg}"),
             }
         }
         for reg in 0..32 {

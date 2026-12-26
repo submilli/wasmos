@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 
 use super::buffer::{Code, Helper, Label};
+use super::call_plan::{self, LimitPlan};
 use super::checked::{self, FuncChecks};
 use super::lend::regions;
 use super::memory::{HeldState, RangeState};
@@ -11,12 +12,11 @@ use super::polls;
 use super::plan::{Loan, Regs};
 use super::stats::{EmitError, Skip, Stats};
 use super::table::{is_small_blob, plan_local_tables, LocalTable, TableSpan};
-use super::weigh::{needs_frame, total, weigh};
+use super::weigh::{base_register, needs_frame, total, weigh};
 use super::window::Windows;
 use super::{Host, Native};
-use crate::decode::{xbit, Op, Reg, RegSet};
+use crate::decode::Op;
 use crate::program::{Block, Program, Term};
-use crate::tables::handoffs;
 
 pub(super) use super::cold::Stub;
 
@@ -87,6 +87,8 @@ pub(super) struct Shared {
     /// merge in the verifier.
     pub bail_framed: Label,
     pub bail_unframed: Label,
+    pub bail_base_framed: Label,
+    pub bail_base_unframed: Label,
     /// The first of the helpers' stubs (`header`).
     pub helpers: Label,
     /// Multi-span dispatch targets (for `spans.len() > 1`): `ways_*` search every span of
@@ -130,6 +132,10 @@ pub(super) struct Emit<'a> {
     pub small_blob: bool,
     /// Block start PCs omitted from the indirect dispatch table (`bounded`, `checked`).
     pub table_excluded: BTreeSet<u64>,
+    /// Per-function host-stack limit-check placement (`call_plan`).
+    limits: Vec<LimitPlan>,
+    /// Block start PCs excluded from the dispatch table to propagate SP `hi_drift < 0`.
+    sp_excluded: BTreeSet<u64>,
     pub shared: Shared,
     pub f: Func,
     /// Guest registers whose value was tested as a base address since the block began.
@@ -138,30 +144,12 @@ pub(super) struct Emit<'a> {
     pub range: RangeState,
     /// The address of the instruction being built from.
     pub at: u64,
-    /// How far the stack pointer may be outside the address space: what was added to it
-    /// and taken from it since it was last known to be inside (`Emit::stack_moved`).
-    pub drift: u32,
+    /// Signed lower/upper slack on `stack` (`stack >= mem + NULL_PAGE - lo_drift`,
+    /// `stack < mem + 2^bits + hi_drift`; settled iff both `<= 0`).
+    pub lo_drift: i32,
+    pub hi_drift: i32,
     /// The guest address whose offset or host address `t0` holds, from the last access (`memory`).
     pub held: Option<HeldState>,
-}
-
-/// A guest address, by the registers an access makes it of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Held {
-    /// The value of a register.
-    Base(Reg),
-    /// `rn` plus `rm`, extended and shifted as an access says.
-    Indexed { rn: Reg, rm: Reg, extend: u8, amount: u8 },
-}
-
-impl Held {
-    /// The registers it is no longer the same address without.
-    pub fn regs(self) -> RegSet {
-        match self {
-            Self::Base(reg) => xbit(reg),
-            Self::Indexed { rn, rm, .. } => xbit(rn) | xbit(rm),
-        }
-    }
 }
 
 /// The most the stack pointer is moved without a test that it is still in the address
@@ -187,7 +175,11 @@ impl<'a> Emit<'a> {
         let weights: Vec<_> = all.iter().map(|function| weigh(function)).collect();
         let linked = super::linked(program);
         // The modules of a process go to each other's code with the registers where they are.
-        let canon = if linked { Regs::linked() } else { Regs::assign(&total(&weights)) };
+        let canon = if linked {
+            Regs::linked()
+        } else {
+            Regs::assign_with_base(&total(&weights), base_register(&weights))
+        };
         let lent: Vec<Vec<Region>> = weights.iter().zip(&all).map(|(weight, function)| regions(&canon, weight, function)).collect();
         let mut code = Code::default();
         let shared = Shared {
@@ -197,6 +189,8 @@ impl<'a> Emit<'a> {
             reset: code.label(),
             bail_framed: code.label(),
             bail_unframed: code.label(),
+            bail_base_framed: code.label(),
+            bail_base_unframed: code.label(),
             helpers: code.label(),
             ways_jump: code.label(),
             ways_framed_jump: code.label(),
@@ -237,11 +231,13 @@ impl<'a> Emit<'a> {
         let f = Func::new(&mut code, 0, 0, 0, false, none);
         let framed: Vec<bool> = all.iter().map(|function| needs_frame(function)).collect();
         let sizes = vec![u32::MAX; all.len()];
+        let cross_targets = polls::cross_function_targets(program, &all);
         let poll_plan = polls::plan(program, &all);
         let has_regions: Vec<bool> = lent.iter().map(|r| !r.is_empty()).collect();
         let check_plan = checked::plan(program, &all, &has_regions);
         let mut table_excluded = poll_plan.table_excluded;
         table_excluded.extend(check_plan.table_excluded);
+        let call = call_plan::plan(program, &all, &framed, &lent, &cross_targets, &poll_plan.polled, &table_excluded);
         let local_tables = plan_local_tables(&check_plan.funcs, &mut code);
         let regs = canon.clone();
         let mut emit = Self {
@@ -262,15 +258,19 @@ impl<'a> Emit<'a> {
             local_tables,
             small_blob: false,
             table_excluded,
+            limits: call.limits,
+            sp_excluded: call.sp_excluded,
             shared,
             f,
             checked: 0,
             range: RangeState::default(),
             at: 0,
-            drift: 0,
+            lo_drift: 0,
+            hi_drift: 0,
             held: None,
         };
         emit.measure(&all);
+        emit.table_excluded.extend(emit.sp_excluded.iter().copied());
         emit.small_blob = is_small_blob(&emit.sizes, &emit.spans, &emit.local_tables);
         emit.regs = emit.canon.clone();
         let none = emit.code.label();
@@ -310,7 +310,7 @@ impl<'a> Emit<'a> {
         let left = left.iter().enumerate().filter(|(_, blocks)| !blocks.is_empty()).map(|(index, _)| index);
         let mut blob = code.finish().map_err(|_| EmitError::Fixup)?;
         blob.meta = super::meta::encode(&canon, &lent, &blob.safepoints);
-        Ok(Native { regs: canon, blob, host, stats, compiled: Some(compiled(program, left)), not_built: None })
+        Ok(Native { regs: canon, blob, host, stats, compiled: Some(call_plan::compiled(program, left)), not_built: None })
     }
 
     /// Builds every function into nothing, to learn which of its blocks compiled code runs
@@ -330,8 +330,16 @@ impl<'a> Emit<'a> {
                 self.f.windows.together(&mut left);
                 let framed = self.framed.get(index).copied().unwrap_or(true);
                 let settled = left.len() == found && (framed || left.is_empty());
-                if let Some(framed) = self.framed.get_mut(index) {
-                    *framed |= !left.is_empty();
+                if !left.is_empty() {
+                    if let Some(framed) = self.framed.get_mut(index) {
+                        *framed = true;
+                    }
+                    if let Some(limit) = self.limits.get_mut(index) {
+                        *limit = LimitPlan::AtEntry;
+                    }
+                    for b in function {
+                        self.sp_excluded.remove(&b.start);
+                    }
                 }
                 if let Some(was) = self.left.get_mut(index) {
                     *was = left;
@@ -368,10 +376,17 @@ impl<'a> Emit<'a> {
         self.code.at(Some(func.start));
         self.code.bind(entry);
         if framed {
-            let full = self.code.label();
-            self.push_record(full);
-            self.later(Stub::Overflow { at: full, pc: func.start });
+            if matches!(self.limits.get(index), Some(LimitPlan::AtBlocks(_))) {
+                self.push_record_only();
+            } else {
+                let full = self.code.label();
+                self.push_record(full);
+                self.later(Stub::Overflow { at: full, pc: func.start });
+            }
         }
+        let has_sp_carry = blocks.iter().any(|b| self.sp_excluded.contains(&b.start));
+        let block_preds = if has_sp_carry { call_plan::preds(blocks) } else { Vec::new() };
+        let mut exit_hi: Vec<Option<i32>> = if has_sp_carry { vec![None; blocks.len()] } else { Vec::new() };
         let mut skipped = 0_u32;
         for (n, block) in blocks.iter().enumerate() {
             let region = self.region_of(block.start);
@@ -390,7 +405,15 @@ impl<'a> Emit<'a> {
                 self.range.seed_derived(&bc.derived);
             }
             self.held = None;
-            self.drift = 0;
+            self.lo_drift = 0;
+            self.hi_drift = if has_sp_carry && self.sp_excluded.contains(&block.start) {
+                block_preds
+                    .get(n)
+                    .filter(|ps| !ps.is_empty() && ps.iter().all(|&p| exit_hi.get(p).copied().flatten().is_some()))
+                    .map_or(0, |ps| ps.iter().filter_map(|&p| exit_hi.get(p).copied().flatten()).max().unwrap_or(0))
+            } else {
+                0
+            };
             let following = blocks.get(n.saturating_add(1)).map(|next| next.start);
             let mark = (self.code.mark(), self.f.stubs.len());
             let left = self.left.get(index).and_then(|left| left.get(&block.start).copied());
@@ -411,6 +434,12 @@ impl<'a> Emit<'a> {
                 self.mov(self.regs.t0, block.start);
                 self.give_back();
                 self.code.b(self.f.leave);
+            } else if has_sp_carry
+                && !matches!(block.term, Term::Call { .. } | Term::Svc { .. } | Term::IndirectJump | Term::Trap | Term::Ret)
+            {
+                if let Some(slot) = exit_hi.get_mut(n) {
+                    *slot = Some(self.hi_drift.min(0));
+                }
             }
         }
         self.cold(blocks);
@@ -426,6 +455,11 @@ impl<'a> Emit<'a> {
     fn built(&mut self, block: &Block, following: Option<u64>) -> Result<(), Skip> {
         self.at = block.start;
         self.code.at(Some(block.start));
+        if matches!(self.limits.get(self.f.index), Some(LimitPlan::AtBlocks(set)) if set.contains(&block.start)) {
+            let full = self.code.label();
+            self.check_limit(full);
+            self.later(Stub::Overflow { at: full, pc: block.start });
+        }
         self.emit_loop_precheck(block.start);
         if self.polled.get(self.f.index).is_some_and(|set| set.contains(&block.start)) {
             // It reads the safepoint page.
@@ -486,16 +520,4 @@ impl Func {
             inner_labels: BTreeMap::new(),
         }
     }
-}
-
-/// The guest functions compiled code runs part of, given the ones that have a block the
-/// code left to it. A function with an enter-anywhere copy is one: an address that starts
-/// no block of it goes to that copy. And so is the function a table slot holds for the
-/// first bytes of another that is (`tables::handoffs`), which is how an address gets there.
-fn compiled(program: &Program, left: impl Iterator<Item = usize>) -> BTreeSet<usize> {
-    let mut compiled: BTreeSet<usize> = left.chain(program.twins.iter().copied()).collect();
-    let passes_on = |index: &usize| handoffs(&program.functions, *index).iter().any(|handoff| compiled.contains(&handoff.to));
-    let holders: Vec<usize> = (0..program.functions.len()).filter(passes_on).collect();
-    compiled.extend(holders);
-    compiled
 }

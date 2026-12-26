@@ -94,7 +94,7 @@ impl Emit<'_> {
                 self.code.emit(asm::ldur(scratch, 29, slot::offset(slot::GUEST.saturating_add(n))));
                 scratch
             }
-            Home::Stack(host) => {
+            Home::Stack(host) | Home::Base(host) => {
                 self.code.emit(asm::sub_reg(scratch, host, self.regs.mem));
                 scratch
             }
@@ -110,28 +110,43 @@ impl Emit<'_> {
     /// guess wrong. Uses `t1` when it has to test first.
     pub(super) fn stack_moved(&mut self, by: i64) -> Result<(), Skip> {
         let size = u16::try_from(by.unsigned_abs()).ok().filter(|&size| u32::from(size) <= DRIFT).ok_or(Skip::Stack)?;
-        if self.drift.saturating_add(u32::from(size)) > DRIFT {
-            self.stack_settled(self.at);
+        let d = i32::from(size);
+        let lim = DRIFT as i32;
+        let neg_lim = lim.saturating_neg();
+        if by < 0 {
+            if self.lo_drift.saturating_add(d) > lim {
+                self.stack_settled(self.at);
+            }
+            self.lo_drift = self.lo_drift.saturating_add(d);
+            self.hi_drift = self.hi_drift.saturating_sub(d).max(neg_lim);
+        } else if d > 0 {
+            if self.hi_drift.saturating_add(d) > lim {
+                self.stack_settled(self.at);
+            }
+            self.lo_drift = self.lo_drift.saturating_sub(d).max(neg_lim);
+            self.hi_drift = self.hi_drift.saturating_add(d);
         }
-        self.drift = self.drift.saturating_add(u32::from(size));
         let stack = self.regs.stack();
         self.code.emit(if by < 0 { asm::sub_imm(stack, stack, size, false) } else { asm::add_imm(stack, stack, size, false) });
         Ok(())
     }
 
-    /// If the stack pointer was moved since it was last known to be an address of the
-    /// process: tests that it still is one. If not, leaves own code at `next_pc` with the
-    /// exact guest stack pointer so execution continues in compiled/executor code and faults
-    /// only if `sp` is actually used. Uses `t1`.
+    /// If the stack pointer may be outside `[mem + NULL_PAGE, mem + 2^address_bits)`: tests
+    /// the needed bound(s). If out of range, leaves own code at `next_pc` with the exact guest
+    /// stack pointer so execution continues in compiled/executor code and faults only if `sp`
+    /// is actually used. Uses `t1`.
     pub(super) fn stack_settled(&mut self, next_pc: u64) {
-        if self.drift == 0 {
+        if self.lo_drift <= 0 && self.hi_drift <= 0 {
             return;
         }
-        self.drift = 0;
         let (t1, stack) = (self.regs.t1, self.regs.stack());
         let at = self.code.label();
         self.code.emit(asm::sub_reg(t1, stack, self.regs.mem));
-        self.code.emit(asm::sub_imm(t1, t1, NULL_PAGES, true));
+        if self.lo_drift > 0 {
+            self.code.emit(asm::sub_imm(t1, t1, NULL_PAGES, true));
+            self.lo_drift = 0;
+        }
+        self.hi_drift = 0;
         self.code.emit(asm::lsr(t1, t1, self.host.address_bits as u8));
         self.jump_if_not_zero(t1, at);
         self.later(Stub::Left { at, next_pc });
@@ -151,7 +166,25 @@ impl Emit<'_> {
                 self.code.emit(asm::stur(scratch, 29, slot::offset(slot::GUEST.saturating_add(n))));
             }
             Home::Stack(host) => self.stack_written(host, scratch),
+            Home::Base(host) => self.base_written(host, scratch),
         }
+    }
+
+    /// A [`Home::Base`] register = the value in `scratch`, which is `t0` or `t1`; uses the
+    /// other. Tests `guest >> address_bits != 0` and bails cleanly if out of range, then cuts
+    /// to `space` and adds `mem`.
+    fn base_written(&mut self, host: u8, scratch: u8) {
+        let (t0, t1, mem) = (self.regs.t0, self.regs.t1, self.regs.mem);
+        let other = if scratch == t0 { t1 } else { t0 };
+        if other == t0 {
+            self.held = None;
+        }
+        let at = self.code.label();
+        self.code.emit(asm::lsr(other, scratch, self.host.address_bits as u8));
+        self.jump_if_not_zero(other, at);
+        self.later(Stub::BadBase { at, next_pc: self.at.wrapping_add(INST_BYTES), guest: scratch });
+        self.code.emit(asm::and_imm(host, scratch, self.host.space()).unwrap_or(asm::UDF));
+        self.code.emit(asm::add_reg(host, mem, host));
     }
 
     /// The stack pointer = the value in `scratch`, which is `t0` or `t1`; uses the other.
@@ -176,7 +209,8 @@ impl Emit<'_> {
         self.code.emit(asm::and_imm(host, host, self.host.space()).unwrap_or(asm::UDF));
         self.code.emit(asm::add_reg(host, mem, host));
         self.code.emit(asm::add_imm(host, host, NULL_PAGES, true));
-        self.drift = 0;
+        self.lo_drift = 0;
+        self.hi_drift = 0;
     }
 
     /// `rd = value`, in a host register.

@@ -5,10 +5,14 @@
 use wasmos_aarch64::encode::asm;
 use wasmos_aarch64::step;
 
-use super::tests::{after_the_call, engine, global, host, regs, run, slot_at, vm, End, Memory, Thread, HOST, HOST_FPCR, LIMIT, STACK, VMCTX};
+use super::tests::{
+    after_the_call, engine, global, host, regs, run, slot_at, vm, End, Memory, Thread, HOST, HOST_FPCR, LIMIT, MEMORY,
+    RETURN, STACK, VMCTX,
+};
 use super::{enter, helper, run as run_thunk, Table, Vm, FRAME, RESERVE};
 use crate::lower::Layout;
 use crate::native::buffer::{Callee, Helper};
+use crate::native::plan::Regs;
 use crate::native::slot;
 
 /// The table's definition, when it is the module's own.
@@ -173,6 +177,76 @@ fn bail_out_stores_the_out_of_range_stack_pointer_without_looping_back() {
     for reg in 8..=15 {
         assert_eq!(cpu.vregs().get(reg) as u64, 0xbbbb_0000 + u64::from(reg), "callee-saved d{reg}");
     }
+}
+
+/// Entry and helper thunks with a `Home::Base` register (such as Go's `x28`):
+/// valid values (including 0) enter with `MEMORY + val`, out-of-range values tail-call
+/// `Fallback`, and a helper returning an out-of-range `base` bails with exact `base` and `sp`.
+#[test]
+fn home_base_enters_bails_and_roundtrips_through_thunks() {
+    let counts = std::array::from_fn(|reg| 1000 - reg as u64);
+    let regs = Regs::assign_with_base(&counts, Some(28));
+    let vm = vm();
+    let entry_blob = run_thunk(&regs, &vm, HOST).unwrap_or_else(|| panic!("no run thunk"));
+    let helper_blob = helper(&regs, &vm, HOST, Helper::Syscall).unwrap_or_else(|| panic!("no helper thunk"));
+
+    // 1. Valid `x28` (including 0) enters with `MEMORY + x28` and stores back cleanly.
+    for init_base in [0_u64, 0x20_4000] {
+        let (mut cpu, mut memory) = (host(), engine(&vm));
+        let before = Thread(3);
+        before.to_globals(&vm, &mut memory);
+        memory.write(global(&vm, Layout::x_global(28)), init_base);
+        cpu.set_x(2, VMCTX);
+        cpu.set_x(4, 0x40_1000);
+        let (_, base_host) = regs.base().unwrap_or_else(|| panic!("expected base"));
+        let end = run(&entry_blob, &mut cpu, &mut memory, |callee, cpu, _| {
+            assert_eq!(callee, Callee::Code);
+            assert_eq!(cpu.x(base_host), MEMORY + init_base);
+            cpu.set_x(base_host, MEMORY + 0x30_5000);
+            cpu.set_x(regs.t0, crate::lower::UNWOUND);
+            true
+        });
+        assert_eq!(end, End::Returned);
+        assert_eq!(memory.read(global(&vm, Layout::x_global(28))), 0x30_5000);
+    }
+
+    // 2. Out-of-range `x28 >= 2^address_bits` tail-calls `Fallback` without entering own code.
+    let (mut cpu, mut memory) = (host(), engine(&vm));
+    Thread(4).to_globals(&vm, &mut memory);
+    memory.write(global(&vm, Layout::x_global(28)), 1_u64 << HOST.address_bits);
+    cpu.set_x(2, VMCTX);
+    cpu.set_x(4, 0x40_1000);
+    let end = run(&entry_blob, &mut cpu, &mut memory, |_, _, _| false);
+    assert_eq!(end, End::Called(Callee::Compiled(Helper::Fallback)));
+
+    // 3. Helper thunk returning an out-of-range `x28` bails to `slot::BAIL` with exact `x28`
+    //    in `t1` and exact `sp` in `slot::ADDR`.
+    let (mut cpu, mut memory) = (host(), engine(&vm));
+    let frame = STACK - 16;
+    let sp_in = frame - u64::from(slot::FRAME);
+    cpu.set_x(29, frame);
+    cpu.set_x(SP_REG, sp_in);
+    cpu.set_x(regs.mem, MEMORY);
+    let before = Thread(5);
+    before.to_code(&regs, frame, &mut cpu, &mut memory);
+    memory.write(slot_at(frame, slot::VMCTX), VMCTX);
+    memory.write(slot_at(frame, slot::MEM), MEMORY);
+    memory.write(slot_at(frame, slot::HOST_FPCR), HOST_FPCR);
+    memory.write(slot_at(frame, slot::BAIL), RETURN);
+    let bad_base = 0xffff_8000_0000_1234_u64;
+    let new_sp = 0x50_2000_u64;
+    let end = run(&helper_blob, &mut cpu, &mut memory, |callee, cpu, memory| {
+        assert_eq!(callee, Callee::Compiled(Helper::Syscall));
+        memory.write(global(&vm, Layout::x_global(28)), bad_base);
+        memory.write(global(&vm, Layout::x_global(SP_REG)), new_sp);
+        cpu.set_x(2, 0x40_9990);
+        true
+    });
+    assert_eq!(end, End::Returned);
+    assert_eq!(cpu.x(regs.t0), 0x40_9990);
+    assert_eq!(cpu.x(regs.t1), bad_base);
+    assert_eq!(memory.read(slot_at(frame, slot::ADDR)), new_sp);
+    assert_eq!(cpu.x(SP_REG), sp_in);
 }
 
 const SP_REG: u8 = crate::decode::SP;

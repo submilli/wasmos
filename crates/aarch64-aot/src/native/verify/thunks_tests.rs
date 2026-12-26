@@ -18,7 +18,7 @@ fn regs() -> Regs {
 }
 
 fn owned(regs: &Regs) -> Owned {
-    Owned { mem: regs.mem, stack: regs.stack(), t0: regs.t0, t1: regs.t1 }
+    Owned { mem: regs.mem, stack: regs.stack(), base: regs.base().map(|(_, host)| host), t0: regs.t0, t1: regs.t1 }
 }
 
 fn vm(imported: bool, code_directory: Option<bool>) -> Vm {
@@ -42,6 +42,10 @@ fn vm(imported: bool, code_directory: Option<bool>) -> Vm {
 }
 
 fn thunk_vm(vm: &Vm) -> ThunkVm<'_> {
+    thunk_vm_base(vm, None)
+}
+
+fn thunk_vm_base(vm: &Vm, base_reg: Option<u8>) -> ThunkVm<'_> {
     ThunkVm {
         globals: &vm.globals,
         imported: vm.imported,
@@ -52,17 +56,19 @@ fn thunk_vm(vm: &Vm) -> ThunkVm<'_> {
         epoch: vm.epoch,
         deadline: vm.deadline,
         stack_limit: vm.stack_limit,
+        base_reg,
     }
 }
 
-/// Every thunk built by `native::thunk` across static, dynamic, and object layouts passes.
+/// Every thunk built by `native::thunk` across static, dynamic, object, and `Home::Base` layouts passes.
 #[test]
 fn all_generated_thunks_and_stubs_are_accepted() {
-    for r in [regs(), Regs::linked()] {
+    let regs_with_base = Regs::assign_with_base(&std::array::from_fn(|reg| 1000 - reg as u64), Some(28));
+    for r in [regs(), regs_with_base, Regs::linked()] {
         let own = owned(&r);
         for (imported, dir) in [(false, None), (false, Some(false)), (true, Some(true)), (true, Some(false))] {
             let layout = vm(imported, dir);
-            let tvm = thunk_vm(&layout);
+            let tvm = thunk_vm_base(&layout, r.base().map(|(reg, _)| reg));
             let enter_blob = thunk::enter(&r, &layout, HOST).unwrap_or_else(|| panic!("enter"));
             assert_eq!(verify_thunk(&enter_blob, ThunkKind::Enter, own, &tvm, HOST), Ok(()), "enter {imported} {dir:?}");
             let run_blob = thunk::run(&r, &layout, HOST).unwrap_or_else(|| panic!("run"));
@@ -245,4 +251,31 @@ fn helper_thunk_mutations_are_refused() {
     let idx = find_op(&bad_fpcr, |i| i.op == Op::Msr && i.imm == wasmos_aarch64::decode::sysreg::SysReg::FPCR);
     bad_fpcr.words[idx] = nop;
     assert_eq!(verify_thunk(&bad_fpcr, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Instruction));
+
+    // 7. `Home::Base` mutations: skipping the `GuestBase` range check in entry or helper thunk.
+    let r_base = Regs::assign_with_base(&std::array::from_fn(|reg| 1000 - reg as u64), Some(28));
+    let own_base = owned(&r_base);
+    let base_layout = vm(false, None);
+    let tvm_base = thunk_vm_base(&base_layout, Some(28));
+    let mut entry_base = thunk::enter(&r_base, &base_layout, HOST).unwrap_or_else(|| panic!("enter base"));
+    let cbnz_idx: Vec<usize> = entry_base
+        .words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &w)| (decode_word(w).op == Op::Cbnz).then_some(i))
+        .collect();
+    assert!(cbnz_idx.len() >= 2, "expected SP and Base range checks in entry");
+    entry_base.words[cbnz_idx[1]] = nop;
+    assert!(verify_thunk(&entry_base, ThunkKind::Enter, own_base, &tvm_base, HOST).is_err());
+
+    let mut helper_base = thunk::helper(&r_base, &base_layout, HOST, Helper::Poll).unwrap_or_else(|| panic!("helper base"));
+    let h_cbnz: Vec<usize> = helper_base
+        .words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &w)| (decode_word(w).op == Op::Cbnz).then_some(i))
+        .collect();
+    assert!(h_cbnz.len() >= 2, "expected Base and SP range checks in helper");
+    helper_base.words[h_cbnz[0]] = nop;
+    assert!(verify_thunk(&helper_base, ThunkKind::Helper(Helper::Poll), own_base, &tvm_base, HOST).is_err());
 }

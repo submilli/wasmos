@@ -67,6 +67,16 @@ pub fn verify_thunk(blob: &Blob, kind: ThunkKind, owned: Owned, vm: &ThunkVm<'_>
         .get(Layout::x_global(SP) as usize)
         .and_then(|&off| off.checked_sub(first_global))
         .ok_or(Refused { at: 0, why: Why::Frame })?;
+    let base_global = match (owned.base, vm.base_reg) {
+        (Some(_), Some(reg)) if reg < 31 => Some(
+            vm.globals
+                .get(Layout::x_global(reg) as usize)
+                .and_then(|&off| off.checked_sub(first_global))
+                .ok_or(Refused { at: 0, why: Why::Frame })?,
+        ),
+        (None, None) => None,
+        _ => return Err(Refused { at: 0, why: Why::Register }),
+    };
     let mut globals_8 = HashSet::new();
     let mut globals_16 = HashSet::new();
     for reg in (0..31_u8).chain([SP]) {
@@ -116,6 +126,7 @@ pub fn verify_thunk(blob: &Blob, kind: ThunkKind, owned: Owned, vm: &ThunkVm<'_>
         host,
         first_global,
         sp_global,
+        base_global,
         globals_8,
         globals_16,
         traps,
@@ -133,6 +144,7 @@ pub(super) struct ThunkChecker<'a> {
     pub host: Host,
     pub first_global: u32,
     pub sp_global: u32,
+    pub base_global: Option<u32>,
     pub globals_8: HashSet<u32>,
     pub globals_16: HashSet<u32>,
     pub traps: HashMap<u32, Trap>,
@@ -158,7 +170,13 @@ impl ThunkChecker<'_> {
     fn run(&self) -> Result<(), Refused> {
         let mut states: Vec<Option<ThunkState>> = vec![None; self.code as usize];
         let mut pending: BTreeSet<u32> = BTreeSet::new();
-        let init = ThunkState::initial(self.kind, self.owned.mem, self.owned.stack, self.vm.code_directory.is_some());
+        let init = ThunkState::initial(
+            self.kind,
+            self.owned.mem,
+            self.owned.stack,
+            self.owned.base,
+            self.vm.code_directory.is_some(),
+        );
         if let Some(first) = states.first_mut() {
             *first = Some(init);
             pending.insert(0);
@@ -249,8 +267,12 @@ impl ThunkChecker<'_> {
             }
             Op::Add | Op::Sub => self.arith(at, inst, state),
             Op::Ubfm if inst.sf && inst.rd < 31 && inst.rn < 31 && inst.flags == 63 => {
-                let val = if state.get_x(inst.rn) == Val::GuestSpLowered && u32::from(inst.amount) == self.host.address_bits {
-                    Val::GuestSpTest
+                let val = if u32::from(inst.amount) == self.host.address_bits {
+                    match state.get_x(inst.rn) {
+                        Val::GuestSpLowered => Val::GuestSpTest,
+                        Val::GuestBase => Val::GuestBaseTest,
+                        _ => Val::Any,
+                    }
                 } else {
                     Val::Any
                 };
@@ -258,8 +280,12 @@ impl ThunkChecker<'_> {
                 go(state)
             }
             Op::And if inst.sf && inst.mode == Mode::Imm && inst.rd < 31 && inst.rn < 31 => {
-                let val = if state.get_x(inst.rn) == Val::GuestSpLowered && inst.imm as u64 == self.host.space() && state.guest_sp_checked {
-                    Val::GuestSpCut
+                let val = if inst.imm as u64 == self.host.space() {
+                    match state.get_x(inst.rn) {
+                        Val::GuestSpLowered if state.guest_sp_checked => Val::GuestSpCut,
+                        Val::GuestBase if state.guest_base_checked => Val::GuestBaseCut,
+                        _ => Val::Any,
+                    }
                 } else {
                     Val::Any
                 };
@@ -300,12 +326,12 @@ impl ThunkChecker<'_> {
             Op::B => Ok(Out { falls: None, edge: Some((self.target(at, inst.imm)?, state)) }),
             Op::Cbz | Op::Cbnz if inst.sf && inst.rd < 31 => {
                 let mut taken = state;
-                if state.get_x(inst.rd) == Val::GuestSpTest {
-                    if inst.op == Op::Cbz {
-                        taken.guest_sp_checked = true;
-                    } else {
-                        state.guest_sp_checked = true;
-                    }
+                let tested = state.get_x(inst.rd);
+                let zero = if inst.op == Op::Cbz { &mut taken } else { &mut state };
+                match tested {
+                    Val::GuestSpTest => zero.guest_sp_checked = true,
+                    Val::GuestBaseTest => zero.guest_base_checked = true,
+                    _ => {}
                 }
                 Ok(Out { falls: Some(state), edge: Some((self.target(at, inst.imm)?, taken)) })
             }
@@ -388,7 +414,10 @@ impl ThunkChecker<'_> {
                 if state.fpcr != Fpcr::Guest {
                     return Self::refuse(at, Why::Instruction);
                 }
-                if state.get_x(self.owned.mem) != Val::MemBase || state.get_x(self.owned.stack) != Val::ValidStack {
+                if state.get_x(self.owned.mem) != Val::MemBase
+                    || state.get_x(self.owned.stack) != Val::ValidStack
+                    || self.owned.base.is_some_and(|b| state.get_x(b) != Val::ValidBase)
+                {
                     return Self::refuse(at, Why::Stack);
                 }
                 if state.get_slot(slot::VMCTX) != Val::VmCtx
@@ -410,9 +439,12 @@ impl ThunkChecker<'_> {
                 {
                     return Self::refuse(at, Why::Frame);
                 }
-                let after = state.after_code_call(self.owned.mem, self.owned.stack);
+                let after = state.after_code_call(self.owned.mem, self.owned.stack, self.owned.base);
                 let mut bail_state = after;
                 bail_state.set_x(self.owned.stack, Val::Any);
+                if let Some(base) = self.owned.base {
+                    bail_state.set_x(base, Val::Any);
+                }
                 Ok(Out { falls: Some(after), edge: Some((bail_at, bail_state)) })
             }
             // Helper thunk calling its compiled Cranelift helper.
@@ -426,7 +458,7 @@ impl ThunkChecker<'_> {
                 if state.get_x(ABI_VMCTX) != Val::VmCtx || state.get_x(ABI_CALLER) != Val::VmCtx {
                     return Self::refuse(at, Why::Register);
                 }
-                Ok(Out { falls: Some(state.after_helper_call()), edge: None })
+                Ok(Out { falls: Some(state.after_helper_call(self.owned.base.is_some())), edge: None })
             }
             _ => Self::refuse(at, Why::Branch),
         }
@@ -462,7 +494,10 @@ impl ThunkChecker<'_> {
                 if state.fpcr != Fpcr::Guest {
                     return Self::refuse(at, Why::Instruction);
                 }
-                if state.get_x(self.owned.mem) != Val::MemBase || state.get_x(self.owned.stack) != Val::ValidStack {
+                if state.get_x(self.owned.mem) != Val::MemBase
+                    || state.get_x(self.owned.stack) != Val::ValidStack
+                    || self.owned.base.is_some_and(|b| state.get_x(b) != Val::ValidBase)
+                {
                     return Self::refuse(at, Why::Stack);
                 }
                 if state.get_slot(slot::DEADLINE) != Val::Deadline {

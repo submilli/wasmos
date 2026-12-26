@@ -43,17 +43,22 @@ pub(super) enum Second {
     Anything,
     /// The base address of the table whose entry is in `t0`.
     Slot,
-    /// Zero only if the stack pointer is an address of the process.
+    /// Zero only if the stack pointer is in `[mem + NULL_PAGE, mem + 2^address_bits)`.
     StackTest,
+    /// Zero only if the stack pointer is `< mem + 2^address_bits`.
+    StackHiTest,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct State {
     pub first: First,
     pub second: Second,
-    /// How far the stack pointer may be from an address of the process: what was added to
-    /// it and taken from it since it was last known to be one.
-    pub drift: u32,
+    /// Signed lower-bound slack on `stack`: `stack >= mem + NULL_PAGE - lo_drift`.
+    /// `<= 0` means proven at or above `mem + NULL_PAGE` (with `-lo_drift` bytes of margin).
+    pub lo_drift: i32,
+    /// Signed upper-bound slack on `stack`: `stack < mem + 2^address_bits + hi_drift`.
+    /// `<= 0` means proven below `mem + 2^address_bits` (with `-hi_drift` bytes of margin).
+    pub hi_drift: i32,
     /// Whether this activation has pushed its record onto the host stack.
     pub record: Record,
 }
@@ -61,7 +66,12 @@ pub(super) struct State {
 impl State {
     /// Nothing known of the scratch registers, settled stack pointer, in `record`.
     pub const fn for_record(record: Record) -> Self {
-        Self { first: First::Anything, second: Second::Anything, drift: 0, record }
+        Self { first: First::Anything, second: Second::Anything, lo_drift: 0, hi_drift: 0, record }
+    }
+
+    /// Whether the stack pointer is proven inside `[mem + NULL_PAGE, mem + 2^address_bits)`.
+    pub const fn settled(self) -> bool {
+        self.lo_drift <= 0 && self.hi_drift <= 0
     }
 
     /// What holds where two ways with the same [`Record`] meet: what both say.
@@ -69,7 +79,8 @@ impl State {
         Self {
             first: if self.first == other.first { self.first } else { First::Anything },
             second: if self.second == other.second { self.second } else { Second::Anything },
-            drift: self.drift.max(other.drift),
+            lo_drift: self.lo_drift.max(other.lo_drift),
+            hi_drift: self.hi_drift.max(other.hi_drift),
             record: self.record,
         }
     }

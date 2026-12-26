@@ -6,7 +6,7 @@ use wasmos_aarch64::decode::{xbit, Inst, Mode, Op, Reg};
 use wasmos_aarch64::encode::{self, asm, After, Field};
 
 use super::buffer::Trap;
-use super::emit::Held;
+use super::memory::Held;
 use super::inst::tested;
 use super::region::{RegionEmit, RegionStub};
 use super::region_plan::RegionNotBuilt;

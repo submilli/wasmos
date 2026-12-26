@@ -103,6 +103,7 @@ impl ThunkChecker<'_> {
                     (Op::Add, Val::VmCtx, Val::Const(off)) => u32::try_from(off).map_or(Val::Any, Val::VmCtxOff),
                     (Op::Add, base, Val::Const(delta)) if self.is_globals(base) => u32::try_from(delta).map_or(Val::Any, Val::GlobalPtr),
                     (Op::Add, Val::MemBase, Val::GuestSpCut) => Val::GuestSpBased,
+                    (Op::Add, Val::MemBase, Val::GuestBaseCut) => Val::ValidBase,
                     _ => Val::Any,
                 }
             }
@@ -158,10 +159,22 @@ impl ThunkChecker<'_> {
             Val::MemDef if off == self.vm.memory_base => Val::MemBase,
             Val::EpochPtr if off == 0 => Val::Any,
             Val::GlobalPtr(delta) if off == 0 && self.globals_8.contains(&delta) => {
-                if delta == self.sp_global { Val::GuestSp } else { Val::Any }
+                if delta == self.sp_global {
+                    Val::GuestSp
+                } else if self.base_global == Some(delta) {
+                    Val::GuestBase
+                } else {
+                    Val::Any
+                }
             }
             _ if self.is_globals(base) && self.globals_8.contains(&off) => {
-                if off == self.sp_global { Val::GuestSp } else { Val::Any }
+                if off == self.sp_global {
+                    Val::GuestSp
+                } else if self.base_global == Some(off) {
+                    Val::GuestBase
+                } else {
+                    Val::Any
+                }
             }
             _ if self.is_table_def(base) => match self.vm.code_directory {
                 Some(t) if off == t.base => Val::CodeDirBase,
@@ -199,6 +212,9 @@ impl ThunkChecker<'_> {
         }
         if off == self.sp_global {
             state.guest_sp_checked = false;
+        }
+        if self.base_global == Some(off) {
+            state.guest_base_checked = false;
         }
         Ok(Out { falls: Some(state), edge: None })
     }
