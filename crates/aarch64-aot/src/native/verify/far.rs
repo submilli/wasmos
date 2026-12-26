@@ -33,7 +33,11 @@ impl Verifier<'_> {
             let to = i64::from(at).saturating_mul(4).saturating_add(inst.imm);
             let stored = next(1).is_some_and(|store| store.op == Op::Str && Self::slot_store(&store, t1, slot::HELPERS));
             if to == i64::from(header::HELPERS) && stored {
-                return Ok(Some(Step { words: 2, falls: Some(State { second: super::state::Second::Anything, ..state }), edge: None }));
+                return Ok(Some(Step {
+                    words: 2,
+                    falls: Some(State { second: super::state::Second::Anything, ..state }),
+                    edge: None,
+                }));
             }
             return Ok(None);
         }

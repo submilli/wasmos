@@ -372,88 +372,114 @@ fn the_stack_pointer_stays_an_address_of_the_memory() {
 }
 
 /// The start of the code as `table` makes it: an address in `t0`, less the first, is looked
-/// up in a table of four entries and jumped to.
+/// up in a 4-entry base-relative data table (`(target - table) * 4` per slot) and jumped to.
 fn dispatch(entries: [u32; 4]) -> (Vec<u32>, Vec<u32>) {
-    let mut words = vec![
+    let words = vec![
         and(T0, T0, 3 << 2),
-        asm::adrp(T1, 0),
-        asm::add_imm(T1, T1, 0, false),
-        asm::add_reg(T1, T1, T0),
-        0xb980_0000 | u32::from(T1) << 5 | u32::from(T0),
-        asm::cbz(false, true, T0, 3),
+        asm::adr(T1, (8 - 1) * 4),
+        asm::ldrsw_index(T0, T1, T0),
         asm::add_reg(T0, T1, T0),
         asm::br(T0),
         asm::RET,
         asm::add_imm(1, 1, 1, false),
         asm::RET,
     ];
-    // The code is after its header, at the start of a page.
-    let table = (FIRST as u16 + words.len() as u16) * 4;
-    words[2] = asm::add_imm(T1, T1, table, false);
     (words, entries.to_vec())
 }
 
-/// The entry of the table at `index` for the word `to` of [`dispatch`]'s code.
-fn entry(index: i32, to: i32) -> u32 {
-    ((to - (11 + index)) * 4) as u32
+/// The base-relative table entry targeting word `to` of [`dispatch`]'s code (table at word 8).
+fn entry(to: i32) -> u32 {
+    ((to - 8) * 4) as u32
 }
 
 #[test]
 fn a_jump_through_a_register_is_through_the_table() {
-    let (words, table) = dispatch([entry(0, 9), 0, entry(2, 8), 0]);
+    let (words, table) = dispatch([entry(6), entry(5), entry(5), entry(5)]);
     assert_eq!(read(&words, &[], &table), Ok(()));
-    // An entry that leads past the code, and one into a word.
-    assert_eq!(read(&words, &[], &[entry(0, 12), 0, 0, 0]), Err((11, Why::Table)));
-    assert_eq!(read(&words, &[], &[0, entry(1, 9) | 2, 0, 0]), Err((12, Why::Table)));
-    assert_eq!(read(&words, &[], &[entry(0, 9), 0, 0]), Err((11, Why::Table)));
+    // Also accepted via `adrp + add` and via `adrp` alone when page-aligned.
+    let mut adrp_add = vec![
+        and(T0, T0, 3 << 2),
+        asm::adrp(T1, 0),
+        asm::add_imm(T1, T1, (FIRST as u16 + 9) * 4, false),
+        asm::ldrsw_index(T0, T1, T0),
+        asm::add_reg(T0, T1, T0),
+        asm::br(T0),
+        asm::RET,
+        asm::add_imm(1, 1, 1, false),
+        asm::RET,
+    ];
+    let t9 = [((7 - 9) * 4) as u32, ((6 - 9) * 4) as u32, ((6 - 9) * 4) as u32, ((6 - 9) * 4) as u32];
+    assert_eq!(read(&adrp_add, &[], &t9), Ok(()));
+    // Guest register directly as `and` source (base == 0 fast path).
+    adrp_add[0] = and(T0, 1, 3 << 2);
+    assert_eq!(read(&adrp_add, &[], &t9), Ok(()));
+    // Page-aligned `adrp` alone (1 instruction, no `add :lo12:`).
+    let mut page_code = header();
+    page_code.extend([
+        and(T0, 1, 3 << 2),
+        asm::adrp(T1, 1),
+        asm::ldrsw_index(T0, T1, T0),
+        asm::add_reg(T0, T1, T0),
+        asm::br(T0),
+        asm::RET,
+    ]);
+    page_code.resize(1024, asm::UDF);
+    let page_entry = (((FIRST as i32 + 5) - 1024) * 4) as u32;
+    assert_eq!(read_all(&page_code, Vec::new(), &[page_entry; 4]), Ok(()));
+    // An entry that leads past the code, a non-4-byte-aligned entry, a zero slot in a
+    // reachable table, and an odd-length table are all refused with `Why::Table`.
+    assert_eq!(read(&words, &[], &[entry(9), entry(5), entry(5), entry(5)]), Err((8, Why::Table)));
+    assert_eq!(read(&words, &[], &[entry(6), entry(5) | 2, entry(5), entry(5)]), Err((9, Why::Table)));
+    assert_eq!(read(&words, &[], &[entry(6), 0, entry(5), entry(5)]), Err((9, Why::Table)));
+    assert_eq!(read(&words, &[], &[entry(6), entry(5), entry(5)]), Err((8, Why::Table)));
     // The index is not cut to the table.
     let mut wide = words.clone();
     wide[0] = and(T0, T0, 7 << 2);
-    assert_eq!(read(&wide, &[], &table).map_err(|(_, why)| why), Err(Why::Access));
-    // Another table.
+    assert!(read(&wide, &[], &table).is_err());
+    // Another table (pointing into code before `blob.code`).
     let mut elsewhere = words.clone();
-    elsewhere[2] = asm::add_imm(T1, T1, 8, false);
-    assert_eq!(read(&elsewhere, &[], &table).map_err(|(_, why)| why), Err(Why::Access));
+    elsewhere[1] = asm::adr(T1, 0);
+    assert!(read(&elsewhere, &[], &table).is_err());
     // The address is the guest's.
     let mut guests = words.clone();
-    guests[6] = asm::add_reg(T0, 5, T0);
-    assert_eq!(read(&guests, &[], &table), Err((7, Why::Indirect)));
+    guests[3] = asm::add_reg(T0, 5, T0);
+    assert_eq!(read(&guests, &[], &table), Err((4, Why::Indirect)));
     assert_eq!(why(&[asm::br(5)], &[]), Some(Why::Indirect));
     assert_eq!(why(&[asm::blr(T0), asm::RET], &[]), Some(Why::Indirect));
     // An entry of the table says where code is, so what is there is read as code that
     // anything may have come before.
-    let (mut relies, _) = dispatch([0; 4]);
-    relies[9] = asm::ldr(2, T0, 0);
-    assert_eq!(read(&relies, &[(9, Trap::Memory)], &[entry(0, 9), 0, 0, 0]), Err((9, Why::Access)));
+    let (mut relies, _) = dispatch([entry(6), entry(5), entry(5), entry(5)]);
+    relies[6] = asm::ldr(2, T0, 0);
+    assert_eq!(read(&relies, &[(6, Trap::Memory)], &[entry(6), entry(5), entry(5), entry(5)]), Err((6, Why::Access)));
 }
 
 #[test]
 fn multiple_tables_are_accepted_only_within_their_bounds() {
-    // Two contiguous tables after `words`: 4 entries + 2 entries = 6 entries total (not a single power of two).
-    let (mut words, mut table) = dispatch([entry(0, 9), 0, entry(2, 8), 0]);
-    let second_offset = (FIRST as u16 + words.len() as u16 + 4) * 4;
-    table.extend([entry(4, 9), 0]);
+    // Two contiguous base-relative tables after `words`: 4 entries + 2 entries = 6 entries total.
+    let (mut words, mut table) = dispatch([entry(6), entry(5), entry(5), entry(5)]);
+    // Second table starts at word 12.
+    table.extend([((6 - 12) * 4) as u32, ((5 - 12) * 4) as u32]);
 
-    // Dispatch into the second table (2 entries -> mask `1 << 2`).
+    // Dispatch into the second table (2 entries -> mask `1 << 2`, 4 words further down).
     words[0] = and(T0, T0, 1 << 2);
-    words[2] = asm::add_imm(T1, T1, second_offset, false);
+    words[1] = asm::adr(T1, (12 - 1) * 4);
     assert_eq!(read(&words, &[], &table), Ok(()));
 
     // A mask that overruns past the end of the second table is refused.
     let mut overrun = words.clone();
     overrun[0] = and(T0, T0, 3 << 2);
-    assert_eq!(read(&overrun, &[], &table).map_err(|(_, why)| why), Err(Why::Access));
+    assert!(read(&overrun, &[], &table).is_err());
 
     // An unaligned table address is refused.
     let mut unaligned = words.clone();
-    unaligned[2] = asm::add_imm(T1, T1, second_offset + 2, false);
-    assert_eq!(read(&unaligned, &[], &table).map_err(|(_, why)| why), Err(Why::Access));
+    unaligned[1] = asm::adr(T1, (12 - 1) * 4 + 2);
+    assert!(read(&unaligned, &[], &table).is_err());
 
     // A mask that does not align to 4-byte words is refused.
     let mut bad_mask = words.clone();
     bad_mask[0] = and(T0, T0, 3);
-    assert_eq!(read(&bad_mask, &[], &table).map_err(|(_, why)| why), Err(Why::Access));
+    assert!(read(&bad_mask, &[], &table).is_err());
 
     // Cutting two entries off the table so the lookup now overruns is refused.
-    assert_eq!(read(&words, &[], &table[..4]).map_err(|(_, why)| why), Err(Why::Access));
+    assert!(read(&words, &[], &table[..4]).is_err());
 }

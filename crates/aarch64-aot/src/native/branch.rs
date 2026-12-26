@@ -22,6 +22,7 @@ use wasmos_aarch64::encode::asm;
 
 use super::buffer::{Helper, Label};
 use super::emit::{Emit, Stub, Target};
+use super::slot;
 use super::stats::Skip;
 use crate::decode::{Inst, Op, INST_BYTES, LR};
 use crate::program::Term;
@@ -213,21 +214,29 @@ impl Emit<'_> {
                 self.code.bl(to);
             }
             None => {
-                let (range, entry, mid, back) = (self.code.label(), self.code.label(), self.code.label(), self.code.label());
+                let (range, mid, back) = (self.code.label(), self.code.label(), self.code.label());
                 let home = self.f.span;
-                let base = self.spans.get(home).ok_or(Skip::Control)?.base;
-                // The address first: it may be in the link register.
-                let callee = self.read(inst.rn, t0);
-                self.sub_const(t0, callee, base, t1);
+                let (base, label, bits) = self.spans.get(home).map(|s| (s.base, s.label, s.bits)).ok_or(Skip::Control)?;
+                // Read callee before `set(LR, ret)`: only `blr x30` needs an upfront save to
+                // `slot::ARG` because `set(LR, ret)` overwrites guest `LR`; all other registers
+                // (host- or frame-resident) remain intact for cold `CallMid`/`CallMiss` stubs.
+                let mut callee = self.read(inst.rn, t0);
+                if inst.rn == LR {
+                    self.code.emit(asm::stur(callee, 29, slot::offset(slot::ARG)));
+                    if callee != t0 {
+                        self.code.emit(asm::mov_reg(t0, callee));
+                        callee = t0;
+                    }
+                }
                 self.set(LR, ret, t1);
-                self.lookup_span(home, range, entry).ok_or(Skip::Control)?;
+                self.lookup_data(callee, base, label, bits, range).ok_or(Skip::Control)?;
                 self.jump_if_bit0(mid);
                 self.code.emit(asm::add_reg(t0, t1, t0));
                 self.give_back();
                 self.code.emit(asm::blr(t0));
                 self.code.bind(back);
-                self.later(Stub::CallMiss { range, entry, back });
-                self.later(Stub::CallMid { at: mid, back });
+                self.later(Stub::CallMiss { range, guest_rn: inst.rn, back });
+                self.later(Stub::CallMid { at: mid, guest_rn: inst.rn, back });
             }
         }
         self.jump_if_not_zero(t1, self.f.exit);
@@ -270,30 +279,31 @@ impl Emit<'_> {
     /// `br`: a jump table, a computed `goto`, or a tail call through a pointer.
     fn indirect_jump(&mut self, inst: &Inst) -> Result<(), Skip> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
-        let (range, entry, mid) = (self.code.label(), self.code.label(), self.code.label());
-        let local = self
-            .checked_loops
-            .get(self.f.index)
-            .and_then(|c| c.dispatch.as_ref())
-            .and_then(|spec| self.local_tables.get(self.f.index).copied().flatten().map(|label| (spec.clone(), label)));
+        let range = self.code.label();
         let to = self.read(inst.rn, t0);
-        if let Some((spec, label)) = local {
-            let src = if self.f.block_start == spec.entry_pc && !spec.prechecks.is_empty() {
+        if let Some(lt) = self.local_tables.get(self.f.index).cloned().flatten() {
+            let prechecks = self
+                .checked_loops
+                .get(self.f.index)
+                .and_then(|c| c.dispatch.as_ref())
+                .filter(|spec| self.f.block_start == spec.entry_pc && !spec.prechecks.is_empty())
+                .map(|spec| spec.prechecks.clone());
+            let src = if let Some(prechecks) = prechecks {
                 if to != t0 {
                     self.code.emit(asm::mov_reg(t0, to));
                 }
                 let bail = self.code.label();
                 let bits = self.host.address_bits as u8;
-                for check in &spec.prechecks {
-                    if let super::checked::Precheck::Base { reg, neg } = *check {
+                for check in prechecks {
+                    if let super::checked::Precheck::Base { reg, neg } = check {
                         let r = self.read(reg, t1);
-                        let src = if neg > 0 {
+                        let r = if neg > 0 {
                             self.code.emit(asm::sub_imm(t1, r, neg, false));
                             t1
                         } else {
                             r
                         };
-                        self.code.emit(asm::lsr(t1, src, bits));
+                        self.code.emit(asm::lsr(t1, r, bits));
                         self.jump_if_not_zero(t1, bail);
                     }
                 }
@@ -302,16 +312,24 @@ impl Emit<'_> {
             } else {
                 to
             };
-            self.sub_const(t0, src, spec.base, t1);
-            self.lookup_table(label, spec.bits, range, entry).ok_or(Skip::Control)?;
-            self.later(Stub::LocalJumpMiss { range, entry, base: spec.base, label });
-        } else {
-            let home = self.f.span;
-            let base = self.spans.get(home).ok_or(Skip::Control)?.base;
-            self.sub_const(t0, to, base, t1);
-            self.lookup_span(home, range, entry).ok_or(Skip::Control)?;
-            self.later(Stub::JumpMiss { range, entry });
+            if lt.br_reg.is_none() {
+                self.code.emit(asm::stur(src, 29, slot::offset(slot::ARG)));
+            }
+            self.lookup_data(src, lt.base, lt.label, lt.bits, range).ok_or(Skip::Control)?;
+            self.code.emit(asm::add_reg(t0, t1, t0));
+            if self.f.framed {
+                self.code.emit(asm::sub_imm(t0, t0, 1, false));
+            }
+            self.give_back();
+            self.code.emit(asm::br(t0));
+            self.later(Stub::LocalJumpMiss { range, guest_rn: inst.rn });
+            return Ok(());
         }
+        let mid = self.code.label();
+        let home = self.f.span;
+        let (base, label, bits) = self.spans.get(home).map(|s| (s.base, s.label, s.bits)).ok_or(Skip::Control)?;
+        self.lookup_data(to, base, label, bits, range).ok_or(Skip::Control)?;
+        self.later(Stub::JumpMiss { range, guest_rn: inst.rn });
         self.jump_if_bit0(mid);
         self.code.emit(asm::add_reg(t0, t1, t0));
         if self.f.framed {
@@ -325,16 +343,18 @@ impl Emit<'_> {
             self.give_back();
             self.code.emit(asm::br(t0));
             self.later(Stub::Nested { at, to: None });
-            // Code with a frame: this one's.
+            // Code with a frame (or `shared.miss_framed`, which reads `slot::ARG`).
             self.code.bind(mid);
             self.code.emit(asm::add_reg(t0, t1, t0));
             self.code.emit(asm::sub_imm(t0, t0, 1, false));
+            let raw = self.read(inst.rn, t1);
+            self.code.emit(asm::stur(raw, 29, slot::offset(slot::ARG)));
             self.give_back();
             self.code.emit(asm::br(t0));
         } else {
             self.give_back();
             self.code.emit(asm::br(t0));
-            self.later(Stub::JumpMid { at: mid });
+            self.later(Stub::JumpMid { at: mid, guest_rn: inst.rn });
         }
         Ok(())
     }

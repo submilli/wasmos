@@ -205,16 +205,4 @@ impl Emit<'_> {
             self.code.emit(asm::sub_reg(rd, rn, scratch));
         }
     }
-
-    /// `rd = rn + value`, as [`Self::sub_const`].
-    pub(super) fn add_const(&mut self, rd: u8, rn: u8, value: u64, scratch: u8) {
-        if value < 4096 {
-            self.code.emit(asm::add_imm(rd, rn, value as u16, false));
-        } else if value & 0xfff == 0 && value >> 12 < 4096 {
-            self.code.emit(asm::add_imm(rd, rn, (value >> 12) as u16, true));
-        } else {
-            self.mov(scratch, value);
-            self.code.emit(asm::add_reg(rd, rn, scratch));
-        }
-    }
 }

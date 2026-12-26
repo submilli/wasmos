@@ -3,7 +3,7 @@
 
 use wasmos_aarch64::encode::asm;
 
-use super::tests::{header, read, read_all, why, FIRST, T0, T1};
+use super::tests::{header, read, read_all, why, T0, T1};
 use super::Why;
 use crate::native::{header, slot};
 
@@ -89,59 +89,90 @@ fn header_framed_jump_and_table_bit0_enforce_record_state() {
     bad_header.push(asm::RET);
     assert_eq!(read_all(&bad_header, Vec::new(), &[]).map_err(|(_, w)| w), Err(Why::Record));
 
-    // Table dispatch with both unframed (bit 0 == 0) and framed (bit 0 == 1) entries.
-    let make_dispatch = |check_bit0: bool, push_for_framed: bool| {
-        let mut words = vec![
-            and(T0, T0, 3 << 2),
-            asm::adrp(T1, 0),
-            asm::add_imm(T1, T1, 0, false),
-            asm::add_reg(T1, T1, T0),
-            0xb980_0000 | u32::from(T1) << 5 | u32::from(T0),
-            asm::cbz(false, true, T0, if check_bit0 { 4 } else { 3 }),
-        ];
-        if check_bit0 {
-            words.push(asm::tbz(true, T0, 0, 5));
+    // Base-relative dispatch tables enforce record state via bit 0 of each entry:
+    // - an `UnframedOnly` table (all bit 0 == 0) enters `Unframed` directly without `tbnz`;
+    // - a `FramedOnly` table (all bit 0 == 1) enters `Framed` after clearing bit 0 without `tbnz`;
+    // - a `Mixed` table requires `tbnz` to split bit 0 == 0 (`Unframed`) from bit 0 == 1 (`Framed`).
+    let make_mixed = |with_tbnz: bool, bit0: u32, target_framed: bool| {
+        // 0: and t0, t0, #(1<<2)
+        // 1: adr t1, table
+        // 2: ldrsw t0, [t1, t0]
+        // [3: tbnz t0, #0, framed_arm (word 7)]  (if with_tbnz)
+        // 4/3: add t0, t1, t0
+        // 5/4: br t0
+        // 6/5: unframed target: ret
+        // 7/6: framed arm: sub t0, t0, #1; add t0, t1, t0; push; br t0 (words 7..11)
+        // 11/10: framed target: pop; ret (words 11..13)
+        let mut words = vec![and(T0, T0, 1 << 2), 0, asm::ldrsw_index(T0, T1, T0)];
+        if with_tbnz {
+            words.push(asm::tbz(true, T0, 0, 4)); // -> word 7
         }
-        words.push(asm::add_reg(T0, T1, T0));
-        words.push(asm::br(T0));
-        words.push(asm::RET);
-        // Unframed target
+        words.extend([asm::add_reg(T0, T1, T0), asm::br(T0)]);
         let unframed_at = words.len() as i32;
         words.push(asm::RET);
-        // Framed path (reached when bit 0 == 1)
-        words.push(asm::add_reg(T0, T1, T0));
-        words.push(asm::sub_imm(T0, T0, 1, false));
-        if push_for_framed {
-            words.push(push());
+        if with_tbnz {
+            words.extend([asm::add_reg(T0, T1, T0), asm::sub_imm(T0, T0, 1, false), push(), asm::br(T0)]);
         }
-        words.push(asm::br(T0));
-        // Framed target
         let framed_at = words.len() as i32;
-        words.push(pop());
-        words.push(asm::RET);
-        let len = words.len() as i32;
-        let table_bytes = (FIRST as u16 + words.len() as u16) * 4;
-        words[2] = asm::add_imm(T1, T1, table_bytes, false);
-        let entry = |idx: i32, to: i32, flag: u32| (((to - (len + idx)) * 4) as u32) | flag;
-        let table = vec![entry(0, unframed_at, 0), entry(1, framed_at, 1), 0, 0];
+        words.extend([pop(), asm::RET]);
+        let table_at = words.len() as i32;
+        words[1] = asm::adr(T1, (table_at - 1) * 4);
+        let to = if target_framed { framed_at } else { unframed_at };
+        let table = vec![(((to - table_at) * 4) as u32) | bit0, (((unframed_at - table_at) * 4) as u32)];
         (words, table)
     };
+    // Valid mixed table with `tbnz`: bit 0 == 1 -> framed target, bit 0 == 0 -> unframed target.
+    let (ok_m, ok_mt) = make_mixed(true, 1, true);
+    assert_eq!(read(&ok_m, &[], &ok_mt), Ok(()));
+    // Bit 0 == 1 pointing to unframed `ret` is refused with `Why::Record`.
+    let (bad_f, bad_ft) = make_mixed(true, 1, false);
+    assert_eq!(read(&bad_f, &[], &bad_ft).map_err(|(_, w)| w), Err(Why::Record));
+    // Bit 0 == 0 pointing to framed `pop; ret` is refused with `Why::Record`.
+    let (bad_u, bad_ut) = make_mixed(true, 0, true);
+    assert_eq!(read(&bad_u, &[], &bad_ut).map_err(|(_, w)| w), Err(Why::Record));
+    // Jumping through a `Mixed` table without testing bit 0 (`tbnz`) is refused.
+    let (no_tbnz, no_tbnz_t) = make_mixed(false, 1, true);
+    assert_eq!(read(&no_tbnz, &[], &no_tbnz_t).map_err(|(_, w)| w), Err(Why::Indirect));
 
-    let (ok_words, ok_table) = make_dispatch(true, true);
-    assert_eq!(read(&ok_words, &[], &ok_table), Ok(()));
+    // A `FramedOnly` table (e.g. a switch jump table inside a framed function) needs no `tbnz`,
+    // only clearing bit 0 (`sub t0, t0, #1`) after `add t0, t1, t0` before `br t0`.
+    let framed_only = vec![
+        push(),
+        and(T0, T0, 1 << 2),
+        asm::adr(T1, (9 - 2) * 4),
+        asm::ldrsw_index(T0, T1, T0),
+        asm::add_reg(T0, T1, T0),
+        asm::sub_imm(T0, T0, 1, false),
+        asm::br(T0),
+        pop(),
+        asm::RET,
+    ];
+    let framed_entry = (((7 - 9) * 4) as u32) | 1;
+    assert_eq!(read(&framed_only, &[], &[framed_entry, framed_entry]), Ok(()));
+    // Entering a `FramedOnly` table without clearing bit 0 is refused.
+    let guest_nop = asm::add_imm(1, 1, 0, false);
+    let mut missing_sub = framed_only.clone();
+    missing_sub[5] = guest_nop;
+    assert_eq!(read(&missing_sub, &[], &[framed_entry, framed_entry]).map_err(|(_, w)| w), Err(Why::Indirect));
+    // Entering a `FramedOnly` table from unframed code is refused with `Why::Record`.
+    let mut unframed_caller = framed_only.clone();
+    unframed_caller[0] = guest_nop;
+    assert_eq!(read(&unframed_caller, &[], &[framed_entry, framed_entry]).map_err(|(_, w)| w), Err(Why::Record));
 
-    // Jumping to a framed table entry without pushing a record is refused.
-    let (no_push_words, no_push_table) = make_dispatch(true, false);
-    assert_eq!(read(&no_push_words, &[], &no_push_table).map_err(|(_, w)| w), Err(Why::Record));
-
-    // Omitting the bit-0 test when the table contains a framed entry is refused.
-    let (no_test_words, no_test_table) = make_dispatch(false, true);
-    assert_eq!(read(&no_test_words, &[], &no_test_table).map_err(|(_, w)| w), Err(Why::Indirect));
-
-    // Conflicting table entries (same target with bit 0 = 0 and bit 0 = 1) are refused.
-    let (words, mut conflict_table) = make_dispatch(true, true);
-    let len = words.len() as i32;
-    let unframed_at = 10_i32;
-    conflict_table[2] = (((unframed_at - (len + 2)) * 4) as u32) | 1;
-    assert_eq!(read(&words, &[], &conflict_table).map_err(|(_, w)| w), Err(Why::Record));
+    // `blr` (in framed code) enters an `UnframedOnly` table directly without `tbnz`.
+    let blr_ok = vec![
+        push(),
+        and(T0, 1, 1 << 2),
+        asm::adr(T1, (9 - 2) * 4),
+        asm::ldrsw_index(T0, T1, T0),
+        asm::add_reg(T0, T1, T0),
+        asm::blr(T0),
+        pop(),
+        asm::RET,
+        asm::RET, // word 8: unframed callee
+    ];
+    let callee_entry = ((8 - 9) * 4) as u32;
+    assert_eq!(read(&blr_ok, &[], &[callee_entry, callee_entry]), Ok(()));
+    // `blr` into a table whose target expects a frame (`pop; ret` at word 6) is refused.
+    assert_eq!(read(&blr_ok, &[], &[((6 - 9) * 4) as u32, callee_entry]).map_err(|(_, w)| w), Err(Why::Record));
 }

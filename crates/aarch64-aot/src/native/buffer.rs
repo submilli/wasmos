@@ -55,12 +55,10 @@ enum Kind {
     Test,
     /// `adr`: 21 bits of bytes.
     Near,
-    /// `adrp`: the page of the place, from the page of the instruction.
-    Page,
-    /// `add ..., #imm`: the place's offset in its page.
-    PageOffset,
-    /// A 32-bit word that holds the place's distance from the word itself, plus `flag`.
-    Distance { flag: u32 },
+    /// `adrp` to a 4 KiB-aligned label (`target % 1024 == 0`), needing no page-offset `add`.
+    PageAligned,
+    /// A 32-bit word holding `(target - base) | flag` in bytes, where `base` is the table's start.
+    Offset { base: Label, flag: u32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,20 +171,26 @@ impl Code {
         self.refer(label, Kind::Test, asm::tbz(nonzero, rt, bit, 0));
     }
 
-    /// `rd` = the address of `label`.
-    pub fn address(&mut self, rd: u8, label: Label) {
-        self.refer(label, Kind::Page, asm::adrp(rd, 0));
-        self.refer(label, Kind::PageOffset, asm::add_imm(rd, rd, 0, false));
-    }
-
     /// `rd` = the address of `label`, which is near: in code that need not start a page.
     pub fn near(&mut self, rd: u8, label: Label) {
         self.refer(label, Kind::Near, asm::adr(rd, 0));
     }
 
-    /// A data word: how many bytes `label` is from the word itself, plus `flag`.
-    pub fn distance(&mut self, label: Label, flag: u32) {
-        self.refer(label, Kind::Distance { flag }, 0);
+    /// `rd` = the address of `label`, which must be 4 KiB-aligned (`align_page`).
+    pub fn page(&mut self, rd: u8, label: Label) {
+        self.refer(label, Kind::PageAligned, asm::adrp(rd, 0));
+    }
+
+    /// Pads with `pad` up to the next 4 KiB (1024-word) boundary.
+    pub fn align_page(&mut self, pad: u32) {
+        while !self.here().is_multiple_of(1024) {
+            self.emit(pad);
+        }
+    }
+
+    /// A 32-bit data word holding `(target - base) | flag` in bytes (`base` is the table start).
+    pub fn offset_from(&mut self, base: Label, target: Label, flag: u32) {
+        self.refer(target, Kind::Offset { base, flag }, 0);
     }
 
     /// `bl` to a function of the module.
@@ -295,10 +299,17 @@ impl Code {
                 Kind::Branch => word | (asm::b_cond(0, fits(words, 19)?) & 0x00ff_ffe0),
                 Kind::Test => word | (asm::tbz(false, 0, 0, fits(words, 14)?) & 0x0007_ffe0),
                 Kind::Near => word | (asm::adr(0, fits(words.wrapping_mul(4), 21)?) & 0x60ff_ffe0),
-                // 1024 words to a page.
-                Kind::Page => word | (asm::adrp(0, fits((target >> 10).wrapping_sub(at >> 10), 21)?) & 0x60ff_ffe0),
-                Kind::PageOffset => word | (asm::add_imm(0, 0, ((target & 1023) << 2) as u16, false) & 0x003f_fc00),
-                Kind::Distance { flag } => (fits(words.wrapping_mul(4), 32)? as u32) | flag,
+                // 1024 words to a 4 KiB page.
+                Kind::PageAligned => {
+                    if target & 1023 != 0 {
+                        return Err(Unresolved);
+                    }
+                    word | (asm::adrp(0, fits((target >> 10).wrapping_sub(at >> 10), 21)?) & 0x60ff_ffe0)
+                }
+                Kind::Offset { base, flag } => {
+                    let delta = target.wrapping_sub(self.place(base)?);
+                    (fits(delta.wrapping_mul(4), 32)? as u32) | flag
+                }
             };
             if let Some(slot) = self.words.get_mut(fixup.at as usize) {
                 *slot = patched;

@@ -172,6 +172,14 @@ const TARGET: u8 = 1;
 /// table leads there.
 const UNKNOWN: u8 = 2;
 
+/// Entry record-state composition of a verified base-relative dispatch table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TableKind {
+    UnframedOnly,
+    FramedOnly,
+    Mixed,
+}
+
 struct Verifier<'a> {
     words: &'a [u32],
     /// How many of them are instructions.
@@ -184,11 +192,10 @@ struct Verifier<'a> {
     safepoints: HashMap<u32, u32>,
     /// Words that are a call or jump to another function of the module.
     calls: HashSet<u32>,
-    /// External entry points (the header words and nonzero table entries) with the record
-    /// state each expects on entry.
+    /// Verified base-relative dispatch tables keyed by `(start_word, entry_count)`.
+    tables: HashMap<(u32, u32), TableKind>,
+    /// External entry points (the header words and table entries) with the record state each expects.
     seeds: Vec<(u32, Record)>,
-    /// Whether any entry of the table has bit 0 set (framed target).
-    has_framed_entries: bool,
 }
 
 /// How an instruction, or a sequence of them, goes on.
@@ -252,8 +259,8 @@ pub fn verify(blob: &Blob, owned: Owned, host: Host) -> Result<(), Refused> {
         traps,
         safepoints,
         calls,
+        tables: HashMap::new(),
         seeds: Vec::new(),
-        has_framed_entries: false,
     };
     verifier.mark()?;
     verifier.entered()?;
@@ -308,25 +315,41 @@ impl Verifier<'_> {
             self.seeds.push((at, record));
         }
         let entries = self.words.get(self.code as usize..).unwrap_or_default();
-        // Every table span has a power-of-two size >= 2, so the concatenated tables are even-length.
+        // Every dispatch table has a power-of-two size >= 2 (and page alignment is 1024 words).
         if !entries.len().is_multiple_of(2) {
             return Err(Refused { at: self.code, why: Why::Table });
         }
-        for (index, &entry) in entries.iter().enumerate() {
-            if entry == 0 {
+        // Discover every base-relative table lookup in `0..code`, validate all entries in its
+        // `(start, count)` slice against `start`, mark targets, and seed their record states.
+        for at in 0..self.code {
+            let Some((_, start, count)) = self.match_table_lookup(at) else { continue };
+            if self.tables.contains_key(&(start, count)) {
                 continue;
             }
-            // How far the code is from the entry, in bytes; bit 0 says the target needs a frame.
-            let at = self.code.saturating_add(index as u32);
-            let to = self.target(at, i64::from((entry & !1) as i32)).map_err(|_| Refused { at, why: Why::Table })?;
-            self.set(to, TARGET | UNKNOWN);
-            let record = if entry & 1 != 0 {
-                self.has_framed_entries = true;
-                Record::Framed
-            } else {
-                Record::Unframed
+            let (mut has_unframed, mut has_framed) = (false, false);
+            for offset in 0..count {
+                let slot = start.saturating_add(offset);
+                let entry = self.words.get(slot as usize).copied().unwrap_or(0);
+                if entry == 0 {
+                    return Err(Refused { at: slot, why: Why::Table });
+                }
+                let to = self.target(start, i64::from((entry & !1) as i32)).map_err(|_| Refused { at: slot, why: Why::Table })?;
+                self.set(to, TARGET | UNKNOWN);
+                let record = if entry & 1 != 0 {
+                    has_framed = true;
+                    Record::Framed
+                } else {
+                    has_unframed = true;
+                    Record::Unframed
+                };
+                self.seeds.push((to, record));
+            }
+            let kind = match (has_unframed, has_framed) {
+                (true, false) => TableKind::UnframedOnly,
+                (false, true) => TableKind::FramedOnly,
+                _ => TableKind::Mixed,
             };
-            self.seeds.push((to, record));
+            self.tables.insert((start, count), kind);
         }
         Ok(())
     }

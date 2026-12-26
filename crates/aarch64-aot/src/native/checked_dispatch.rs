@@ -208,12 +208,26 @@ pub(super) fn analyse_dispatch(
         table_excluded.insert(block.start);
         out.blocks.insert(block.start, block_check.clone());
     }
+    let mut br_reg: Option<Reg> = None;
+    let mut uniform_br = true;
+    for block in blocks {
+        if block.term == Term::IndirectJump {
+            if let Some((_, inst)) = block.insts.last() {
+                match br_reg {
+                    None => br_reg = Some(inst.rn),
+                    Some(prev) if prev == inst.rn => {}
+                    Some(_) => uniform_br = false,
+                }
+            }
+        }
+    }
     out.dispatch = Some(LocalTableSpec {
         entry_pc: entry.start,
         base: table_base,
         bits,
         members: body_pcs,
         prechecks,
+        br_reg: uniform_br.then_some(br_reg).flatten(),
     });
     true
 }

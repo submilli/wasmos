@@ -398,11 +398,15 @@ fn adversarial_br_into_bne_bounded_loop_is_still_preempted() {
         idx > 0 && built.blob.pcs[idx - 1].1 == Some(loop_pc)
     });
     assert!(!loop_polled, "expected `loop_head` ({loop_pc:#x}) to have no safepoint");
+    // `loop_head` is `table_excluded`, so its dispatch-table slot must hold the same
+    // base-relative `miss_framed` offset as a non-block mid-instruction slot (`loop_head + 1`).
+    let slot_word = |slot: usize| built.blob.words[built.blob.code as usize + slot];
     assert_eq!(
-        built.blob.words[built.blob.code as usize + loop_head],
-        0,
-        "expected `loop_head` to be omitted from the indirect dispatch table"
+        slot_word(loop_head),
+        slot_word(loop_head + 1),
+        "expected `loop_head` to point to the shared miss_framed stub"
     );
+    assert_eq!(slot_word(loop_head) & 1, 1, "miss_framed entry must have bit 0 set");
     let out = run_elf_with(&host(), &elf, 1);
     assert_eq!(out.exit_code, 128 + i32::from(SIGALRM), "crashes: {:#?}", out.crashes);
 }

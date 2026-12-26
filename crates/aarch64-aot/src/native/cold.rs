@@ -6,6 +6,7 @@ use super::buffer::{Helper, Label, Trap};
 use super::emit::Emit;
 use super::far::{From, Via};
 use super::slot;
+use crate::decode::{Reg, LR};
 use crate::program::Block;
 
 /// Code of a function that is out of its way: where a test that almost never holds goes.
@@ -18,28 +19,26 @@ pub(super) enum Stub {
     BailLoop { at: Label, pc: u64 },
     /// A threaded-dispatch entry precheck failed with the `br` target already in `t0`.
     BailDispatch { at: Label },
-    /// An indirect jump missed a function-local dispatch table: restore `t0` and leave.
-    LocalJumpMiss { range: Label, entry: Label, base: u64, label: Label },
+    /// An indirect jump missed a `checked_dispatch` local table: reload target and leave.
+    LocalJumpMiss { range: Label, guest_rn: Reg },
     /// A branch to `target`, which is not in the function.
     Goto { at: Label, target: u64 },
-    /// A jump out of a function with a frame that turned out not to be a tail call: `to` is
-    /// called instead. With `register`, it is the address in `t0`.
+    /// A jump out of a function with a frame that turned out not to be a tail call.
     Nested { at: Label, to: Option<Label> },
-    /// An address that has no code here was called: `range` with the address less the
-    /// table's first in `t0`, `entry` with the address of its table entry in `t1`.
-    CallMiss { range: Label, entry: Label, back: Label },
-    /// The same for a jump.
-    JumpMiss { range: Label, entry: Label },
+    /// An indirect call missed the home span's range.
+    CallMiss { range: Label, guest_rn: Reg, back: Label },
+    /// An indirect jump missed the home span's range.
+    JumpMiss { range: Label, guest_rn: Reg },
     /// The stack pointer was moved to where no address of the process is, by an instruction
     /// before `next_pc`: leave own code at `next_pc` with the exact guest stack pointer.
     Left { at: Label, next_pc: u64 },
     /// An instruction set the stack pointer (`guest`) to a value outside the process: leave
     /// own code at `next_pc` with `guest` as `sp` so execution faults only if `sp` is used.
     BadStack { at: Label, next_pc: u64, guest: u8 },
-    /// A call of code that needs a frame put under it.
-    CallMid { at: Label, back: Label },
-    /// A jump from a function without a frame to code that needs one.
-    JumpMid { at: Label },
+    /// A call of framed code (or `shared.miss_framed`): push a frame and jump to `t0`.
+    CallMid { at: Label, guest_rn: Reg, back: Label },
+    /// A jump from an unframed function to framed code (or `shared.miss_framed`).
+    JumpMid { at: Label, guest_rn: Reg },
     /// The program goes on at the address in `t0`, which is not where this code does.
     Away { at: Label },
     /// A record found the host stack used up, on the way to `pc`: the code starts again
@@ -82,6 +81,20 @@ impl Emit<'_> {
         }
         self.enter(None);
         self.code.at(None);
+        // Miss stub for this function's `checked_dispatch` local table (same record state).
+        if let Some(lt) = self.local_tables.get(self.f.index).cloned().flatten() {
+            self.code.bind(lt.miss);
+            match lt.br_reg {
+                Some(reg) => {
+                    let r = self.read(reg, t0);
+                    if r != t0 {
+                        self.code.emit(asm::mov_reg(t0, r));
+                    }
+                }
+                None => self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG))),
+            }
+            self.code.b(self.f.leave);
+        }
     }
 
     /// A fault (`Helper::Fault`), `brk` or an illegal instruction (`Helper::Trap`) at the
@@ -178,12 +191,12 @@ impl Emit<'_> {
                 self.give_back();
                 self.code.b(self.f.leave);
             }
-            Stub::LocalJumpMiss { range, entry, base, label } => {
-                self.code.bind(entry);
-                self.code.address(t0, label);
-                self.code.emit(asm::sub_reg(t0, t1, t0));
+            Stub::LocalJumpMiss { range, guest_rn } => {
                 self.code.bind(range);
-                self.add_const(t0, t0, base, t1);
+                let raw = self.read(guest_rn, t0);
+                if raw != t0 {
+                    self.code.emit(asm::mov_reg(t0, raw));
+                }
                 self.give_back();
                 self.code.b(self.f.leave);
             }
@@ -200,69 +213,54 @@ impl Emit<'_> {
                 }
                 self.code.b(self.f.exit);
             }
-            Stub::CallMiss { range, entry, back } if self.spans.len() > 1 => {
-                let home = self.f.span;
-                let (label, base) = self.spans.get(home).map_or((self.f.exit, 0), |s| (s.label, s.base));
-                // Entry miss in `home`: disjoint span windows guarantee no other span holds it.
-                self.code.bind(entry);
-                self.code.address(t0, label);
-                self.code.emit(asm::sub_reg(t0, t1, t0));
-                self.add_const(t0, t0, base, t1);
-                self.give_back();
-                self.code.bl(self.shared.call_out);
-                self.code.b(back);
-                // Range miss in `home`: check the module's other spans (and `far` if linked).
+            Stub::CallMiss { range, guest_rn, back } => {
                 self.code.bind(range);
-                self.add_const(t0, t0, base, t1);
+                if guest_rn == LR {
+                    self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
+                } else {
+                    let raw = self.read(guest_rn, t0);
+                    if raw != t0 {
+                        self.code.emit(asm::mov_reg(t0, raw));
+                    }
+                }
                 self.give_back();
-                self.code.bl(if self.linked { self.shared.multi_call } else { self.shared.ways_call });
+                if self.spans.len() > 1 {
+                    self.code.bl(if self.linked { self.shared.multi_call } else { self.shared.ways_call });
+                } else if self.linked {
+                    let nofar = self.code.label();
+                    self.far(From::Call, nofar);
+                    self.code.b(back);
+                    self.code.bind(nofar);
+                    self.code.bl(self.shared.call_out);
+                } else {
+                    self.code.bl(self.shared.call_out);
+                }
                 self.code.b(back);
             }
-            Stub::CallMiss { range, entry, back } if self.linked => {
-                let nofar = self.code.label();
-                self.missed_far(self.f.span, range, entry, From::Call, nofar);
-                self.code.b(back);
-                self.code.bind(nofar);
-                self.code.bl(self.shared.call_out);
-                self.code.b(back);
-            }
-            Stub::CallMiss { range, entry, back } => {
-                self.missed(self.f.span, range, entry);
-                self.give_back();
-                self.code.bl(self.shared.call_out);
-                self.code.b(back);
-            }
-            Stub::JumpMiss { range, entry } if self.spans.len() > 1 => {
-                let home = self.f.span;
-                let (label, base) = self.spans.get(home).map_or((self.f.exit, 0), |s| (s.label, s.base));
-                self.code.bind(entry);
-                self.code.address(t0, label);
-                self.code.emit(asm::sub_reg(t0, t1, t0));
-                self.add_const(t0, t0, base, t1);
-                self.give_back();
-                self.code.b(self.f.leave);
+            Stub::JumpMiss { range, guest_rn } => {
                 self.code.bind(range);
-                self.add_const(t0, t0, base, t1);
+                let raw = self.read(guest_rn, t0);
+                if raw != t0 {
+                    self.code.emit(asm::mov_reg(t0, raw));
+                }
                 self.give_back();
-                let to = match (self.linked, self.f.framed) {
-                    (true, true) => self.shared.multi_framed_jump,
-                    (true, false) => self.shared.multi_jump,
-                    (false, true) => self.shared.ways_framed_jump,
-                    (false, false) => self.shared.ways_jump,
-                };
-                self.code.b(to);
-            }
-            Stub::JumpMiss { range, entry } if self.linked => {
-                let nofar = self.code.label();
-                let from = if self.f.framed { From::FramedJump } else { From::Jump };
-                self.missed_far(self.f.span, range, entry, from, nofar);
-                self.code.bind(nofar);
-                self.code.b(self.f.leave);
-            }
-            Stub::JumpMiss { range, entry } => {
-                self.missed(self.f.span, range, entry);
-                self.give_back();
-                self.code.b(self.f.leave);
+                if self.spans.len() > 1 {
+                    let to = match (self.linked, self.f.framed) {
+                        (true, true) => self.shared.multi_framed_jump,
+                        (true, false) => self.shared.multi_jump,
+                        (false, true) => self.shared.ways_framed_jump,
+                        (false, false) => self.shared.ways_jump,
+                    };
+                    self.code.b(to);
+                } else if self.linked {
+                    let nofar = self.code.label();
+                    let from = if self.f.framed { From::FramedJump } else { From::Jump };
+                    self.far(from, nofar);
+                    self.code.bind(nofar);
+                    self.code.b(self.f.leave);
+                } else {
+                    self.code.b(self.f.leave);
+                }
             }
             Stub::Left { at, next_pc } => {
                 self.code.bind(at);
@@ -279,14 +277,24 @@ impl Emit<'_> {
                 self.mov(t0, next_pc);
                 self.code.b(if self.f.framed { self.shared.bail_framed } else { self.shared.bail_unframed });
             }
-            Stub::CallMid { at, back } => {
+            Stub::CallMid { at, guest_rn, back } => {
                 self.code.bind(at);
+                self.code.emit(asm::add_reg(t0, t1, t0));
+                self.code.emit(asm::sub_imm(t0, t0, 1, false));
+                if guest_rn != LR {
+                    let raw = self.read(guest_rn, t1);
+                    self.code.emit(asm::stur(raw, 29, slot::offset(slot::ARG)));
+                }
                 self.give_back();
                 self.code.bl(self.shared.mid);
                 self.code.b(back);
             }
-            Stub::JumpMid { at } => {
+            Stub::JumpMid { at, guest_rn } => {
                 self.code.bind(at);
+                self.code.emit(asm::add_reg(t0, t1, t0));
+                self.code.emit(asm::sub_imm(t0, t0, 1, false));
+                let raw = self.read(guest_rn, t1);
+                self.code.emit(asm::stur(raw, 29, slot::offset(slot::ARG)));
                 self.give_back();
                 self.code.b(self.shared.mid);
             }

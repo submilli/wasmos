@@ -10,7 +10,7 @@ use super::memory::{HeldState, RangeState};
 use super::polls;
 use super::plan::{Loan, Regs};
 use super::stats::{EmitError, Skip, Stats};
-use super::table::TableSpan;
+use super::table::{is_small_blob, plan_local_tables, LocalTable, TableSpan};
 use super::weigh::{needs_frame, total, weigh};
 use super::window::Windows;
 use super::{Host, Native};
@@ -70,8 +70,10 @@ pub(super) struct Region {
 /// Places every function uses.
 #[derive(Clone, Copy)]
 pub(super) struct Shared {
-    /// Puts a frame under code that needs one, then jumps to it.
+    /// Puts a frame under a framed target already in `t0` (`slot::ARG` holds the guest PC).
     pub mid: Label,
+    /// Framed miss target for every empty / excluded slot in span tables (`slot::ARG` holds the guest PC).
+    pub miss_framed: Label,
     /// Calls compiled code at `t0`, as a function of this code would be called.
     pub call_out: Label,
     /// Drops every record on the host stack and returns to the function that entered the
@@ -122,8 +124,10 @@ pub(super) struct Emit<'a> {
     polled: Vec<BTreeSet<u64>>,
     /// For each function, loop-hoisted memory address checks (`checked`).
     pub checked_loops: Vec<FuncChecks>,
-    /// Per-function local dispatch table labels for threaded-dispatch functions (`checked_dispatch`).
-    pub local_tables: Vec<Option<Label>>,
+    /// Per-function local dispatch tables (`checked_dispatch`).
+    pub local_tables: Vec<Option<LocalTable>>,
+    /// `true` when the finished blob fits well inside `adr`'s ±1 MiB range (zero page padding).
+    pub small_blob: bool,
     /// Block start PCs omitted from the indirect dispatch table (`bounded`, `checked`).
     pub table_excluded: BTreeSet<u64>,
     pub shared: Shared,
@@ -188,6 +192,7 @@ impl<'a> Emit<'a> {
         let mut code = Code::default();
         let shared = Shared {
             mid: code.label(),
+            miss_framed: code.label(),
             call_out: code.label(),
             reset: code.label(),
             bail_framed: code.label(),
@@ -230,18 +235,14 @@ impl<'a> Emit<'a> {
         }
         let none = code.label();
         let f = Func::new(&mut code, 0, 0, 0, false, none);
-        let framed = all.iter().map(|function| needs_frame(function)).collect();
+        let framed: Vec<bool> = all.iter().map(|function| needs_frame(function)).collect();
         let sizes = vec![u32::MAX; all.len()];
         let poll_plan = polls::plan(program, &all);
         let has_regions: Vec<bool> = lent.iter().map(|r| !r.is_empty()).collect();
         let check_plan = checked::plan(program, &all, &has_regions);
         let mut table_excluded = poll_plan.table_excluded;
         table_excluded.extend(check_plan.table_excluded);
-        let local_tables: Vec<Option<Label>> = check_plan
-            .funcs
-            .iter()
-            .map(|fc| fc.dispatch.as_ref().map(|_| code.label()))
-            .collect();
+        let local_tables = plan_local_tables(&check_plan.funcs, &mut code);
         let regs = canon.clone();
         let mut emit = Self {
             program,
@@ -259,6 +260,7 @@ impl<'a> Emit<'a> {
             polled: poll_plan.polled,
             checked_loops: check_plan.funcs,
             local_tables,
+            small_blob: false,
             table_excluded,
             shared,
             f,
@@ -269,6 +271,7 @@ impl<'a> Emit<'a> {
             held: None,
         };
         emit.measure(&all);
+        emit.small_blob = is_small_blob(&emit.sizes, &emit.spans, &emit.local_tables);
         emit.regs = emit.canon.clone();
         let none = emit.code.label();
         emit.f = Func::new(&mut emit.code, 0, 0, 0, false, none);

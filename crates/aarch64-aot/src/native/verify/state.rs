@@ -1,7 +1,7 @@
 //! What is known of the registers and the host stack's record at a place in the code.
 
 /// Whether this activation has its own 16-byte record on top of the host stack.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Record {
     /// No record of this activation is on the host stack: `x30` holds the caller's return
     /// address and `sp` is where the caller left it.
@@ -21,17 +21,12 @@ pub(super) enum First {
     Offset,
     /// An address of the memory in `[mem, mem + 2^address_bits)`.
     Memory,
-    /// A raw entry loaded from the table (may be zero; bit 0 is not yet tested), with its
-    /// slot's address in the second register.
-    EntryRaw,
-    /// A nonzero entry of the table whose bit 0 is not yet tested, with its slot's address
-    /// in the second register.
+    /// A nonzero entry loaded from a table whose bit 0 is not yet tested, with the table's
+    /// base address in the second register.
     Entry,
-    /// A nonzero entry of the table with bit 0 clear (unframed code), with its slot's
-    /// address in the second register.
+    /// A nonzero entry with bit 0 clear (unframed code), with the table base in `t1`.
     EntryUnframed,
-    /// A nonzero entry of the table with bit 0 set (framed code), with its slot's address
-    /// in the second register.
+    /// A nonzero entry with bit 0 set (framed code), with the table base in `t1`.
     EntryFramed,
     /// An address of unframed code, from the table.
     CodeUnframed,
@@ -46,7 +41,7 @@ pub(super) enum First {
 pub(super) enum Second {
     #[default]
     Anything,
-    /// The address of the table entry in the first register.
+    /// The base address of the table whose entry is in `t0`.
     Slot,
     /// Zero only if the stack pointer is an address of the process.
     StackTest,

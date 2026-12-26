@@ -160,6 +160,8 @@ fn code_that_was_changed_is_refused() {
         }
     }
     assert_eq!((tested_push, tested_pop), (20, 20), "expected reachable pushes/pops in torture.elf");
+    // Flipping bit 0 of a table entry swaps its unframed/framed classification and is
+    // refused with `Why::Record`.
     let mut flipped = native.blob.clone();
     flipped.words[table + entry] ^= 1;
     assert_eq!(refused(flipped).map(|(_, why)| why), Some(Why::Record));

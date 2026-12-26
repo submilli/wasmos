@@ -64,6 +64,8 @@ pub(super) struct LocalTableSpec {
     pub bits: u32,
     pub members: BTreeSet<u64>,
     pub prechecks: Vec<Precheck>,
+    /// If every `br` in this function jumps through the same guest register, its register number.
+    pub br_reg: Option<Reg>,
 }
 
 /// Accesses inside one block whose bounds test was hoisted to its loop header.

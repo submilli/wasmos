@@ -134,27 +134,29 @@ impl Emit<'_> {
     pub(super) fn ways_in(&mut self, entries: Entries) -> Option<()> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
         let link = self.regs.link();
-        // From code without a frame, as `Emit::indirect_jump` does for such a function.
+        // From code without a frame.
         self.code.bind(entries.jump);
-        let (range, entry, mid) = (self.code.label(), self.code.label(), self.code.label());
-        self.lookup_all(range, entry, false)?;
+        let (range, mid) = (self.code.label(), self.code.label());
+        self.lookup_all(range, false)?;
         self.code.tbz(true, t0, 0, mid);
         self.code.emit(asm::add_reg(t0, t1, t0));
         self.code.emit(asm::br(t0));
         self.code.bind(mid);
+        self.code.emit(asm::add_reg(t0, t1, t0));
+        self.code.emit(asm::sub_imm(t0, t0, 1, false));
         self.code.b(self.shared.mid);
-        self.missed_all(range, entry);
+        self.code.bind(range);
+        self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
         self.code.emit(asm::stp(asm::Index::Pre, 30, asm::ZR, asm::SP, -16));
         self.call_helper(Helper::Fallback, Via::Call);
         self.code.emit(asm::ldp(asm::Index::Post, 30, t1, asm::SP, 16));
-        // Whether that is where the caller expects is not known here: say it is not.
         self.code.emit(asm::movz(t1, 1, 0));
         self.code.emit(asm::RET);
 
-        // From code with a frame, as the same does for a function that has one.
+        // From code with a frame.
         self.code.bind(entries.framed_jump);
-        let (range, entry, mid, nested, exit) = (self.code.label(), self.code.label(), self.code.label(), self.code.label(), self.code.label());
-        self.lookup_all(range, entry, false)?;
+        let (range, mid, nested, exit) = (self.code.label(), self.code.label(), self.code.label(), self.code.label());
+        self.lookup_all(range, false)?;
         self.code.tbz(true, t0, 0, mid);
         self.code.emit(asm::add_reg(t0, t1, t0));
         self.code.emit(asm::ldr(t1, asm::SP, 8));
@@ -169,46 +171,47 @@ impl Emit<'_> {
         self.code.emit(asm::add_reg(t0, t1, t0));
         self.code.emit(asm::sub_imm(t0, t0, 1, false));
         self.code.emit(asm::br(t0));
-        self.missed_all(range, entry);
+        self.code.bind(range);
+        self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
         self.call_helper(Helper::Fallback, Via::Call);
         self.code.bind(exit);
         self.code.emit(asm::ldp(asm::Index::Post, 30, t1, asm::SP, 16));
         self.code.emit(asm::eor_reg(t1, t1, t0));
         self.code.emit(asm::RET);
 
-        // A call, as `Emit::call` makes one through a register: the caller set the link
-        // register, and the host's is the way back to it.
+        // A call.
         self.code.bind(entries.call);
-        let (range, entry, mid) = (self.code.label(), self.code.label(), self.code.label());
-        self.lookup_all(range, entry, false)?;
+        let (range, mid) = (self.code.label(), self.code.label());
+        self.lookup_all(range, false)?;
         self.code.tbz(true, t0, 0, mid);
         self.code.emit(asm::add_reg(t0, t1, t0));
         self.code.emit(asm::br(t0));
         self.code.bind(mid);
+        self.code.emit(asm::add_reg(t0, t1, t0));
+        self.code.emit(asm::sub_imm(t0, t0, 1, false));
         self.code.b(self.shared.mid);
-        self.missed_all(range, entry);
+        self.code.bind(range);
+        self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
         self.code.b(self.shared.call_out);
         Some(())
     }
 
-    /// Multi-span dispatch for a linked module: entered from a function's miss stub when an
-    /// indirect jump or call missed the function's home span. Searches all spans of this
-    /// module first, then consults the code directory (`far`) on range miss, or falls back.
+    /// Multi-span dispatch for a linked module: searches all spans of this module first, then
+    /// consults the code directory (`far`) on range miss, or falls back.
     pub(super) fn multi_far_ways(&mut self) -> Option<()> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
         let link = self.regs.link();
 
         self.code.bind(self.shared.multi_jump);
-        let (range, entry, mid, nofar) = (self.code.label(), self.code.label(), self.code.label(), self.code.label());
-        self.lookup_all(range, entry, false)?;
+        let (range, mid, nofar) = (self.code.label(), self.code.label(), self.code.label());
+        self.lookup_all(range, false)?;
         self.code.tbz(true, t0, 0, mid);
         self.code.emit(asm::add_reg(t0, t1, t0));
         self.code.emit(asm::br(t0));
         self.code.bind(mid);
+        self.code.emit(asm::add_reg(t0, t1, t0));
+        self.code.emit(asm::sub_imm(t0, t0, 1, false));
         self.code.b(self.shared.mid);
-        self.code.bind(entry);
-        self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
-        self.code.b(nofar);
         self.code.bind(range);
         self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
         self.far(From::Jump, nofar);
@@ -220,9 +223,9 @@ impl Emit<'_> {
         self.code.emit(asm::RET);
 
         self.code.bind(self.shared.multi_framed_jump);
-        let (range, entry, mid, nested, nofar, exit) =
-            (self.code.label(), self.code.label(), self.code.label(), self.code.label(), self.code.label(), self.code.label());
-        self.lookup_all(range, entry, false)?;
+        let (range, mid, nested, nofar, exit) =
+            (self.code.label(), self.code.label(), self.code.label(), self.code.label(), self.code.label());
+        self.lookup_all(range, false)?;
         self.code.tbz(true, t0, 0, mid);
         self.code.emit(asm::add_reg(t0, t1, t0));
         self.code.emit(asm::ldr(t1, asm::SP, 8));
@@ -237,9 +240,6 @@ impl Emit<'_> {
         self.code.emit(asm::add_reg(t0, t1, t0));
         self.code.emit(asm::sub_imm(t0, t0, 1, false));
         self.code.emit(asm::br(t0));
-        self.code.bind(entry);
-        self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
-        self.code.b(nofar);
         self.code.bind(range);
         self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
         self.far(From::FramedJump, nofar);
@@ -251,17 +251,15 @@ impl Emit<'_> {
         self.code.emit(asm::RET);
 
         self.code.bind(self.shared.multi_call);
-        let (range, entry, mid, nofar, done) =
-            (self.code.label(), self.code.label(), self.code.label(), self.code.label(), self.code.label());
-        self.lookup_all(range, entry, false)?;
+        let (range, mid, nofar, done) = (self.code.label(), self.code.label(), self.code.label(), self.code.label());
+        self.lookup_all(range, false)?;
         self.code.tbz(true, t0, 0, mid);
         self.code.emit(asm::add_reg(t0, t1, t0));
         self.code.emit(asm::br(t0));
         self.code.bind(mid);
+        self.code.emit(asm::add_reg(t0, t1, t0));
+        self.code.emit(asm::sub_imm(t0, t0, 1, false));
         self.code.b(self.shared.mid);
-        self.code.bind(entry);
-        self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
-        self.code.b(self.shared.call_out);
         self.code.bind(range);
         self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
         self.code.emit(asm::stp(asm::Index::Pre, 30, link, asm::SP, -16));

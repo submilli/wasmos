@@ -190,3 +190,90 @@ fn unsafe_loops_are_rejected_from_hoisting() {
     ]);
     assert!(fc.headers.is_empty(), "loop with call must not hoist");
 }
+
+/// Compact indirect jump and call sequences (`SUB-2750`):
+/// - `extra.elf` `run_threaded` (`dispatch-goto`, local table at `0x101_0000`) emits at most
+///   9 instructions and 2 branches per handler `br` (no `cbz`, no `tbnz`, no `ror`/`lsr`);
+/// - `bench-novec.elf` `indirect` (`0x101_0000`) emits at most 10 lookup+call instructions
+///   (no `cbz`, no `ror`/`lsr`);
+/// - a `base == 0` binary (as Go's `.text` at `0x10000`) emits 7 instructions / 2 branches
+///   for an unframed `br` (via local or span lookup) and 8 instructions / 3 branches for `blr`.
+#[test]
+fn indirect_dispatch_sequences_are_compact() {
+    let is_branch = |op: Op| matches!(op, Op::B | Op::Bl | Op::Bcond | Op::Cbz | Op::Cbnz | Op::Tbz | Op::Tbnz | Op::Br | Op::Blr);
+    let site_words = |native: &super::Native, guest_pc: u64, end_op: Op| -> Vec<crate::decode::Inst> {
+        let code = &native.blob.words[..native.blob.code as usize];
+        for (i, &w) in code.iter().enumerate() {
+            let inst = decode_word(w);
+            if inst.op != end_op {
+                continue;
+            }
+            let off = (i as u32) * 4;
+            let Some(loc) = native.blob.pcs.partition_point(|&(o, _)| o <= off).checked_sub(1) else { continue };
+            if native.blob.pcs[loc].1 == Some(guest_pc) {
+                let start = native.blob.pcs[loc].0 as usize / 4;
+                return code[start..=i].iter().map(|&word| decode_word(word)).collect();
+            }
+        }
+        panic!("did not find {end_op:?} at guest {guest_pc:#x}");
+    };
+
+    // 1. `extra.elf` `run_threaded` handlers (`dispatch-goto`): local table, no `cbz` or `tbnz`.
+    let extra = crate::native_code(&bench_elf("extra"), HOST).expect("extra");
+    for pc in [0x101_1f64_u64, 0x101_1f78, 0x101_1f9c, 0x101_1fb0, 0x101_1fc8] {
+        let seq = site_words(&extra, pc, Op::Br);
+        let branches = seq.iter().filter(|i| is_branch(i.op)).count();
+        assert!(seq.len() <= 9, "run_threaded br at {pc:#x}: {} insts: {seq:?}", seq.len());
+        assert_eq!(branches, 2, "run_threaded br at {pc:#x}: {branches} branches");
+        assert!(!seq.iter().any(|i| matches!(i.op, Op::Cbz | Op::Tbz | Op::Tbnz | Op::Extr | Op::Ubfm)));
+    }
+
+    // 2. `bench-novec.elf` `indirect` (`0x1012528`): `set(LR)` (2 insts) + 10 lookup/blr insts.
+    let novec = crate::native_code(&bench_elf("bench-novec"), HOST).expect("bench-novec");
+    let seq = site_words(&novec, 0x101_2528, Op::Blr);
+    let branches = seq.iter().filter(|i| is_branch(i.op)).count();
+    assert!(seq.len() <= 12, "indirect blr: {} insts: {seq:?}", seq.len());
+    assert_eq!(branches, 3, "indirect blr: {branches} branches");
+    assert!(!seq.iter().any(|i| matches!(i.op, Op::Cbz | Op::Extr | Op::Ubfm)));
+
+    // 3. Synthetic `base == 0` ELF (`.text` at `0x10000`, size > `0x10000` so `base == 0`):
+    //    small function 0 (`0x10000..0x10010`) with a non-entry `blr x0` at `0x10004`, plus
+    //    a `bl` to function 1 at `0x10010` so function 0 is tiny (`very_near == true`).
+    const AT: u64 = 0x1_0000;
+    const BODY_WORDS: usize = 0x4100; // > 64 KiB so `start <= size` aligns base to 0
+    let mut code = vec![
+        0x9100_0021_u32, // 0x10000: add x1, x1, #0 (prologue + poll attach here, not `blr`)
+        0xd63f_0000,     // 0x10004: blr x0
+        0x9400_0002,     // 0x10008: bl 0x10010 (starts function 1)
+        0xd65f_03c0,     // 0x1000c: ret
+    ];
+    code.resize(BODY_WORDS, 0xd65f_03c0);
+    let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for half in [2_u16, 183] {
+        elf.extend(half.to_le_bytes());
+    }
+    elf.extend(1_u32.to_le_bytes());
+    for word in [AT, 64_u64, 0] {
+        elf.extend(word.to_le_bytes());
+    }
+    elf.extend(0_u32.to_le_bytes());
+    for half in [64_u16, 56, 1, 64, 0, 0] {
+        elf.extend(half.to_le_bytes());
+    }
+    let seg_off = 0x1000_u64;
+    let seg_size = (code.len() * 4) as u64;
+    for word in [1_u32, 5] {
+        elf.extend(word.to_le_bytes());
+    }
+    for word in [seg_off, AT, AT, seg_size, seg_size, 0x1_0000] {
+        elf.extend(word.to_le_bytes());
+    }
+    elf.resize(seg_off as usize, 0);
+    elf.extend(code.iter().flat_map(|w| w.to_le_bytes()));
+    let zero_base = crate::native_code(&elf, HOST).expect("zero_base");
+    assert!(zero_base.is_built(), "{:?}", zero_base.not_built());
+    let blr_seq = site_words(&zero_base, AT + 4, Op::Blr);
+    // `set(LR, 0x10008)` (2 insts) + `and #!mask; cbnz; and #mask; adrp; ldrsw; tbnz; add; blr` (8 insts).
+    assert!(blr_seq.len() <= 10, "base==0 blr: {} insts: {blr_seq:?}", blr_seq.len());
+    assert_eq!(blr_seq.iter().filter(|i| is_branch(i.op)).count(), 3);
+}

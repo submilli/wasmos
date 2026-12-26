@@ -8,7 +8,7 @@
 use wasmos_aarch64::decode::{xbit, Inst, Mode, Op, RegSet, LR, SP, ZR};
 
 use super::state::{First, Record, Second, State};
-use super::{Owned, Refused, Step, Verifier, Why, TARGET};
+use super::{Owned, Refused, Step, TableKind, Verifier, Why, TARGET};
 use crate::native::buffer::Trap;
 use crate::native::{slot, NULL_PAGE};
 
@@ -108,38 +108,67 @@ impl Verifier<'_> {
         inst.op == Op::Ldr && inst.size == 3 && inst.mode == Mode::Imm && inst.rd == rt && inst.rn == rn && inst.imm == imm
     }
 
+    /// Matches a base-relative table lookup sequence at `at`:
+    /// `and t0, rn, #mask; (adr | adrp [+ add]) t1, table; ldrsw t0, [t1, t0]`.
+    /// Returns `(words, table_start_word, entry_count)` when the table stays 4-byte aligned
+    /// inside `words[code..]`.
+    pub(super) fn match_table_lookup(&self, at: u32) -> Option<(u32, u32, u32)> {
+        let Owned { t0, t1, .. } = self.owned;
+        let inst = self.inst(at)?;
+        if !(inst.op == Op::And
+            && inst.sf
+            && inst.mode == Mode::Imm
+            && inst.rd == t0
+            && xbit(inst.rn) & self.hosts() == 0)
+        {
+            return None;
+        }
+        let mask = inst.imm as u64;
+        let count = (mask >> 2).wrapping_add(1);
+        if !(mask >= 4 && mask & 3 == 0 && count.is_power_of_two()) {
+            return None;
+        }
+        let addr_inst = self.next(at, 1)?;
+        let pc1 = u64::from(at.saturating_add(1)) << 2;
+        let (table, load_idx) = if addr_inst.op == Op::Adr && addr_inst.rd == t1 {
+            (pc1.wrapping_add(addr_inst.imm as u64), 2_u32)
+        } else if addr_inst.op == Op::Adrp && addr_inst.rd == t1 {
+            let page_base = (pc1 & !0xfff).wrapping_add(addr_inst.imm as u64);
+            if let Some(low) = self.next(at, 2).filter(|l| Self::imm(l, Op::Add, t1, t1, l.imm as u64)) {
+                (page_base.wrapping_add(low.imm as u64), 3_u32)
+            } else {
+                (page_base, 2_u32)
+            }
+        } else {
+            return None;
+        };
+        let table_start = u64::from(self.code) << 2;
+        let table_end = (self.words.len() as u64) << 2;
+        let in_tables = table & 3 == 0
+            && table >= table_start
+            && table.checked_add(mask).and_then(|end| end.checked_add(4)).is_some_and(|end| end <= table_end);
+        let load = self.next(at, load_idx)?;
+        let is_ldrsw_idx = load.op == Op::Ldrs
+            && (load.size, load.mode, load.rd, load.rn, load.rm, load.shift, load.amount, load.sf)
+                == (2, Mode::Extended, t0, t1, t0, 3, 0, true);
+        (in_tables && is_ldrsw_idx).then_some((load_idx.saturating_add(1), (table >> 2) as u32, count as u32))
+    }
+
     /// The sequences of more than one instruction, which are read as one.
     fn sequence(&self, at: u32, inst: &Inst, state: State) -> Result<Option<Step>, Refused> {
         let Owned { mem, stack, t0, t1 } = self.owned;
         let space = self.host.space();
         let done = |words: u32, state: State| Ok(Some(Step { words, falls: Some(state), edge: None }));
         let next = |ahead: u32| self.next(at, ahead);
-        // An entry of one of the tables in `words[code..]`: the index cut to a power-of-two
-        // table of at least two entries, the table's address inside `words[code..]`, and the load.
-        if inst.op == Op::And && inst.sf && inst.mode == Mode::Imm && inst.rd == t0 && inst.rn == t0 {
-            let mask = inst.imm as u64;
-            let count = (mask >> 2).wrapping_add(1);
-            if mask >= 4 && mask & 3 == 0 && count.is_power_of_two() {
-                if let (Some(page), Some(low), Some(add), Some(load)) = (next(1), next(2), next(3), next(4)) {
-                    let table = (u64::from(at.saturating_add(1)) << 2 & !0xfff)
-                        .wrapping_add(page.imm as u64)
-                        .wrapping_add(low.imm as u64);
-                    let table_start = u64::from(self.code) << 2;
-                    let table_end = (self.words.len() as u64) << 2;
-                    let in_tables = table & 3 == 0
-                        && table >= table_start
-                        && table.checked_add(mask).and_then(|end| end.checked_add(4)).is_some_and(|end| end <= table_end);
-                    let found = page.op == Op::Adrp
-                        && page.rd == t1
-                        && Self::imm(&low, Op::Add, t1, t1, low.imm as u64)
-                        && in_tables
-                        && Self::reg(&add, Op::Add, t1, t1, t0)
-                        && load.op == Op::Ldrs
-                        && (load.size, load.mode, load.rd, load.rn, load.imm) == (2, Mode::Imm, t0, t1, 0);
-                    if found {
-                        return done(5, State { first: First::EntryRaw, second: Second::Slot, ..state });
-                    }
-                }
+        // An entry of one of the verified base-relative tables in `words[code..]`.
+        if let Some((words, start, count)) = self.match_table_lookup(at) {
+            if let Some(&kind) = self.tables.get(&(start, count)) {
+                let first = match kind {
+                    TableKind::UnframedOnly => First::EntryUnframed,
+                    TableKind::FramedOnly => First::EntryFramed,
+                    TableKind::Mixed => First::Entry,
+                };
+                return done(words, State { first, second: Second::Slot, ..state });
             }
         }
         // The stack pointer as a number, and the test that it is an address of the process.
@@ -298,17 +327,6 @@ impl Verifier<'_> {
                         taken.drift = 0;
                     } else {
                         state.drift = 0;
-                    }
-                }
-                // A table entry tested for zero: nonzero is an entry of the table.
-                if state.first == First::EntryRaw && inst.rd == t0 && inst.sf && matches!(inst.op, Op::Cbz | Op::Cbnz) {
-                    let nonzero = if self.has_framed_entries { First::Entry } else { First::EntryUnframed };
-                    if inst.op == Op::Cbz {
-                        taken.first = First::Anything;
-                        state.first = nonzero;
-                    } else {
-                        taken.first = nonzero;
-                        state.first = First::Anything;
                     }
                 }
                 // A nonzero table entry tested for bit 0: 1 needs a frame, 0 does not.

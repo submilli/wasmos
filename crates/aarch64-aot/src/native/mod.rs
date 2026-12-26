@@ -36,6 +36,7 @@ mod region_plan;
 mod region_tests;
 mod stats;
 mod table;
+mod table_plan;
 pub mod thunk;
 mod value;
 pub mod verify;

@@ -356,3 +356,22 @@ fn adversarial_br_into_hoisted_loop_body_faults_safely() {
     assert_eq!(report.signal, SIGSEGV);
     assert_eq!(report.fault_address, Some(wild));
 }
+
+/// Calling a non-code address via `blr` raises the right fault across all three miss paths
+/// (`SUB-2750`): an empty slot inside the span's power-of-two table window (`miss_framed` ->
+/// `SIGSEGV`), an unaligned in-span address (`range` miss -> `SIGBUS`), and an out-of-range
+/// address (`range` miss -> `SIGSEGV`).
+#[test]
+fn indirect_call_to_non_code_in_span_and_out_of_range_raises_sigsegv() {
+    // 10-word program -> 16-word power-of-two table; word 12 (`CODE_ADDR + 48`) is an empty
+    // `miss_framed` slot inside the table window, beyond mapped code (`CODE_ADDR + 40`).
+    for (target, sig) in [(CODE_ADDR + 48, SIGSEGV), (CODE_ADDR + 2, 7 /* SIGBUS */), (0xdead_beef_0000, SIGSEGV)] {
+        let mut words = Vec::new();
+        let entry_word = words.len();
+        emit_mov64(&mut words, 9, target);
+        words.push(0xd63f_0120); // blr x9
+        emit_exit(&mut words, 0);
+        let out = run_elf(&build_elf(&words, entry_word));
+        assert_eq!(out.exit_code, 128 + i32::from(sig), "target={target:#x}");
+    }
+}
