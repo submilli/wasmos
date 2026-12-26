@@ -238,7 +238,11 @@ impl Emit<'_> {
     /// to `entry` for one whose entry says no block starts there.
     pub(super) fn lookup_span(&mut self, span_idx: usize, range: Label, entry: Label) -> Option<()> {
         let span = self.spans.get(span_idx)?;
-        let (bits, table) = (span.bits, span.label);
+        self.lookup_table(span.label, span.bits, range, entry)
+    }
+
+    /// Looks up an offset in `t0` in the power-of-two table at `table` (`1 << bits` entries).
+    pub(super) fn lookup_table(&mut self, table: Label, bits: u32, range: Label, entry: Label) -> Option<()> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
         // An address that is not a multiple of four has its low bits on top after this.
         self.code.emit(asm::ror(t1, t0, 2));
@@ -373,6 +377,23 @@ impl Emit<'_> {
                     (None, Some(body)) => self.code.distance(body, flag),
                     _ => self.code.emit(0),
                 }
+            }
+        }
+        // Emit function-local dispatch tables for threaded-dispatch functions (`checked_dispatch`).
+        for (index, checks) in self.checked_loops.iter().enumerate() {
+            let Some(spec) = &checks.dispatch else { continue };
+            let Some(label) = self.local_tables.get(index).copied().flatten() else { continue };
+            let framed = u32::from(self.framed.get(index).copied().unwrap_or(true));
+            self.code.bind(label);
+            for at in 0..(1_usize << spec.bits) {
+                let pc = spec.base.saturating_add((at as u64).saturating_mul(4));
+                if spec.members.contains(&pc) {
+                    if let Some(body) = self.block_label(pc) {
+                        self.code.distance(body, framed);
+                        continue;
+                    }
+                }
+                self.code.emit(0);
             }
         }
     }

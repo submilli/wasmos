@@ -2,11 +2,50 @@
 
 use wasmos_aarch64::encode::asm;
 
-use super::buffer::{Helper, Label};
-use super::emit::{Emit, Stub};
+use super::buffer::{Helper, Label, Trap};
+use super::emit::Emit;
 use super::far::{From, Via};
 use super::slot;
 use crate::program::Block;
+
+/// Code of a function that is out of its way: where a test that almost never holds goes.
+pub(super) enum Stub {
+    /// The engine asks for the processor, or a signal waits: at the start of the block at `pc`.
+    Poll { at: Label, back: Label, pc: u64 },
+    /// An access whose address is out of range: 1-word trap on the unmapped null page at `[mem]`.
+    Fault { at: Label },
+    /// A loop-header precheck found an out-of-range base address: fall back at `pc`.
+    BailLoop { at: Label, pc: u64 },
+    /// A threaded-dispatch entry precheck failed with the `br` target already in `t0`.
+    BailDispatch { at: Label },
+    /// An indirect jump missed a function-local dispatch table: restore `t0` and leave.
+    LocalJumpMiss { range: Label, entry: Label, base: u64, label: Label },
+    /// A branch to `target`, which is not in the function.
+    Goto { at: Label, target: u64 },
+    /// A jump out of a function with a frame that turned out not to be a tail call: `to` is
+    /// called instead. With `register`, it is the address in `t0`.
+    Nested { at: Label, to: Option<Label> },
+    /// An address that has no code here was called: `range` with the address less the
+    /// table's first in `t0`, `entry` with the address of its table entry in `t1`.
+    CallMiss { range: Label, entry: Label, back: Label },
+    /// The same for a jump.
+    JumpMiss { range: Label, entry: Label },
+    /// The stack pointer was moved to where no address of the process is, by an instruction
+    /// before `next_pc`: leave own code at `next_pc` with the exact guest stack pointer.
+    Left { at: Label, next_pc: u64 },
+    /// An instruction set the stack pointer (`guest`) to a value outside the process: leave
+    /// own code at `next_pc` with `guest` as `sp` so execution faults only if `sp` is used.
+    BadStack { at: Label, next_pc: u64, guest: u8 },
+    /// A call of code that needs a frame put under it.
+    CallMid { at: Label, back: Label },
+    /// A jump from a function without a frame to code that needs one.
+    JumpMid { at: Label },
+    /// The program goes on at the address in `t0`, which is not where this code does.
+    Away { at: Label },
+    /// A record found the host stack used up, on the way to `pc`: the code starts again
+    /// there, with none of its records (`Shared::reset`).
+    Overflow { at: Label, pc: u64 },
+}
 
 impl Emit<'_> {
     /// What goes after a function's blocks: its stubs and the ways out of it.
@@ -123,15 +162,30 @@ impl Emit<'_> {
                 self.give_back();
                 self.code.b(self.f.exit);
             }
-            Stub::Fault { at, pc, guest, offset } => {
+            Stub::Fault { at } => {
                 self.code.bind(at);
-                // The address the access would have been at, as a fault reports it.
-                if offset < 0 {
-                    self.sub_const(t0, guest, offset.unsigned_abs(), t1);
-                } else {
-                    self.add_const(t0, guest, offset.unsigned_abs(), t1);
-                }
-                self.raise(Helper::Fault, pc);
+                self.code.trap(Trap::Memory);
+                self.code.emit(asm::ldur(asm::ZR, self.regs.mem, 0));
+            }
+            Stub::BailLoop { at, pc } => {
+                self.code.bind(at);
+                self.mov(t0, pc);
+                self.give_back();
+                self.code.b(self.f.leave);
+            }
+            Stub::BailDispatch { at } => {
+                self.code.bind(at);
+                self.give_back();
+                self.code.b(self.f.leave);
+            }
+            Stub::LocalJumpMiss { range, entry, base, label } => {
+                self.code.bind(entry);
+                self.code.address(t0, label);
+                self.code.emit(asm::sub_reg(t0, t1, t0));
+                self.code.bind(range);
+                self.add_const(t0, t0, base, t1);
+                self.give_back();
+                self.code.b(self.f.leave);
             }
             Stub::Goto { at, target } => {
                 self.code.bind(at);

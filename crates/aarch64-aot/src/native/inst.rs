@@ -75,6 +75,7 @@ impl Emit<'_> {
                 }
                 self.helper(Helper::IcIvau);
                 self.checked = 0;
+                self.range = Default::default();
                 self.held = None;
                 Ok(())
             }
@@ -84,9 +85,10 @@ impl Emit<'_> {
         // A register that was written is no longer the address that was tested, nor the
         // one `t0` has the host address of: unless the access itself said how it moved.
         self.checked &= !tested(defs);
-        if self.held == held && held.is_some_and(|(held, _)| defs & held.regs() != 0) {
+        if self.held == held && held.is_some_and(|h| defs & h.key.regs() != 0) {
             self.held = None;
         }
+        self.range.update(pc, inst, defs, self.drift, self.host.address_bits);
         result
     }
 

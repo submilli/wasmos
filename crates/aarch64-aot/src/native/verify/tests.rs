@@ -106,10 +106,32 @@ fn an_access_goes_through_an_address_of_the_memory() {
     assert_eq!(why(&back, &site), Some(Why::Access));
     // A fault there would not be a trap.
     assert_eq!(why(&load(), &[]), Some(Why::TrapSite));
-    // A second access through the same address is as good as the first.
+    // A second access through the same address with a non-negative offset is as good as the first.
     let mut twice = load();
-    twice.insert(3, asm::stur(4, T0, -8));
+    twice.insert(3, asm::stur(4, T0, 16));
     assert_eq!(why(&twice, &[(2, Trap::Memory), (3, Trap::Memory)]), None);
+    // A negative offset on `t0` could reach below `mem` (into the safepoint page) and is refused.
+    let mut below = load();
+    below.insert(3, asm::stur(4, T0, -8));
+    assert_eq!(why(&below, &[(2, Trap::Memory), (3, Trap::Memory)]), Some(Why::Access));
+    // Register-offset access `[mem, t0]` directly after `and t0, rn, #space`, reused and upgraded.
+    let ldr_idx = wasmos_aarch64::encode::indexed(wasmos_aarch64::decode::Op::Ldr, 3, true, 2, MEM, T0).unwrap_or(asm::UDF);
+    let str_idx = wasmos_aarch64::encode::indexed(wasmos_aarch64::decode::Op::Str, 3, true, 4, MEM, T0).unwrap_or(asm::UDF);
+    assert_eq!(
+        why(&[and(T0, 1, SPACE), ldr_idx, str_idx, asm::add_reg(T0, MEM, T0), asm::ldr(5, T0, 8), asm::RET], &[(1, Trap::Memory), (2, Trap::Memory), (4, Trap::Memory)]),
+        None
+    );
+    // `[mem, t0]` without `and`, without `Trap::Memory`, with scaling (`lsl #3`), or with a host `rt`.
+    assert_eq!(why(&[ldr_idx, asm::RET], &[(0, Trap::Memory)]), Some(Why::Access));
+    assert_eq!(why(&[and(T0, 1, SPACE), ldr_idx, asm::RET], &[]), Some(Why::TrapSite));
+    assert_eq!(why(&[and(T0, 1, SPACE), asm::ldr_index(2, MEM, T0), asm::RET], &[(1, Trap::Memory)]), Some(Why::Access));
+    let bad_rt = wasmos_aarch64::encode::indexed(wasmos_aarch64::decode::Op::Ldr, 3, true, 18, MEM, T0).unwrap_or(asm::UDF);
+    assert_eq!(why(&[and(T0, 1, SPACE), bad_rt, asm::RET], &[(1, Trap::Memory)]), Some(Why::Register));
+    // One-word OOB trap stub `ldur xzr, [mem, #0]` requires `Trap::Memory` and ends control flow.
+    assert_eq!(why(&[asm::ldur(asm::ZR, MEM, 0)], &[(0, Trap::Memory)]), None);
+    assert_eq!(why(&[asm::ldur(asm::ZR, MEM, 0), asm::RET], &[]), Some(Why::TrapSite));
+    assert_eq!(why(&[asm::ldur(2, MEM, 0), asm::RET], &[(0, Trap::Memory)]), Some(Why::Access));
+    assert_eq!(why(&[asm::ldur(asm::ZR, MEM, 8), asm::RET], &[(0, Trap::Memory)]), Some(Why::Access));
 }
 
 #[test]

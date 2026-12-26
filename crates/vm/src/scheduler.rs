@@ -324,15 +324,16 @@ async fn handle_post_step(
         Ok(FiberStep::Suspended) => Ok(PostStep::Keep(proc_vm)),
         Ok(FiberStep::Completed) => finish_single_thread(os, proc_vm, tid, 0).await,
         Err(err) => {
-            if crate::a64_fault::try_deliver(
+            let diagnosed_addr = match crate::a64_fault::try_deliver(
                 os,
                 &mut proc_vm,
                 tid,
                 &err,
                 completed_fiber.take().map(ChargedFiber::into_guard),
             )? {
-                return Ok(PostStep::Keep(proc_vm));
-            }
+                crate::a64_fault::FaultOutcome::Delivered => return Ok(PostStep::Keep(proc_vm)),
+                crate::a64_fault::FaultOutcome::Unhandled { fault_address } => fault_address,
+            };
             let exe_path = os
                 .lock_kernel()?
                 .processes
@@ -345,6 +346,7 @@ async fn handle_post_step(
             let report = CrashReport {
                 signal: sig,
                 signal_name: signal_name(sig),
+                fault_address: diagnosed_addr.or(draft.fault_address),
                 ..draft
             };
             os.lock_kernel()?.crashes.push(report);

@@ -41,6 +41,33 @@ pub fn single(op: Op, size: u8, sf: bool, rt: u8, base: u8, offset: i64) -> Opti
     (-256..=255).contains(&offset).then_some(common | (offset as u32 & 0x1ff) << 12)
 }
 
+/// A single-register load or store of `[base, index]` (`uxtx #0`, unscaled register offset):
+/// `op` is `Ldr`, `Ldrs`, `Str`, `LdrV` or `StrV`, `size` and `sf` as the decoder gives them,
+/// `rt`, `base` and `index` encodings.
+#[must_use]
+pub fn indexed(op: Op, size: u8, sf: bool, rt: u8, base: u8, index: u8) -> Option<u32> {
+    let (vector, bits, opc) = match (op, size) {
+        (Op::Str, 0..=3) => (0, size, 0),
+        (Op::Ldr, 0..=3) => (0, size, 1),
+        (Op::Ldrs, 0..=2) if sf => (0, size, 2),
+        (Op::Ldrs, 0..=1) => (0, size, 3),
+        (Op::StrV, 0..=3) => (1, size, 0),
+        (Op::LdrV, 0..=3) => (1, size, 1),
+        (Op::StrV, 4) => (1, 0, 2),
+        (Op::LdrV, 4) => (1, 0, 3),
+        _ => return None,
+    };
+    Some(
+        u32::from(bits) << 30
+            | 0x3820_6800
+            | vector << 26
+            | opc << 22
+            | u32::from(index & 31) << 16
+            | u32::from(base & 31) << 5
+            | u32::from(rt & 31),
+    )
+}
+
 /// The access `inst` makes, as an instruction that only makes the access: at its base
 /// register, at a constant from it for a pre-indexed one, with no write-back. The second
 /// value is what `inst` does to the base register after it, and the third whether the

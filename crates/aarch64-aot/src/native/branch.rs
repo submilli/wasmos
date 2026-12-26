@@ -79,11 +79,27 @@ impl Emit<'_> {
         Ok(())
     }
 
+    /// Local target label for `target`: jumps to `H_inner` (skipping `H_precheck`) when
+    /// `self.f.block_start -> target` is an intra-loop backedge to a hoisted loop header.
+    fn local_label(&self, target: u64, body: Label) -> Label {
+        let is_back = self
+            .checked_loops
+            .get(self.f.index)
+            .is_some_and(|c| c.is_backedge(self.f.block_start, target));
+        if is_back {
+            self.f.inner_labels.get(&target).copied().unwrap_or(body)
+        } else {
+            body
+        }
+    }
+
     /// Continues at the constant address `target`, in this function or not.
     pub(super) fn goto(&mut self, target: u64) {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
         match (self.target(target), self.f.framed) {
-            (Target::Local(body), _) if self.region_of(target) == self.f.region => self.code.b(body),
+            (Target::Local(body), _) if self.region_of(target) == self.f.region => {
+                self.code.b(self.local_label(target, body));
+            }
             // Into another region, or out of this one.
             (Target::Local(body), _) => {
                 self.give_back();
@@ -130,7 +146,7 @@ impl Emit<'_> {
     /// The conditional branch `inst`, to `taken`.
     fn branch(&mut self, inst: &Inst, taken: u64) -> Result<(), Skip> {
         let to = match self.target(taken) {
-            Target::Local(body) if self.region_of(taken) == self.f.region => body,
+            Target::Local(body) if self.region_of(taken) == self.f.region => self.local_label(taken, body),
             _ => {
                 let at = self.code.label();
                 self.later(Stub::Goto { at, target: taken });
@@ -255,12 +271,47 @@ impl Emit<'_> {
     fn indirect_jump(&mut self, inst: &Inst) -> Result<(), Skip> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
         let (range, entry, mid) = (self.code.label(), self.code.label(), self.code.label());
-        let home = self.f.span;
-        let base = self.spans.get(home).ok_or(Skip::Control)?.base;
+        let local = self
+            .checked_loops
+            .get(self.f.index)
+            .and_then(|c| c.dispatch.as_ref())
+            .and_then(|spec| self.local_tables.get(self.f.index).copied().flatten().map(|label| (spec.clone(), label)));
         let to = self.read(inst.rn, t0);
-        self.sub_const(t0, to, base, t1);
-        self.lookup_span(home, range, entry).ok_or(Skip::Control)?;
-        self.later(Stub::JumpMiss { range, entry });
+        if let Some((spec, label)) = local {
+            let src = if self.f.block_start == spec.entry_pc && !spec.prechecks.is_empty() {
+                if to != t0 {
+                    self.code.emit(asm::mov_reg(t0, to));
+                }
+                let bail = self.code.label();
+                let bits = self.host.address_bits as u8;
+                for check in &spec.prechecks {
+                    if let super::checked::Precheck::Base { reg, neg } = *check {
+                        let r = self.read(reg, t1);
+                        let src = if neg > 0 {
+                            self.code.emit(asm::sub_imm(t1, r, neg, false));
+                            t1
+                        } else {
+                            r
+                        };
+                        self.code.emit(asm::lsr(t1, src, bits));
+                        self.jump_if_not_zero(t1, bail);
+                    }
+                }
+                self.later(Stub::BailDispatch { at: bail });
+                t0
+            } else {
+                to
+            };
+            self.sub_const(t0, src, spec.base, t1);
+            self.lookup_table(label, spec.bits, range, entry).ok_or(Skip::Control)?;
+            self.later(Stub::LocalJumpMiss { range, entry, base: spec.base, label });
+        } else {
+            let home = self.f.span;
+            let base = self.spans.get(home).ok_or(Skip::Control)?.base;
+            self.sub_const(t0, to, base, t1);
+            self.lookup_span(home, range, entry).ok_or(Skip::Control)?;
+            self.later(Stub::JumpMiss { range, entry });
+        }
         self.jump_if_bit0(mid);
         self.code.emit(asm::add_reg(t0, t1, t0));
         if self.f.framed {

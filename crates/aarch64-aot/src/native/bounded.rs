@@ -229,7 +229,7 @@ fn induction_of(
 }
 
 /// Whether every path inside `scc` from `header` back to `header` passes through `target`.
-fn postdominates_backedges(scc: &[usize], adj: &[Vec<usize>], header: usize, target: usize) -> bool {
+pub(super) fn postdominates_backedges(scc: &[usize], adj: &[Vec<usize>], header: usize, target: usize) -> bool {
     if target == header {
         return true;
     }
@@ -259,7 +259,7 @@ fn postdominates_backedges(scc: &[usize], adj: &[Vec<usize>], header: usize, tar
 }
 
 /// Checks if `scc \ {skip}` contains a cycle.
-fn has_cycle_without(scc: &[usize], adj: &[Vec<usize>], skip: usize) -> bool {
+pub(super) fn has_cycle_without(scc: &[usize], adj: &[Vec<usize>], skip: usize) -> bool {
     let mut state = vec![0_u8; scc.len()];
     let pos_of = |u: usize| scc.iter().position(|&x| x == u);
     for (root_i, &root) in scc.iter().enumerate() {
@@ -384,7 +384,7 @@ fn check_exit(
 
 /// Scans backward in `body` for the last NZCV-writing instruction; succeeds if it compares `reg`
 /// (`cmp reg, #bound` or `subs reg, reg, #step`) and `reg` is not modified after it.
-fn find_cmp(body: &[(u64, Inst)], reg: Reg, sf: bool) -> Option<(usize, u64)> {
+pub(super) fn find_cmp(body: &[(u64, Inst)], reg: Reg, sf: bool) -> Option<(usize, u64)> {
     let bit = xbit(reg);
     for (idx, (_, inst)) in body.iter().enumerate().rev() {
         let (_, defs) = inst.uses_defs();
@@ -412,7 +412,7 @@ fn find_cmp(body: &[(u64, Inst)], reg: Reg, sf: bool) -> Option<(usize, u64)> {
 }
 
 /// If every outside predecessor block initializes `reg` to the same constant value, returns it.
-fn common_preheader_init(blocks: &[Block], preds: &[usize], reg: Reg, sf: bool) -> Option<u64> {
+pub(super) fn common_preheader_init(blocks: &[Block], preds: &[usize], reg: Reg, sf: bool) -> Option<u64> {
     let mut common: Option<u64> = None;
     for &p in preds {
         let val = block_const_def(blocks.get(p)?, reg, sf)?;

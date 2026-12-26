@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 
 use super::buffer::{Code, Helper, Label};
+use super::checked::{self, FuncChecks};
 use super::lend::regions;
+use super::memory::{HeldState, RangeState};
 use super::polls;
 use super::plan::{Loan, Regs};
 use super::stats::{EmitError, Skip, Stats};
@@ -16,39 +18,7 @@ use crate::decode::{xbit, Op, Reg, RegSet};
 use crate::program::{Block, Program, Term};
 use crate::tables::handoffs;
 
-/// Code of a function that is out of its way: where a test that almost never holds goes.
-pub(super) enum Stub {
-    /// The engine asks for the processor, or a signal waits: at the start of the block at `pc`.
-    Poll { at: Label, back: Label, pc: u64 },
-    /// An access by the instruction at `pc` whose base address, in host register `guest`,
-    /// is none of the process's; the access adds `offset` to it.
-    Fault { at: Label, pc: u64, guest: u8, offset: i64 },
-    /// A branch to `target`, which is not in the function.
-    Goto { at: Label, target: u64 },
-    /// A jump out of a function with a frame that turned out not to be a tail call: `to` is
-    /// called instead. With `register`, it is the address in `t0`.
-    Nested { at: Label, to: Option<Label> },
-    /// An address that has no code here was called: `range` with the address less the
-    /// table's first in `t0`, `entry` with the address of its table entry in `t1`.
-    CallMiss { range: Label, entry: Label, back: Label },
-    /// The same for a jump.
-    JumpMiss { range: Label, entry: Label },
-    /// The stack pointer was moved to where no address of the process is, by an instruction
-    /// before `next_pc`: leave own code at `next_pc` with the exact guest stack pointer.
-    Left { at: Label, next_pc: u64 },
-    /// An instruction set the stack pointer (`guest`) to a value outside the process: leave
-    /// own code at `next_pc` with `guest` as `sp` so execution faults only if `sp` is used.
-    BadStack { at: Label, next_pc: u64, guest: u8 },
-    /// A call of code that needs a frame put under it.
-    CallMid { at: Label, back: Label },
-    /// A jump from a function without a frame to code that needs one.
-    JumpMid { at: Label },
-    /// The program goes on at the address in `t0`, which is not where this code does.
-    Away { at: Label },
-    /// A record found the host stack used up, on the way to `pc`: the code starts again
-    /// there, with none of its records (`Shared::reset`).
-    Overflow { at: Label, pc: u64 },
-}
+pub(super) use super::cold::Stub;
 
 /// The function being built.
 pub(super) struct Func {
@@ -79,6 +49,10 @@ pub(super) struct Func {
     pub spoiled: bool,
     /// The blocks left to compiled code, with the reason each was left.
     pub skipped: Vec<(u64, Skip)>,
+    /// Start PC of the block currently being emitted.
+    pub block_start: u64,
+    /// Loop headers with hoisted prechecks mapped to their post-precheck `H_inner` label.
+    pub inner_labels: BTreeMap<u64, Label>,
 }
 
 /// Blocks that have guest registers in other places than the program has them: a loop
@@ -146,20 +120,25 @@ pub(super) struct Emit<'a> {
     sizes: Vec<u32>,
     /// For each function, the block start PCs that check for preemption (`polls`).
     polled: Vec<BTreeSet<u64>>,
-    /// Block start PCs omitted from the indirect dispatch table (`bounded`).
+    /// For each function, loop-hoisted memory address checks (`checked`).
+    pub checked_loops: Vec<FuncChecks>,
+    /// Per-function local dispatch table labels for threaded-dispatch functions (`checked_dispatch`).
+    pub local_tables: Vec<Option<Label>>,
+    /// Block start PCs omitted from the indirect dispatch table (`bounded`, `checked`).
     pub table_excluded: BTreeSet<u64>,
     pub shared: Shared,
     pub f: Func,
     /// Guest registers whose value was tested as a base address since the block began.
     pub checked: u64,
+    /// Intra-block value bounds and `sp`-derived address offsets (`memory`).
+    pub range: RangeState,
     /// The address of the instruction being built from.
     pub at: u64,
     /// How far the stack pointer may be outside the address space: what was added to it
     /// and taken from it since it was last known to be inside (`Emit::stack_moved`).
     pub drift: u32,
-    /// The guest address whose host address `t0` holds, from the last access, and how far
-    /// its base register has moved from it since (`memory`).
-    pub held: Option<(Held, i64)>,
+    /// The guest address whose offset or host address `t0` holds, from the last access (`memory`).
+    pub held: Option<HeldState>,
 }
 
 /// A guest address, by the registers an access makes it of.
@@ -254,6 +233,15 @@ impl<'a> Emit<'a> {
         let framed = all.iter().map(|function| needs_frame(function)).collect();
         let sizes = vec![u32::MAX; all.len()];
         let poll_plan = polls::plan(program, &all);
+        let has_regions: Vec<bool> = lent.iter().map(|r| !r.is_empty()).collect();
+        let check_plan = checked::plan(program, &all, &has_regions);
+        let mut table_excluded = poll_plan.table_excluded;
+        table_excluded.extend(check_plan.table_excluded);
+        let local_tables: Vec<Option<Label>> = check_plan
+            .funcs
+            .iter()
+            .map(|fc| fc.dispatch.as_ref().map(|_| code.label()))
+            .collect();
         let regs = canon.clone();
         let mut emit = Self {
             program,
@@ -269,10 +257,13 @@ impl<'a> Emit<'a> {
             left: vec![BTreeMap::new(); all.len()],
             sizes,
             polled: poll_plan.polled,
-            table_excluded: poll_plan.table_excluded,
+            checked_loops: check_plan.funcs,
+            local_tables,
+            table_excluded,
             shared,
             f,
             checked: 0,
+            range: RangeState::default(),
             at: 0,
             drift: 0,
             held: None,
@@ -365,6 +356,12 @@ impl<'a> Emit<'a> {
         self.f.near = bytes < 1 << 20;
         self.f.very_near = bytes < 1 << 15;
         self.f.windows = Windows::of(blocks);
+        if let Some(checks) = self.checked_loops.get(index) {
+            for &header in checks.headers.keys() {
+                let inner = self.code.label();
+                self.f.inner_labels.insert(header, inner);
+            }
+        }
         self.code.at(Some(func.start));
         self.code.bind(entry);
         if framed {
@@ -383,7 +380,12 @@ impl<'a> Emit<'a> {
             if let Some(label) = self.block_label(block.start) {
                 self.code.bind(label);
             }
+            self.f.block_start = block.start;
             self.checked = 0;
+            self.range = RangeState::default();
+            if let Some(bc) = self.checked_loops.get(index).and_then(|c| c.blocks.get(&block.start)) {
+                self.range.seed_derived(&bc.derived);
+            }
             self.held = None;
             self.drift = 0;
             let following = blocks.get(n.saturating_add(1)).map(|next| next.start);
@@ -396,6 +398,9 @@ impl<'a> Emit<'a> {
             if let Some(why) = skipped_why {
                 self.code.rollback(mark.0);
                 self.f.stubs.truncate(mark.1);
+                if let Some(&inner) = self.f.inner_labels.get(&block.start) {
+                    self.code.bind(inner);
+                }
                 skipped = skipped.saturating_add(1);
                 self.f.skipped.push((block.start, why));
                 self.enter(region);
@@ -418,6 +423,7 @@ impl<'a> Emit<'a> {
     fn built(&mut self, block: &Block, following: Option<u64>) -> Result<(), Skip> {
         self.at = block.start;
         self.code.at(Some(block.start));
+        self.emit_loop_precheck(block.start);
         if self.polled.get(self.f.index).is_some_and(|set| set.contains(&block.start)) {
             // It reads the safepoint page.
             if self.spoils(false) {
@@ -473,6 +479,8 @@ impl Func {
             windows: Windows::default(),
             spoiled: false,
             skipped: Vec::new(),
+            block_start: 0,
+            inner_labels: BTreeMap::new(),
         }
     }
 }

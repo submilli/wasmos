@@ -1,7 +1,7 @@
 //! The encoder against the decoder and the executor.
 
 use super::asm::{self, Index};
-use super::{access, halves, logical_imm, mov_imm, rewrite, shifted, Field};
+use super::{access, halves, indexed, logical_imm, mov_imm, rewrite, shifted, Field};
 use crate::decode::{decode_word, Inst, Mode, Op, Reg, SP, ZR};
 use crate::{step, Bus, BusFault, Cpu};
 
@@ -278,5 +278,48 @@ fn a_pair_is_two_accesses() {
     assert!(halves(&decode_word(0xf940_0020)).is_none());
     // ldp x1, x1, [x1, #-512]
     assert_eq!(access(&decode_word(0xa960_0421)).map(|(far, ..)| halves(&far)), Some(None));
+}
+
+#[test]
+fn indexed_single_accesses_round_trip() {
+    let cases = [
+        (Op::Str, 0, false),
+        (Op::Str, 1, false),
+        (Op::Str, 2, false),
+        (Op::Str, 3, true),
+        (Op::Ldr, 0, false),
+        (Op::Ldr, 1, false),
+        (Op::Ldr, 2, false),
+        (Op::Ldr, 3, true),
+        (Op::Ldrs, 0, true),
+        (Op::Ldrs, 1, true),
+        (Op::Ldrs, 2, true),
+        (Op::Ldrs, 0, false),
+        (Op::Ldrs, 1, false),
+        (Op::StrV, 0, false),
+        (Op::StrV, 1, false),
+        (Op::StrV, 2, false),
+        (Op::StrV, 3, false),
+        (Op::StrV, 4, false),
+        (Op::LdrV, 0, false),
+        (Op::LdrV, 1, false),
+        (Op::LdrV, 2, false),
+        (Op::LdrV, 3, false),
+        (Op::LdrV, 4, false),
+    ];
+    for (op, size, sf) in cases {
+        let word = indexed(op, size, sf, 7, 23, 26);
+        assert!(word.is_some(), "indexed must encode {op:?} size={size} sf={sf}");
+        if let Some(word) = word {
+            let inst = dec(word);
+            assert_eq!(
+                (inst.op, inst.size, inst.sf, inst.rd, inst.rn, inst.rm, inst.mode, inst.shift, inst.amount),
+                (op, size, sf, 7, 23, 26, Mode::Extended, 3, 0),
+                "{op:?} size={size} sf={sf}"
+            );
+        }
+    }
+    assert_eq!(indexed(Op::Ldp, 3, true, 1, 23, 26), None);
+    assert_eq!(indexed(Op::Ldrs, 2, false, 1, 23, 26), None);
 }
 

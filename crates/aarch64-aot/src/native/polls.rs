@@ -71,7 +71,7 @@ fn plan_with(program: &Program, all: &[Vec<Block>], allow_bounded: bool) -> Plan
 }
 
 /// Collects every direct branch/jump/call target that crosses from one function into another.
-fn cross_function_targets(program: &Program, all: &[Vec<Block>]) -> BTreeSet<u64> {
+pub(super) fn cross_function_targets(program: &Program, all: &[Vec<Block>]) -> BTreeSet<u64> {
     let mut targets = BTreeSet::new();
     for (func, blocks) in program.functions.iter().zip(all) {
         let mut record = |pc: u64| {

@@ -17,7 +17,9 @@ pub(super) enum Record {
 pub(super) enum First {
     #[default]
     Anything,
-    /// An address of the memory.
+    /// A guest offset in `[0, 2^address_bits)` (cut to the address space).
+    Offset,
+    /// An address of the memory in `[mem, mem + 2^address_bits)`.
     Memory,
     /// A raw entry loaded from the table (may be zero; bit 0 is not yet tested), with its
     /// slot's address in the second register.

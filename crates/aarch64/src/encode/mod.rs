@@ -20,5 +20,5 @@ mod rewrite;
 mod tests;
 
 pub use imm::{logical_imm, mov_imm, Words};
-pub use mem::{access, halves, shifted, single, After};
+pub use mem::{access, halves, indexed, shifted, single, After};
 pub use rewrite::{general_fields, rewrite, Field};

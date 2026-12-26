@@ -12,6 +12,11 @@
 mod bounded;
 mod branch;
 mod buffer;
+mod checked;
+mod checked_dispatch;
+mod checked_ind;
+#[cfg(test)]
+mod checked_tests;
 mod cold;
 mod emit;
 mod far;

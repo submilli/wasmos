@@ -142,13 +142,6 @@ impl Verifier<'_> {
                 }
             }
         }
-        // An address of the memory: cut to the address space, plus where the memory is.
-        if inst.op == Op::And && inst.sf && inst.mode == Mode::Imm && inst.rd == t0 && inst.imm as u64 & !space == 0 {
-            let from = xbit(inst.rn) & self.hosts() == 0;
-            if from && next(1).is_some_and(|add| Self::reg(&add, Op::Add, t0, mem, t0)) {
-                return done(2, State { first: First::Memory, ..state });
-            }
-        }
         // The stack pointer as a number, and the test that it is an address of the process.
         if (inst.rd == t0 || inst.rd == t1) && Self::reg(inst, Op::Sub, inst.rd, stack, mem) {
             let lowered = next(1).is_some_and(|sub| Self::imm(&sub, Op::Sub, t1, t1, NULL_PAGE));
@@ -195,12 +188,24 @@ impl Verifier<'_> {
 
     /// The single instructions that name a register of the host's, and the branches.
     fn host_form(&self, at: u32, inst: &Inst, state: &mut State) -> Result<Option<Flow>, Refused> {
-        let Owned { stack, t0, t1, .. } = self.owned;
+        let Owned { mem, stack, t0, t1 } = self.owned;
         let (uses, defs) = inst.uses_defs();
         let goes_on = Ok(Some((true, None)));
         let ends = Ok(Some((false, None)));
         let settled = |state: &State| if state.drift == 0 { Ok(()) } else { Self::refuse(at, Why::Stack) };
         match inst.op {
+            // Turning a cut guest offset in `t0` into a host address of the memory.
+            Op::Add if state.first == First::Offset && Self::reg(inst, Op::Add, t0, mem, t0) => {
+                state.first = First::Memory;
+                goes_on
+            }
+            // One-word OOB trap stub: reads the unmapped null page at `[mem + 0]` and always traps.
+            Op::Ldr if Self::load(inst, ZR, mem, 0) => {
+                if self.traps.get(&at) != Some(&Trap::Memory) {
+                    return Self::refuse(at, Why::TrapSite);
+                }
+                ends
+            }
             // The stack pointer moved by a constant.
             Op::Add | Op::Sub if inst.rd == stack => {
                 let small = inst.sf && inst.mode == Mode::Imm && inst.rn == stack && (0..=i64::from(DRIFT)).contains(&inst.imm);
@@ -360,8 +365,27 @@ impl Verifier<'_> {
                 _ => Self::refuse(at, Why::Instruction),
             },
             _ if self.accesses(inst) => {
+                let single = matches!(inst.op, Op::Ldr | Op::Ldrs | Op::Str | Op::LdrV | Op::StrV);
+                let indexed = single
+                    && inst.mode == Mode::Extended
+                    && inst.rn == mem
+                    && inst.rm == t0
+                    && inst.shift == 3
+                    && inst.amount == 0
+                    && state.first == First::Offset;
+                if indexed {
+                    if defs & xbit(mem) != 0 || (uses | defs) & !xbit(mem) & self.hosts() != 0 {
+                        return Self::refuse(at, Why::Register);
+                    }
+                    if self.traps.get(&at) != Some(&Trap::Memory) {
+                        return Self::refuse(at, Why::TrapSite);
+                    }
+                    self.computed(inst, state);
+                    return goes_on;
+                }
                 let base = xbit(inst.rn);
-                let through = (inst.rn == t0 && state.first == First::Memory) || inst.rn == stack;
+                let through =
+                    (inst.rn == t0 && state.first == First::Memory && inst.imm >= 0) || inst.rn == stack;
                 let others = (uses | defs) & !base & self.hosts() == 0;
                 if !through || inst.mode != Mode::Imm || defs & base != 0 {
                     return Self::refuse(at, Why::Access);
@@ -444,9 +468,16 @@ impl Verifier<'_> {
             (First::CodeFlagged, _) if Self::imm(inst, Sub, t0, t0, 1) => Some(First::CodeFramed),
             _ => None,
         };
+        let cut = inst.op == And
+            && inst.sf
+            && inst.mode == Mode::Imm
+            && inst.rd == t0
+            && inst.imm as u64 & !self.host.space() == 0;
         self.computed(inst, state);
         if let Some(code) = code {
             state.first = code;
+        } else if cut {
+            state.first = First::Offset;
         }
         Ok((true, None))
     }
