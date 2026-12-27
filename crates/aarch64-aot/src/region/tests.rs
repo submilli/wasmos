@@ -14,8 +14,8 @@ const BR: u32 = 0xd61f_0020;
 const IC_IVAU: u32 = 0xd50b_7520;
 /// `ldxr x1, [x0]`.
 const LDXR: u32 = 0xc85f_7c01;
-/// `ld2 {v0.16b, v1.16b}, [x0]`: interleaved, on the executor.
-const LD2: u32 = 0x4c40_8000;
+/// `frecpe v0.4s, v1.4s`: reciprocal estimate, on the executor.
+const FRECPE: u32 = 0x4ea1_d820;
 
 /// `add x<rd>, x<rn>, #imm`.
 fn addi(rd: u32, rn: u32, imm: u32) -> u32 {
@@ -95,7 +95,7 @@ fn a_call_through_a_register_leaves_with_where_it_returns_to_as_an_entry() {
 
 #[test]
 fn a_region_ends_before_an_instruction_it_cannot_contain() {
-    for stop in [SVC, IC_IVAU, LDXR, LD2, 0] {
+    for stop in [SVC, IC_IVAU, LDXR, FRECPE, 0] {
         let region = region(&[addi(0, 31, 1), stop, RET], BASE);
         assert_eq!((region.insts, region.spans.as_slice()), (1, &[(BASE, BASE + 4)][..]), "{stop:#010x}");
         assert!(matches!(region.blocks[0].term, Term::Fall { next } if next == BASE + 4), "{stop:#010x}");
@@ -121,15 +121,27 @@ fn what_translated_code_runs_on_the_executor_is_not_in_a_region() {
 
 #[test]
 fn advanced_simd_that_is_compiled_is_in_a_region() {
-    // `ld1 {v0.16b}, [x0]`, `add v0.4s, v1.4s, v2.4s`, `cmeq v0.16b, v1.16b, v2.16b`,
-    // `umov x0, v1.d[0]`, `tbl v0.16b, {v1.16b}, v2.16b`, `fadd v0.4s, v1.4s, v2.4s`.
-    for word in [0x4c40_7000_u32, 0x4ea2_8420, 0x6e22_8c20, 0x4e08_3c20, 0x4e02_0020, 0x4e22_d420] {
+    // `ld1 {v0.16b}, [x0]`, `ld2 {v0.16b, v1.16b}, [x0]`, `ld3 {v0.4s, v1.4s, v2.4s}, [x0]`,
+    // `st2 {v0.4s, v1.4s}, [x0]`, `ld4 {v0.b, v1.b, v2.b, v3.b}[0], [x0]`,
+    // `add v0.4s, v1.4s, v2.4s`, `cmeq v0.16b, v1.16b, v2.16b`, `umov x0, v1.d[0]`,
+    // `tbl v0.16b, {v1.16b}, v2.16b`, `fadd v0.4s, v1.4s, v2.4s`.
+    for word in [
+        0x4c40_7000_u32,
+        0x4c40_8000,
+        0x4c40_4800,
+        0x4c00_8800,
+        0x0d60_2000,
+        0x4ea2_8420,
+        0x6e22_8c20,
+        0x4e08_3c20,
+        0x4e02_0020,
+        0x4e22_d420,
+    ] {
         let inst = decode::decode_word(word);
         assert!(!lower::on_executor(&inst), "{word:#010x} is {:?}", inst.op);
         assert_eq!(region(&[word, RET], BASE).insts, 2, "{word:#010x}");
     }
     // `frecpe v0.4s, v1.4s` is not in Cranelift regions, but is in arm64 own-code regions.
-    const FRECPE: u32 = 0x4ea1_d820;
     let frecpe = decode::decode_word(FRECPE);
     assert!(lower::on_executor(&frecpe));
     assert!(!translates(&frecpe));

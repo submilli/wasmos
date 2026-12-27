@@ -322,9 +322,23 @@ fn eval_memory(c: &Compiled, regs: &Vregs, ram: &mut Ram, addr: u64) -> Vregs {
                 out.set((rt + r) & 31, read(ram, u64::from(r) * u64::from(len), len));
             }
         }
-        Form::Load(Transfer::Lane { rt, size, index }) => {
-            let value = read(ram, 0, 1 << size) as u64;
-            out.set(rt, put(regs.get(rt), size, index.into(), value));
+        Form::Load(Transfer::Interleaved { rt, registers, size, q }) => {
+            let count = (if q { 128 } else { 64 }) / lane_bits(size);
+            for r in 0..registers {
+                let mut v = 0;
+                for e in 0..count {
+                    let offset = (u64::from(e) * u64::from(registers) + u64::from(r)) << size;
+                    v = put(v, size, e, read(ram, offset, 1 << size) as u64);
+                }
+                out.set((rt + r) & 31, v);
+            }
+        }
+        Form::Load(Transfer::Lane { rt, registers, size, index }) => {
+            for r in 0..registers {
+                let value = read(ram, u64::from(r) << size, 1 << size) as u64;
+                let reg = (rt + r) & 31;
+                out.set(reg, put(regs.get(reg), size, index.into(), value));
+            }
         }
         Form::Load(Transfer::Replicate { rt, registers, size, q }) => {
             for r in 0..registers {
@@ -345,10 +359,28 @@ fn eval_memory(c: &Compiled, regs: &Vregs, ram: &mut Ram, addr: u64) -> Vregs {
                 }
             }
         }
-        Form::Store(Transfer::Lane { rt, size, index }) => {
-            let value = get(regs.get(rt), size, index.into()).to_le_bytes();
-            for (i, &byte) in value.iter().take(1 << size).enumerate() {
-                ram.0[at(i as u64)] = byte;
+        Form::Store(Transfer::Interleaved { rt, registers, size, q }) => {
+            let count = (if q { 128 } else { 64 }) / lane_bits(size);
+            let elem = 1_usize << size;
+            for r in 0..registers {
+                let reg = regs.get((rt + r) & 31);
+                for e in 0..count {
+                    let value = get(reg, size, e).to_le_bytes();
+                    let offset = (u64::from(e) * u64::from(registers) + u64::from(r)) << size;
+                    for (i, &byte) in value.iter().take(elem).enumerate() {
+                        ram.0[at(offset + i as u64)] = byte;
+                    }
+                }
+            }
+        }
+        Form::Store(Transfer::Lane { rt, registers, size, index }) => {
+            let elem = 1_usize << size;
+            for r in 0..registers {
+                let value = get(regs.get((rt + r) & 31), size, index.into()).to_le_bytes();
+                let offset = u64::from(r) << size;
+                for (i, &byte) in value.iter().take(elem).enumerate() {
+                    ram.0[at(offset + i as u64)] = byte;
+                }
             }
         }
         _ => {}
@@ -369,7 +401,10 @@ fn forms_compute_what_the_executor_does() {
             // Two-register misc and across forms (`fcvtl`, `fcvtn`, `fmaxv`, `faddp` scalar).
             _ => (bits & 0x70c7_ffff) | 0x0e20_0800,
         };
-        let Some(compiled) = form(word) else { continue };
+        let Some(compiled) = form(word) else {
+            assert!(round % 3 != 1 || super::operands(word).is_none(), "uncompiled structure transfer {word:#010x}");
+            continue;
+        };
         described += 1;
         seen.insert(kind(&compiled.form));
         let mut regs = Vregs::new();
@@ -385,12 +420,12 @@ fn forms_compute_what_the_executor_does() {
         let mut want_ram = Ram(ram.0);
         let general = execute(word, &mut want, x, &mut want_ram);
         assert!(general.is_ok(), "{word:#010x}: {general:?}");
-        if let Some(Transfer::Registers { .. } | Transfer::Lane { .. } | Transfer::Replicate { .. }) =
-            match compiled.form {
-                Form::Load(t) | Form::Store(t) => Some(t),
-                _ => None,
-            }
-        {
+        if matches!(compiled.form, Form::Load(_) | Form::Store(_)) {
+            let transfer = match compiled.form {
+                Form::Load(t) | Form::Store(t) => t,
+                _ => continue,
+            };
+            assert_eq!(u64::from(transfer.bytes()), super::transfer_bytes(word), "{word:#010x} {compiled:?}");
             let got = eval_memory(&compiled, &regs, &mut ram, x);
             assert_eq!(got, want, "{word:#010x} {compiled:?}");
             assert_eq!(ram.0, want_ram.0, "{word:#010x} {compiled:?}");
@@ -405,7 +440,7 @@ fn forms_compute_what_the_executor_does() {
     assert_eq!(seen.len(), KINDS, "{seen:?}");
 }
 
-const KINDS: usize = 23;
+const KINDS: usize = 25;
 
 /// Edge-case floating-point bit patterns mixed with random lanes so NaNs (quiet and
 /// signaling), signed zeros, infinities, ties and integer-conversion boundaries are hit.

@@ -4,7 +4,7 @@
 //! host (`docs/abi.md` §18.9), which is correct and slow. [`form`] tells it which ones it can
 //! compile instead, and what each computes in terms a compiler of vectors has: operations on
 //! lanes, a permutation of bytes, a constant, a lane to or from a general register, a load or
-//! a store of whole lanes. It is the same decoder the executor uses that says so, and every
+//! a store of structures. It is the same decoder the executor uses that says so, and every
 //! word it describes it describes exactly: `tests::forms_compute_what_the_executor_does`
 //! holds the two to one answer. A word it does not describe stays on the executor.
 
@@ -85,14 +85,22 @@ pub enum Lane {
     Sli(u8), Sri(u8),
 }
 
-/// How an instruction moves memory: whole lanes, in order.
+/// How a structure load or store moves memory (`ld1`..`ld4`, `st1`..`st4`, their one-lane
+/// forms, and `ld1r`..`ld4r`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transfer {
     /// `registers` registers from `rt` on, each after the other in memory; `v0` follows
     /// `v31`. Each is sixteen bytes, or eight if not `q`, and a load clears the rest.
     Registers { rt: u8, registers: u8, q: bool },
-    /// Lane `index` of `1 << size` bytes of `rt`. A load keeps the other lanes.
-    Lane { rt: u8, size: u8, index: u8 },
+    /// `registers` (`2..=4`) registers from `rt` on (`v0` follows `v31`), whose elements of
+    /// `1 << size` bytes alternate in memory: element `e` of register `r` is at
+    /// `(e * registers + r) << size` bytes from the base. Each register holds sixteen bytes,
+    /// or eight if not `q`, and a load clears the rest.
+    Interleaved { rt: u8, registers: u8, size: u8, q: bool },
+    /// Lane `index` of `1 << size` bytes of each of `registers` registers from `rt` on (`v0`
+    /// follows `v31`), one after the other in memory. A load keeps the other lanes of each
+    /// register.
+    Lane { rt: u8, registers: u8, size: u8, index: u8 },
     /// Loads of `1 << size` bytes, one after the other, each into every lane of that size of
     /// one of `registers` registers from `rt` on: sixteen bytes of them, or eight if not `q`
     /// and the rest cleared.
@@ -104,9 +112,12 @@ impl Transfer {
     #[must_use]
     pub const fn bytes(&self) -> u8 {
         match *self {
-            Self::Registers { registers, q, .. } => registers.wrapping_mul(if q { 16 } else { 8 }),
-            Self::Lane { size, .. } => 1_u8.wrapping_shl(size as u32 & 3),
-            Self::Replicate { registers, size, .. } => registers.wrapping_shl(size as u32 & 3),
+            Self::Registers { registers, q, .. } | Self::Interleaved { registers, q, .. } => {
+                registers.wrapping_mul(if q { 16 } else { 8 })
+            }
+            Self::Lane { registers, size, .. } | Self::Replicate { registers, size, .. } => {
+                registers.wrapping_shl(size as u32 & 3)
+            }
         }
     }
 }
@@ -261,8 +272,8 @@ pub fn form(word: u32) -> Option<Compiled> {
         Op::InsGeneral { size, to } => Form::Insert { size, index: to },
         Op::Umov { size, index } => Form::Extract { size, index, signed: false, wide: true },
         Op::Smov { size, index, wide } => Form::Extract { size, index, signed: true, wide },
-        Op::Load(access) => Form::Load(transfer(access)?),
-        Op::Store(access) => Form::Store(transfer(access)?),
+        Op::Load(access) => Form::Load(transfer(access)),
+        Op::Store(access) => Form::Store(transfer(access)),
         _ => return None,
     };
     Some(Compiled { form, rd: plan.rd, rn: plan.rn, rm: plan.rm })
@@ -400,19 +411,22 @@ fn shuffle(plan: &Plan) -> Option<Form> {
     Some(Form::Shuffle { a, b, mask })
 }
 
-/// A load or store of whole lanes in order: what is not interleaved.
-fn transfer(access: Access) -> Option<Transfer> {
+/// A load or store of structures.
+fn transfer(access: Access) -> Transfer {
     let Access { rt, registers, interleave, size, elements } = access;
     match elements {
-        Elements::All { count } if interleave == 1 => {
+        Elements::All { count } => {
             let q = u32::from(count).wrapping_mul(bits(size)) == 128;
-            Some(Transfer::Registers { rt, registers, q })
+            if interleave == 1 {
+                Transfer::Registers { rt, registers, q }
+            } else {
+                Transfer::Interleaved { rt, registers, size, q }
+            }
         }
-        Elements::One { index } if registers == 1 => Some(Transfer::Lane { rt, size, index }),
+        Elements::One { index } => Transfer::Lane { rt, registers, size, index },
         Elements::Replicate { count } => {
             let q = u32::from(count).wrapping_mul(bits(size)) == 128;
-            Some(Transfer::Replicate { rt, registers, size, q })
+            Transfer::Replicate { rt, registers, size, q }
         }
-        _ => None,
     }
 }
