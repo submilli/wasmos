@@ -185,6 +185,7 @@ impl ForeignFunctionSource for GuestCode {
                             Some(Role::Callee(Callee::Compiled(Helper::Trap))) => lower::trap_function(cx, &self.layout),
                             Some(Role::Callee(Callee::Compiled(Helper::Syscall))) => lower::syscall_function(cx, &self.layout),
                             Some(Role::Callee(Callee::Compiled(Helper::IcIvau))) => lower::ic_ivau_function(cx, &self.layout),
+                            Some(Role::Callee(Callee::ClockGettime)) => lower::clock_gettime_function(cx, &self.layout),
                             _ => lower::unknown_function(cx),
                         },
                     },
@@ -204,7 +205,7 @@ impl ForeignFunctionSource for GuestCode {
 
     fn machine_code(&self, index: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<Option<ForeignMachineCode>> {
         match self.native_role(index) {
-            Some(Role::Callee(Callee::Compiled(_))) => Ok(None),
+            Some(Role::Callee(Callee::Compiled(_) | Callee::ClockGettime)) => Ok(None),
             None => self.unreached(index, cx),
             Some(role) => {
                 let first = index.as_u32().saturating_sub(Funcs::ordinal(role));

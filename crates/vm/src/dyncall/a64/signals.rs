@@ -19,7 +19,7 @@ use super::super::fork::{self, Exit};
 use super::super::record::Pending;
 use super::super::signals::{poll_func, signal_pending};
 use super::bridge::{X0, X8};
-use crate::linker::run_syscall;
+use crate::linker::{run_syscall, try_fast_clock_syscall};
 use crate::os::Os;
 use crate::state::StoreData;
 
@@ -48,6 +48,10 @@ pub(super) fn deliver(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, c
 pub(super) fn svc(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu: &mut Cpu) -> wasmtime::Result<Exit> {
     let nr = u32::try_from(cpu.x(X8)).unwrap_or(u32::MAX);
     let args = [0_u8, 1, 2, 3, 4, 5].map(|arg| cpu.x(X0.saturating_add(arg)));
+    if let Some(res) = try_fast_clock_syscall(caller, nr, &args) {
+        cpu.set_x(X0, res?.cast_unsigned());
+        return Ok(Exit::Done);
+    }
     loop {
         let ret = run_syscall(caller, cpu.x(SP), lookup_nr_handler(nr), &args)?;
         if fork::unwinding(caller, os, task)? {

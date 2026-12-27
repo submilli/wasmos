@@ -292,6 +292,10 @@ impl ThunkChecker<'_> {
                 state.set_x(inst.rd, val);
                 go(state)
             }
+            Op::Lsrv if inst.sf && inst.rd < 31 && inst.rn < 31 && inst.rm < 31 => {
+                state.set_x(inst.rd, Val::Any);
+                go(state)
+            }
             Op::Ldr => self.load(at, inst, state),
             Op::Str => self.store(at, inst, state),
             Op::LdrV => self.load_v(at, inst, state),
@@ -459,6 +463,19 @@ impl ThunkChecker<'_> {
                     return Self::refuse(at, Why::Register);
                 }
                 Ok(Out { falls: Some(state.after_helper_call(self.owned.base.is_some())), edge: None })
+            }
+            // Syscall helper fast path calling the compiled fast `clock_gettime` wrapper.
+            (ThunkKind::Helper(Helper::Syscall), Op::Bl, Callee::ClockGettime) => {
+                if state.sp != SpState::HelperFast || state.get_x(29) != Val::FramePtr {
+                    return Self::refuse(at, Why::Record);
+                }
+                if state.fpcr != Fpcr::Guest {
+                    return Self::refuse(at, Why::Instruction);
+                }
+                if state.get_x(ABI_VMCTX) != Val::VmCtx || state.get_x(ABI_CALLER) != Val::VmCtx {
+                    return Self::refuse(at, Why::Register);
+                }
+                Ok(Out { falls: Some(state.after_clock_call()), edge: None })
             }
             _ => Self::refuse(at, Why::Branch),
         }

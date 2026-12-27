@@ -41,6 +41,8 @@ pub enum Callee {
     Thunk(Helper),
     /// The helper itself, with the engine's calling convention: what its thunk calls.
     Compiled(Helper),
+    /// Fast clock helper `(clk_id, tp_ptr) -> i64`, tail-calling `linux.SYS_clock_gettime`.
+    ClockGettime,
     /// The guest's code.
     Code,
 }

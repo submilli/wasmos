@@ -144,6 +144,8 @@ pub(super) enum SpState {
     HelperEntry,
     /// Helper thunk: 16-byte helper record pushed (`stp x30, xzr, [sp, #-16]!`).
     HelperRecord,
+    /// Syscall helper fast path: caller-saved save frame allocated below the helper record.
+    HelperFast,
 }
 
 /// Which `FPCR` value is currently loaded in the host processor.
@@ -160,6 +162,7 @@ pub(super) struct ThunkState {
     pub slots: [Val; slot::COUNT as usize],
     pub saved_x: [Val; 10],
     pub saved_d: [DVal; 8],
+    pub fast_x: [Val; 18],
     pub sp: SpState,
     pub fpcr: Fpcr,
     pub guest_sp_checked: bool,
@@ -197,6 +200,7 @@ impl ThunkState {
                     slots,
                     saved_x: [Val::Any; 10],
                     saved_d: [DVal::Any; 8],
+                    fast_x: [Val::Any; 18],
                     sp: SpState::Entry,
                     fpcr: Fpcr::Host,
                     guest_sp_checked: false,
@@ -243,6 +247,7 @@ impl ThunkState {
                     slots,
                     saved_x: [Val::Any; 10],
                     saved_d: [DVal::Any; 8],
+                    fast_x: [Val::Any; 18],
                     sp: SpState::HelperEntry,
                     fpcr: Fpcr::Guest,
                     guest_sp_checked: true,
@@ -281,6 +286,10 @@ impl ThunkState {
         for (a, &b) in saved_d.iter_mut().zip(&other.saved_d) {
             *a = join_d(*a, b);
         }
+        let mut fast_x = self.fast_x;
+        for (a, &b) in fast_x.iter_mut().zip(&other.fast_x) {
+            *a = join_val(*a, b);
+        }
         let headroom_checked = match (self.headroom_checked, other.headroom_checked) {
             (Some(a), Some(b)) => Some(a.min(b)),
             _ => None,
@@ -291,6 +300,7 @@ impl ThunkState {
             slots,
             saved_x,
             saved_d,
+            fast_x,
             sp: self.sp,
             fpcr: self.fpcr,
             guest_sp_checked: self.guest_sp_checked && other.guest_sp_checked,
@@ -338,6 +348,7 @@ impl ThunkState {
             slots,
             saved_x: self.saved_x,
             saved_d: self.saved_d,
+            fast_x: [Val::Any; 18],
             sp: SpState::Framed,
             fpcr: Fpcr::Guest,
             guest_sp_checked: self.guest_sp_checked,
@@ -364,10 +375,38 @@ impl ThunkState {
             slots,
             saved_x: [Val::Any; 10],
             saved_d: [DVal::Any; 8],
+            fast_x: [Val::Any; 18],
             sp: SpState::HelperRecord,
             fpcr: Fpcr::Host,
             guest_sp_checked: false,
             guest_base_checked: !has_base,
+            headroom_checked: None,
+            called: true,
+        }
+    }
+
+    /// State after `bl Callee::ClockGettime` returns in the syscall helper fast path.
+    ///
+    /// Clobbers AAPCS64 caller-saved `x0..x17` and `x30`, preserving callee-saved `x19..x29`,
+    /// the frame slots (clock reads never suspend or grow the code directory), `fast_x`, and
+    /// `Fpcr::Guest`.
+    pub fn after_clock_call(&self) -> Self {
+        let mut x = self.x;
+        for slot in x.iter_mut().take(18) {
+            *slot = Val::Any;
+        }
+        x[30] = Val::Any;
+        Self {
+            x,
+            d_saved: [DVal::Any; 8],
+            slots: self.slots,
+            saved_x: self.saved_x,
+            saved_d: self.saved_d,
+            fast_x: self.fast_x,
+            sp: SpState::HelperFast,
+            fpcr: Fpcr::Guest,
+            guest_sp_checked: self.guest_sp_checked,
+            guest_base_checked: self.guest_base_checked,
             headroom_checked: None,
             called: true,
         }

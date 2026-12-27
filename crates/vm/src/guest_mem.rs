@@ -516,6 +516,17 @@ impl<'a> GuestView<'a> {
     }
 }
 
+/// Lock-free permission-checked write of `src` to `addr` in `data`'s address space, without
+/// looking up `Memory` in `OsVmHandles`. Rejects page 0, range overflow, and any page lacking
+/// [`Access::ReadWrite`] with [`Errno::Efault`].
+pub(crate) fn write_store_bytes(data: &StoreData, addr: u64, src: &[u8]) -> Result<(), Errno> {
+    let pages = data.address_space().ok_or(Errno::Efault)?;
+    let len = u64::try_from(src.len()).map_err(|_| Errno::Efault)?;
+    let mem_len = u64::try_from(pages.size()).unwrap_or(0);
+    let (offset, _, _) = guest_range(addr, len, mem_len)?;
+    pages.write_from(offset, src).map_err(|e| errno_of(&e))
+}
+
 #[cfg(test)]
 #[path = "guest_mem_tests.rs"]
 mod tests;

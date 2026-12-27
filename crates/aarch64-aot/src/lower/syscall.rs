@@ -293,6 +293,23 @@ impl Lower<'_, '_, '_, '_> {
     }
 }
 
+/// With native code: what the fast path of the syscall thunk calls for wall/monotonic
+/// `clock_gettime(clk_id, tp_ptr)`, tail-calling the typed `linux.SYS_clock_gettime` import
+/// directly without touching the register-file globals or kernel block.
+pub fn clock_gettime_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+    let Some(import) = layout.clock_gettime else {
+        cx.trap_unreachable();
+        return Ok(());
+    };
+    let [clk_id, tp_ptr] = cx.params() else {
+        cx.trap_unreachable();
+        return Ok(());
+    };
+    let (clk_id, tp_ptr) = (*clk_id, *tp_ptr);
+    let clk_id = cx.builder.ins().ireduce(I32, clk_id);
+    cx.return_call(import.func, &[clk_id, tp_ptr])
+}
+
 /// With native code: what that code calls for an `svc`, with the instruction's address and
 /// every register in the register file. What comes back is where the program goes on: after
 /// the instruction with the result in `x0`, or wherever an `svc` of compiled code leaves its

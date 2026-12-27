@@ -201,30 +201,30 @@ fn helper_thunk_mutations_are_refused() {
     let own = owned(&r);
     let layout = vm(true, Some(true));
     let tvm = thunk_vm(&layout);
-    let base = thunk::helper(&r, &layout, HOST, Helper::Syscall).unwrap_or_else(|| panic!("helper"));
+    let base = thunk::helper(&r, &layout, HOST, Helper::Poll).unwrap_or_else(|| panic!("helper"));
     let nop = asm::add_imm(0, 0, 0, false);
 
     // 1. Calling the wrong helper relocation.
-    assert_eq!(verify_thunk(&base, ThunkKind::Helper(Helper::Poll), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Branch));
+    assert_eq!(verify_thunk(&base, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Branch));
 
     // 2. Removing the post-helper guest-SP check (`cbnz`).
     let mut no_sp_check = base.clone();
     let idx = find_op(&base, |i| i.op == Op::Cbnz);
     no_sp_check.words[idx] = nop;
-    assert_eq!(verify_thunk(&no_sp_check, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Stack));
+    assert_eq!(verify_thunk(&no_sp_check, ThunkKind::Helper(Helper::Poll), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Stack));
 
     // 3. Removing the record pop (`ldp x30, t1, [sp], #16`) before `ret`.
     let mut no_pop = base.clone();
     let idx = find_op(&base, |i| i.op == Op::Ldp);
     no_pop.words[idx] = nop;
-    assert_eq!(verify_thunk(&no_pop, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Record));
+    assert_eq!(verify_thunk(&no_pop, ThunkKind::Helper(Helper::Poll), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Record));
 
     // 4. Overwriting a read-only engine slot (`slot::RETURN`, `slot::BAIL`) inside a helper thunk.
     for ro in [crate::native::slot::RETURN, crate::native::slot::BAIL] {
         let mut clobber = base.clone();
         let idx = find_op(&base, |i| i.op == Op::Str && i.rn == 29);
         clobber.words[idx] = asm::stur(own.t0, 29, crate::native::slot::offset(ro));
-        assert_eq!(verify_thunk(&clobber, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Frame));
+        assert_eq!(verify_thunk(&clobber, ThunkKind::Helper(Helper::Poll), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Frame));
     }
 
     // 4b. Loading `x30` from a non-`BAIL` slot on the bailout path is refused.
@@ -234,7 +234,7 @@ fn helper_thunk_mutations_are_refused() {
     });
     bad_bail_load.words[bail_load] = asm::ldur(30, 29, crate::native::slot::offset(crate::native::slot::ARG));
     assert_eq!(
-        verify_thunk(&bad_bail_load, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why),
+        verify_thunk(&bad_bail_load, ThunkKind::Helper(Helper::Poll), own, &tvm, HOST).map_err(|r| r.why),
         Err(Why::Record)
     );
 
@@ -244,13 +244,13 @@ fn helper_thunk_mutations_are_refused() {
         i.op == Op::Str && i.rn == 29 && i.imm == i64::from(crate::native::slot::offset(crate::native::slot::CODE_DIRECTORY_LAST))
     });
     stale_dir.words[idx] = nop;
-    assert_eq!(verify_thunk(&stale_dir, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Frame));
+    assert_eq!(verify_thunk(&stale_dir, ThunkKind::Helper(Helper::Poll), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Frame));
 
     // 6. Forgetting to switch `FPCR` back to host before calling the compiled helper.
     let mut bad_fpcr = base;
     let idx = find_op(&bad_fpcr, |i| i.op == Op::Msr && i.imm == wasmos_aarch64::decode::sysreg::SysReg::FPCR);
     bad_fpcr.words[idx] = nop;
-    assert_eq!(verify_thunk(&bad_fpcr, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Instruction));
+    assert_eq!(verify_thunk(&bad_fpcr, ThunkKind::Helper(Helper::Poll), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Instruction));
 
     // 7. `Home::Base` mutations: skipping the `GuestBase` range check in entry or helper thunk.
     let r_base = Regs::assign_with_base(&std::array::from_fn(|reg| 1000 - reg as u64), Some(28));
@@ -278,4 +278,54 @@ fn helper_thunk_mutations_are_refused() {
     assert!(h_cbnz.len() >= 2, "expected Base and SP range checks in helper");
     helper_base.words[h_cbnz[0]] = nop;
     assert!(verify_thunk(&helper_base, ThunkKind::Helper(Helper::Poll), own_base, &tvm_base, HOST).is_err());
+}
+
+#[test]
+fn syscall_fast_clock_mutations_are_refused() {
+    use wasmos_aarch64::decode::SP;
+
+    let r = regs();
+    let own = owned(&r);
+    let layout = vm(true, Some(true));
+    let tvm = thunk_vm(&layout);
+    let base = thunk::helper(&r, &layout, HOST, Helper::Syscall).unwrap_or_else(|| panic!("syscall helper"));
+    let nop = asm::add_imm(0, 0, 0, false);
+
+    // 1. Fast-path stack frame is only allowed in `Helper::Syscall`.
+    assert_eq!(verify_thunk(&base, ThunkKind::Helper(Helper::Poll), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Stack));
+
+    // 2. Calling a wrong relocation on the fast path.
+    let mut bad_callee = base.clone();
+    let clock_call = bad_callee.calls.iter().position(|&(_, c)| c == Callee::ClockGettime).unwrap_or_else(|| panic!("no clock call"));
+    bad_callee.calls[clock_call].1 = Callee::Code;
+    assert_eq!(verify_thunk(&bad_callee, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Branch));
+
+    // 3. Removing `add sp, sp, #672` leaves host stack unbalanced on fast return.
+    let mut bad_sp = base.clone();
+    let add_sp = find_op(&base, |i| i.op == Op::Add && i.rd == SP && i.rn == SP && i.imm == 672);
+    bad_sp.words[add_sp] = nop;
+    assert_eq!(verify_thunk(&bad_sp, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Record));
+
+    // 4. Clobbering `mem`'s saved slot on the fast-path stack (when `mem < 18`) is refused at `ret`.
+    let r_low = Regs::assign(&std::array::from_fn(|reg| if reg == 0 || reg >= 19 { 1000 } else { reg as u64 }));
+    let own_low = owned(&r_low);
+    assert!(own_low.mem < 18, "expected low mem register, got {}", own_low.mem);
+    let low_base = thunk::helper(&r_low, &layout, HOST, Helper::Syscall).unwrap_or_else(|| panic!("low helper"));
+    let mut clobber_mem = low_base.clone();
+    let ret_store = find_op(&low_base, |i| i.op == Op::Str && i.rn == SP && i.rd == 2 && i.imm < 144);
+    clobber_mem.words[ret_store] = asm::str(2, asm::SP, u16::from(own_low.mem) * 8);
+    assert_eq!(verify_thunk(&clobber_mem, ThunkKind::Helper(Helper::Syscall), own_low, &tvm, HOST).map_err(|r| r.why), Err(Why::Stack));
+
+    // 5. Passing wrong `VMCTX` (`x2`) into `Callee::ClockGettime` is refused.
+    let mut bad_vmctx = base;
+    let clock_word = (bad_vmctx.calls[clock_call].0 / 4) as usize;
+    let load_vmctx = (0..clock_word)
+        .rev()
+        .find(|&idx| {
+            let i = decode_word(bad_vmctx.words[idx]);
+            i.op == Op::Ldr && i.rn == 29 && i.rd == 2
+        })
+        .unwrap_or_else(|| panic!("no vmctx load before clock call"));
+    bad_vmctx.words[load_vmctx] = nop;
+    assert_eq!(verify_thunk(&bad_vmctx, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Register));
 }

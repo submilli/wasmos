@@ -85,6 +85,9 @@ pub(crate) fn body(
                 .map_err(|refused| unsupported(&format!("run thunk verifier refused at {refused}")))?;
             (&made, None)
         }
+        Role::Callee(Callee::ClockGettime) => {
+            return Err(unsupported("clock_gettime helper is compiled by Cranelift"));
+        }
         Role::Callee(Callee::Thunk(helper) | Callee::Compiled(helper)) => {
             let layout = vm(cx, code_directory)?;
             made = thunk::helper(&native.regs, &layout, native.host, helper).ok_or_else(too_large)?;

@@ -5,7 +5,14 @@ use wasmos_aarch64::decode::{Inst, Mode, Op, SP, ZR};
 use super::thunks::{Out, ThunkChecker};
 use super::thunks_state::{DVal, SpState, ThunkKind, ThunkState, Val};
 use super::{Refused, Why};
-use crate::native::{slot, NULL_PAGE};
+use crate::native::{slot, Helper, NULL_PAGE};
+
+/// Expected host-stack save area size for the syscall helper's `clock_gettime` fast path:
+/// `x0..x17` (144) + `NZCV`/pad (16) + `q0..q31` (512).
+const FAST_CLOCK_FRAME: i64 = 672;
+const FAST_X_BYTES: i64 = 144;
+const FAST_NZCV_OFF: i64 = 144;
+const FAST_Q_BASE: i64 = 160;
 
 impl ThunkChecker<'_> {
     fn is_globals(&self, val: Val) -> bool {
@@ -44,6 +51,23 @@ impl ThunkChecker<'_> {
                     }
                     (Op::Sub, SP, SP, imm) if state.sp == SpState::FrameBase && imm == i64::from(slot::FRAME) => {
                         state.sp = SpState::Framed;
+                        return go(state);
+                    }
+                    (Op::Sub, SP, SP, imm)
+                        if self.kind == ThunkKind::Helper(Helper::Syscall)
+                            && state.sp == SpState::HelperRecord
+                            && imm == FAST_CLOCK_FRAME =>
+                    {
+                        state.sp = SpState::HelperFast;
+                        state.fast_x = [Val::Any; 18];
+                        return go(state);
+                    }
+                    (Op::Add, SP, SP, imm)
+                        if self.kind == ThunkKind::Helper(Helper::Syscall)
+                            && state.sp == SpState::HelperFast
+                            && imm == FAST_CLOCK_FRAME =>
+                    {
+                        state.sp = SpState::HelperRecord;
                         return go(state);
                     }
                     (Op::Sub, SP, 29, imm)
@@ -119,12 +143,27 @@ impl ThunkChecker<'_> {
         }
         // Frame slot load (`ldur rt, [x29, #slot]`).
         if inst.rn == 29 {
-            if state.get_x(29) != Val::FramePtr || !matches!(state.sp, SpState::Framed | SpState::HelperEntry | SpState::HelperRecord) {
+            if state.get_x(29) != Val::FramePtr
+                || !matches!(state.sp, SpState::Framed | SpState::HelperEntry | SpState::HelperRecord | SpState::HelperFast)
+            {
                 return Self::refuse(at, Why::Frame);
             }
             let Some(idx) = Self::slot_index(inst.imm) else { return Self::refuse(at, Why::Frame) };
             state.set_x(inst.rd, state.get_slot(idx));
             return Ok(Out { falls: Some(state), edge: None });
+        }
+        // Fast-path stack slot load (`ldr rt, [sp, #off]`).
+        if inst.rn == SP && state.sp == SpState::HelperFast {
+            if inst.imm >= 0 && inst.imm < FAST_X_BYTES && inst.imm % 8 == 0 {
+                let val = state.fast_x.get((inst.imm / 8) as usize).copied().unwrap_or(Val::Any);
+                state.set_x(inst.rd, val);
+                return Ok(Out { falls: Some(state), edge: None });
+            }
+            if inst.imm == FAST_NZCV_OFF {
+                state.set_x(inst.rd, Val::Any);
+                return Ok(Out { falls: Some(state), edge: None });
+            }
+            return Self::refuse(at, Why::Stack);
         }
         if inst.rn >= 31 || inst.imm < 0 {
             return Self::refuse(at, Why::Access);
@@ -193,7 +232,9 @@ impl ThunkChecker<'_> {
         }
         // Frame slot store (`stur rt, [x29, #slot]`).
         if inst.rn == 29 {
-            if state.get_x(29) != Val::FramePtr || !matches!(state.sp, SpState::Framed | SpState::HelperEntry | SpState::HelperRecord) {
+            if state.get_x(29) != Val::FramePtr
+                || !matches!(state.sp, SpState::Framed | SpState::HelperEntry | SpState::HelperRecord | SpState::HelperFast)
+            {
                 return Self::refuse(at, Why::Frame);
             }
             let Some(idx) = Self::slot_index(inst.imm) else { return Self::refuse(at, Why::Frame) };
@@ -202,6 +243,20 @@ impl ThunkChecker<'_> {
             }
             state.set_slot(idx, state.get_x(inst.rd));
             return Ok(Out { falls: Some(state), edge: None });
+        }
+        // Fast-path stack slot store (`str rt, [sp, #off]`).
+        if inst.rn == SP && state.sp == SpState::HelperFast {
+            if inst.imm >= 0 && inst.imm < FAST_X_BYTES && inst.imm % 8 == 0 {
+                let val = state.get_x(inst.rd);
+                if let Some(cell) = state.fast_x.get_mut((inst.imm / 8) as usize) {
+                    *cell = val;
+                }
+                return Ok(Out { falls: Some(state), edge: None });
+            }
+            if inst.imm == FAST_NZCV_OFF {
+                return Ok(Out { falls: Some(state), edge: None });
+            }
+            return Self::refuse(at, Why::Stack);
         }
         if inst.rn >= 31 || inst.imm < 0 {
             return Self::refuse(at, Why::Access);
@@ -279,6 +334,20 @@ impl ThunkChecker<'_> {
                 }
                 Ok(Out { falls: Some(state), edge: None })
             }
+            Mode::Imm if state.sp == SpState::HelperFast && inst.imm >= 0 && inst.imm % 16 == 0 && inst.imm < FAST_X_BYTES => {
+                let base = ((inst.imm / 16) as usize).saturating_mul(2);
+                if inst.rd >= 31 || inst.ra >= 31 {
+                    return Self::refuse(at, Why::Register);
+                }
+                let (v0, v1) = (state.get_x(inst.rd), state.get_x(inst.ra));
+                if let Some(c0) = state.fast_x.get_mut(base) {
+                    *c0 = v0;
+                }
+                if let Some(c1) = state.fast_x.get_mut(base.saturating_add(1)) {
+                    *c1 = v1;
+                }
+                Ok(Out { falls: Some(state), edge: None })
+            }
             _ => Self::refuse(at, Why::Stack),
         }
     }
@@ -315,11 +384,26 @@ impl ThunkChecker<'_> {
                 state.set_x(inst.ra, v1);
                 Ok(Out { falls: Some(state), edge: None })
             }
+            Mode::Imm if state.sp == SpState::HelperFast && inst.imm >= 0 && inst.imm % 16 == 0 && inst.imm < FAST_X_BYTES => {
+                let base = ((inst.imm / 16) as usize).saturating_mul(2);
+                if inst.rd >= 31 || inst.ra >= 31 || inst.rd == 29 || inst.ra == 29 {
+                    return Self::refuse(at, Why::Register);
+                }
+                let v0 = state.fast_x.get(base).copied().unwrap_or(Val::Any);
+                let v1 = state.fast_x.get(base.saturating_add(1)).copied().unwrap_or(Val::Any);
+                state.set_x(inst.rd, v0);
+                state.set_x(inst.ra, v1);
+                Ok(Out { falls: Some(state), edge: None })
+            }
             _ => Self::refuse(at, Why::Stack),
         }
     }
 
     pub(super) fn stp_d(&self, at: u32, inst: &Inst, mut state: ThunkState) -> Result<Out, Refused> {
+        if inst.size == 4 && inst.mode == Mode::Imm && inst.rn == SP && state.sp == SpState::HelperFast {
+            let ok = inst.imm < FAST_CLOCK_FRAME && inst.imm.checked_sub(FAST_Q_BASE).is_some_and(|d| d >= 0 && d % 32 == 0);
+            return if ok { Ok(Out { falls: Some(state), edge: None }) } else { Self::refuse(at, Why::Stack) };
+        }
         if inst.size != 3 || inst.mode != Mode::Imm || inst.rn != SP || state.sp != SpState::Framed {
             return Self::refuse(at, Why::Access);
         }
@@ -339,6 +423,10 @@ impl ThunkChecker<'_> {
     }
 
     pub(super) fn ldp_d(&self, at: u32, inst: &Inst, mut state: ThunkState) -> Result<Out, Refused> {
+        if inst.size == 4 && inst.mode == Mode::Imm && inst.rn == SP && state.sp == SpState::HelperFast {
+            let ok = inst.imm < FAST_CLOCK_FRAME && inst.imm.checked_sub(FAST_Q_BASE).is_some_and(|d| d >= 0 && d % 32 == 0);
+            return if ok { Ok(Out { falls: Some(state), edge: None }) } else { Self::refuse(at, Why::Stack) };
+        }
         if inst.size != 3 || inst.mode != Mode::Imm || inst.rn != SP || state.sp != SpState::Framed {
             return Self::refuse(at, Why::Access);
         }

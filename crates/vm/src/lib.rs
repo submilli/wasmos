@@ -29,6 +29,7 @@ pub(crate) mod elf_link;
 pub mod epoch;
 pub mod error;
 pub(crate) mod events;
+pub(crate) mod fast_clock;
 pub mod fault;
 pub(crate) mod guest_mem;
 pub mod host;

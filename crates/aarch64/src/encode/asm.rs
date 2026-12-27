@@ -119,6 +119,12 @@ pub const fn lsr(rd: u8, rn: u8, shift: u8) -> u32 {
     0xd340_fc00 | field(shift as u32, 16, 6) | r(rn) << 5 | r(rd)
 }
 
+/// `lsr rd, rn, rm` (`lsrv`), 64 bits.
+#[must_use]
+pub const fn lsr_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x9ac0_2400 | r(rm) << 16 | r(rn) << 5 | r(rd)
+}
+
 /// `ror rd, rn, #shift`.
 #[must_use]
 pub const fn ror(rd: u8, rn: u8, shift: u8) -> u32 {
@@ -239,6 +245,27 @@ pub const fn stp_d(index: Index, vt: u8, vt2: u8, rn: u8, offset: i16) -> u32 {
 #[must_use]
 pub const fn ldp_d(index: Index, vt: u8, vt2: u8, rn: u8, offset: i16) -> u32 {
     pair(0x6c40_0000, index, vt, vt2, rn, offset)
+}
+
+const fn pair_q(base: u32, index: Index, vt: u8, vt2: u8, rn: u8, offset: i16) -> u32 {
+    let form = match index {
+        Index::Post => 0b01,
+        Index::Offset => 0b10,
+        Index::Pre => 0b11,
+    };
+    base | form << 23 | field((offset >> 4) as u32, 15, 7) | r(vt2) << 10 | r(rn) << 5 | r(vt)
+}
+
+/// `stp q<vt>, q<vt2>, [rn, #offset]`, 128 bits; `offset` a multiple of 16 in -1024..=1008.
+#[must_use]
+pub const fn stp_q(index: Index, vt: u8, vt2: u8, rn: u8, offset: i16) -> u32 {
+    pair_q(0xac00_0000, index, vt, vt2, rn, offset)
+}
+
+/// `ldp q<vt>, q<vt2>, [rn, #offset]`, as [`stp_q`].
+#[must_use]
+pub const fn ldp_q(index: Index, vt: u8, vt2: u8, rn: u8, offset: i16) -> u32 {
+    pair_q(0xac40_0000, index, vt, vt2, rn, offset)
 }
 
 /// `b` to `words` instructions from here.

@@ -265,10 +265,11 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
     }
     let native_funcs = if native.is_some() { Funcs::COUNT } else { 0 };
     if let Some(funcs) = native {
-        // `(pc, extra) -> pc`, for fault and trap helpers: the type after `exec_type`.
+        // `(i64, i64) -> i64`, for fault, trap, and fast clock helpers: the type after `exec_type`.
         types.ty().function([ValType::I64, ValType::I64], [ValType::I64]);
+        let two_arg = [funcs.compiled(Helper::Fault), funcs.compiled(Helper::Trap), funcs.clock_gettime()];
         for func in funcs.first..funcs.first.saturating_add(Funcs::COUNT) {
-            functions.function(if [funcs.compiled(Helper::Fault), funcs.compiled(Helper::Trap)].contains(&func) { exec_type.saturating_add(1) } else { TYPE_GUEST });
+            functions.function(if two_arg.contains(&func) { exec_type.saturating_add(1) } else { TYPE_GUEST });
         }
     }
 

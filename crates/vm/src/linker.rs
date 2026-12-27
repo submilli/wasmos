@@ -25,6 +25,7 @@ use wasmtime::{Caller, Engine, Func, FuncType, Linker, Memory, Store, Val, ValTy
 use crate::crash::build_crash_report_from_backtrace;
 use crate::epoch::HostYieldOutcome;
 use crate::error::KernelBug;
+use crate::fast_clock::{fast_gettimeofday, try_fast_clock_gettime, try_fast_untyped_clock};
 use crate::fault::{HostTrap, VmError};
 use crate::guest_mem::ProcMem;
 use crate::memory::kernel_memory_grow;
@@ -414,10 +415,49 @@ enum SyscallDispatchKind {
     BacktraceSymbolize,
 }
 
+/// Attempts the lock-free wall/monotonic clock fast path for `(dyn_nr, call_args)`.
+pub(crate) fn try_fast_clock_syscall(
+    caller: &Caller<'_, StoreData>,
+    dyn_nr: u32,
+    call_args: &[u64],
+) -> Option<wasmtime::Result<i64>> {
+    try_fast_untyped_clock(caller.data(), dyn_nr, call_args)
+}
+
 /// Registers every `linux.SYS_*` import from `SYSCALL_SPECS` onto `linker`.
 fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
     let engine = linker.engine().clone();
     for spec in SYSCALL_SPECS {
+        if spec.import_name == "SYS_clock_gettime" {
+            let handler = lookup_import_handler(spec.import_name, spec.nr);
+            linker
+                .func_wrap(
+                    LINUX_MODULE,
+                    spec.import_name,
+                    move |mut caller: Caller<'_, StoreData>, clk_id: i32, tp_ptr: i64| -> wasmtime::Result<i64> {
+                        let ptr = tp_ptr.cast_unsigned();
+                        if let Some(res) = try_fast_clock_gettime(caller.data(), clk_id, ptr) {
+                            return res;
+                        }
+                        let raw = [i64::from(clk_id).cast_unsigned(), ptr];
+                        run_syscall(&mut caller, 0, handler, &raw)
+                    },
+                )
+                .map_err(KernelBug::Engine)?;
+            continue;
+        }
+        if spec.import_name == "SYS_gettimeofday" {
+            linker
+                .func_wrap(
+                    LINUX_MODULE,
+                    spec.import_name,
+                    |caller: Caller<'_, StoreData>, tv_ptr: i64, _tz_ptr: i64| -> wasmtime::Result<i64> {
+                        fast_gettimeofday(caller.data(), tv_ptr.cast_unsigned())
+                    },
+                )
+                .map_err(KernelBug::Engine)?;
+            continue;
+        }
         let params: Vec<ValType> = spec
             .params
             .iter()
@@ -457,8 +497,13 @@ fn register_syscalls(linker: &mut Linker<StoreData>) -> Result<(), KernelBug> {
                         }
                         SyscallDispatchKind::Fallback => {
                             let dyn_nr = u32::try_from(raw.first().copied().unwrap_or(u64::MAX)).unwrap_or(u32::MAX);
-                            let sp = if dyn_nr == nr::SIGALTSTACK { thread_sp(&mut caller) } else { 0 };
-                            run_syscall(&mut caller, sp, lookup_nr_handler(dyn_nr), raw.get(1..).unwrap_or(&[]))?
+                            let call_args = raw.get(1..).unwrap_or(&[]);
+                            if let Some(res) = try_fast_untyped_clock(caller.data(), dyn_nr, call_args) {
+                                res?
+                            } else {
+                                let sp = if dyn_nr == nr::SIGALTSTACK { thread_sp(&mut caller) } else { 0 };
+                                run_syscall(&mut caller, sp, lookup_nr_handler(dyn_nr), call_args)?
+                            }
                         }
                         SyscallDispatchKind::Backtrace => {
                             let task = caller_task(&caller);

@@ -513,7 +513,7 @@ fn shared_linker_is_immutable_after_startup_and_module_cache_lives_on_host() {
         for (idx, line) in raw.lines().enumerate() {
             let code = line.split("//").next().unwrap_or("");
             for pat in forbidden_linker_mutations {
-                if is_linker_rs && matches!(pat, "Linker::new(" | "&mut Linker" | ".func_new(") {
+                if is_linker_rs && matches!(pat, "Linker::new(" | "&mut Linker" | ".func_new(" | ".func_wrap(") {
                     continue;
                 }
                 assert!(

@@ -83,6 +83,9 @@ const RESERVE: u32 = 64 << 10;
 /// which it does when they reach their limit.
 const HEADROOM: u32 = 16 << 10;
 
+#[path = "thunk_clock.rs"]
+mod clock;
+
 #[cfg(test)]
 #[path = "thunk_tests.rs"]
 mod tests;
@@ -90,6 +93,10 @@ mod tests;
 #[cfg(test)]
 #[path = "thunk_far_tests.rs"]
 mod far_tests;
+
+#[cfg(test)]
+#[path = "thunk_clock_tests.rs"]
+mod clock_tests;
 
 struct Thunk<'a> {
     code: Code,
@@ -445,6 +452,9 @@ pub fn helper(regs: &Regs, vm: &Vm, host: Host, helper: Helper) -> Option<Blob> 
     let mut thunk = Thunk::new(regs, vm, host);
     thunk.code.emit(asm::stp(asm::Index::Pre, 30, asm::ZR, asm::SP, -16));
     thunk.slot_store(regs.t0, slot::ARG);
+    if helper == Helper::Syscall {
+        thunk.fast_clock_gettime()?;
+    }
     thunk.store_registers(false)?;
     thunk.slot_load(VMCTX, slot::VMCTX);
     thunk.code.emit(asm::mov_reg(CALLER, VMCTX));

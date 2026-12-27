@@ -44,6 +44,7 @@ const ROLES: [Role; Funcs::COUNT as usize] = [
     Role::Callee(Callee::Compiled(Helper::Trap)),
     Role::Callee(Callee::Compiled(Helper::Syscall)),
     Role::Callee(Callee::Compiled(Helper::IcIvau)),
+    Role::Callee(Callee::ClockGettime),
 ];
 
 impl Role {
@@ -74,7 +75,7 @@ impl Role {
 }
 
 impl Funcs {
-    pub const COUNT: u32 = 3 + 2 * HELPERS.len() as u32;
+    pub const COUNT: u32 = 4 + 2 * HELPERS.len() as u32;
 
     /// The role of the `ordinal`-th.
     #[must_use]
@@ -110,5 +111,11 @@ impl Funcs {
     #[must_use]
     pub fn compiled(self, helper: Helper) -> u32 {
         self.first.saturating_add(Self::ordinal(Role::Callee(Callee::Compiled(helper))))
+    }
+
+    /// Function index of the fast `clock_gettime` helper compiled by Cranelift.
+    #[must_use]
+    pub fn clock_gettime(self) -> u32 {
+        self.first.saturating_add(Self::ordinal(Role::Callee(Callee::ClockGettime)))
     }
 }
