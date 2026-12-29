@@ -400,19 +400,31 @@ pub fn begin_syscall(kernel: &mut KernelState, tid: i32) {
     }
 }
 
-/// Runs a single locked step of `handler` with pre/post signal handling, CPU sys/user accounting,
-/// and the `syscall_exit` epilogue.
+/// Runs a single locked step of `handler` with pre/post signal handling, CPU slice pause on
+/// blocking/control transitions, and the `syscall_exit` epilogue.
+///
+/// Fast synchronous syscalls (`SyscallOutcome::Done(_)`) stay inside the active vCPU CPU-time
+/// slice without reading `KernelState::clock` on entry and exit; total CPU time (`user_ns +
+/// sys_ns`) remains exact, while `Block` / `Control` outcomes flush and pause the slice.
 pub fn run_handler_step(
     ctx: &mut SyscallCtx<'_>,
     handler: impl FnOnce(&mut SyscallCtx<'_>) -> SyscallOutcome,
 ) -> SyscallOutcome {
-    let was_active = ctx.kernel.enter_syscall_cpu_if_active(ctx.tid);
+    let was_active = ctx
+        .kernel
+        .threads
+        .get(&ctx.tid)
+        .is_some_and(|t| t.cpu.slice_start.is_some());
     let outcome = run_handler_step_inner(ctx, handler);
     if was_active {
         match &outcome {
-            SyscallOutcome::Done(_) => ctx.kernel.leave_syscall_cpu(ctx.tid, false),
+            SyscallOutcome::Done(_) => {
+                if ctx.kernel.threads.get(&ctx.tid).is_some_and(|t| t.cpu.in_sys) {
+                    ctx.kernel.leave_syscall_cpu(ctx.tid, false);
+                }
+            }
             SyscallOutcome::Control(SyscallControl::GrowMemory { .. }) => {
-                ctx.kernel.leave_syscall_cpu(ctx.tid, true);
+                let _ = ctx.kernel.enter_syscall_cpu_if_active(ctx.tid);
             }
             SyscallOutcome::Block | SyscallOutcome::Control(_) => {
                 ctx.kernel.end_thread_cpu_slice(ctx.tid);

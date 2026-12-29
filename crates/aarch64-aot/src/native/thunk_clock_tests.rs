@@ -172,7 +172,7 @@ fn non_clock_and_cpu_clock_syscalls_fall_back_to_regular_syscall_helper() {
         let mut called_slow = false;
         let end = run(&blob, &mut cpu, &mut memory, |callee, cpu, _memory| {
             assert_eq!(callee, Callee::Compiled(Helper::Syscall), "nr={sys_nr} clk={clk_id:#x}");
-            assert_eq!((cpu.x(2), cpu.x(3), cpu.x(4), cpu.fpcr()), (VMCTX, VMCTX, 0x40_1000, HOST_FPCR));
+            assert_eq!((cpu.x(2), cpu.x(3), cpu.x(4), cpu.fpcr()), (VMCTX, VMCTX, 0x40_1000, GUEST_FPCR));
             assert_eq!(cpu.x(SP_REG), stack - 16);
             called_slow = true;
             cpu.set_x(2, 0x40_1004);

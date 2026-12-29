@@ -455,7 +455,8 @@ fn a_helper_is_called_with_the_registers_stored_and_returns_with_them_loaded() {
         let end = run(&blob, &mut cpu, &mut memory, |callee, cpu, memory| {
             assert_eq!(callee, Callee::Compiled(which));
             before.assert_in_globals(&vm, memory);
-            assert_eq!((cpu.x(2), cpu.x(3), cpu.x(4), cpu.fpcr()), (VMCTX, VMCTX, 0x40_1000, HOST_FPCR));
+            let want_fpcr = if which == Helper::Syscall { GUEST_FPCR } else { HOST_FPCR };
+            assert_eq!((cpu.x(2), cpu.x(3), cpu.x(4), cpu.fpcr()), (VMCTX, VMCTX, 0x40_1000, want_fpcr));
             if matches!(which, Helper::Fault | Helper::Trap) {
                 assert_eq!(cpu.x(5), 0xdead_0000);
             }

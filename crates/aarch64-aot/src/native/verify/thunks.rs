@@ -451,18 +451,21 @@ impl ThunkChecker<'_> {
                 }
                 Ok(Out { falls: Some(after), edge: Some((bail_at, bail_state)) })
             }
-            // Helper thunk calling its compiled Cranelift helper.
+            // Helper thunk calling its compiled Cranelift helper. `Helper::Syscall` runs
+            // pure integer kernel/signal-frame code and preserves `Fpcr::Guest` across the
+            // call (fiber suspension/exit restores host `FPCR` in `FiberResumeState`).
             (ThunkKind::Helper(expected), Op::Bl, Callee::Compiled(actual)) if actual == expected => {
                 if state.sp != SpState::HelperRecord || state.get_x(29) != Val::FramePtr {
                     return Self::refuse(at, Why::Record);
                 }
-                if state.fpcr != Fpcr::Host {
+                let want_fpcr = if expected == Helper::Syscall { Fpcr::Guest } else { Fpcr::Host };
+                if state.fpcr != want_fpcr {
                     return Self::refuse(at, Why::Instruction);
                 }
                 if state.get_x(ABI_VMCTX) != Val::VmCtx || state.get_x(ABI_CALLER) != Val::VmCtx {
                     return Self::refuse(at, Why::Register);
                 }
-                Ok(Out { falls: Some(state.after_helper_call(self.owned.base.is_some())), edge: None })
+                Ok(Out { falls: Some(state.after_helper_call(self.owned.base.is_some(), want_fpcr)), edge: None })
             }
             // Syscall helper fast path calling the compiled fast `clock_gettime` wrapper.
             (ThunkKind::Helper(Helper::Syscall), Op::Bl, Callee::ClockGettime) => {

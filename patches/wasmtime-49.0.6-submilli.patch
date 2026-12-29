@@ -274,7 +274,132 @@ index 89c5d49..f0b1034 100644
      pub(crate) fn trace_gc_roots(
          &mut self,
          modules: &ModuleRegistry,
-@@ -920,7 +919,6 @@ where
+@@ -601,28 +600,37 @@ struct FiberResumeState {
+     /// This is swapped with `StoreOpaque::executor` whenever this fiber is
+     /// resumed, suspended, or resolved.
+     executor: Executor,
++
++    /// Saved AArch64 `FPCR` when the fiber suspended with a non-host `FPCR`
++    /// (for example, default-NaN mode active across a syscall suspension).
++    #[cfg(target_arch = "aarch64")]
++    fpcr: Option<u64>,
+ }
+ 
+ impl FiberResumeState {
+     unsafe fn replace(
+         self,
+         store: &mut StoreOpaque,
+         fiber: &mut StoreFiber<'_>,
+     ) -> PriorFiberResumeState {
+         let tls = unsafe { self.tls.push() };
+         let mpk = swap_mpk_states(self.mpk);
++        #[cfg(target_arch = "aarch64")]
++        let fpcr = enter_fiber_fpcr(self.fpcr);
+         let async_guard_range = fiber
+             .fiber()
+             .unwrap()
+             .stack()
+             .guard_range()
+             .unwrap_or(ptr::null_mut()..ptr::null_mut());
+         let mut executor = self.executor;
+         store.swap_executor(&mut executor);
+         PriorFiberResumeState {
+             tls,
+             mpk,
+             executor,
++            #[cfg(target_arch = "aarch64")]
++            fpcr,
+             stack_limit: store.replace_stack_limit(self.stack_limit),
+             async_guard_range: store.replace_async_guard_range(async_guard_range),
+ 
+@@ -678,12 +686,16 @@ struct PriorFiberResumeState {
+     current_suspend: Option<NonNull<WasmtimeSuspend>>,
+     current_future_cx: Option<NonNull<Context<'static>>>,
+     executor: Executor,
++    #[cfg(target_arch = "aarch64")]
++    fpcr: u64,
+ }
+ 
+ impl PriorFiberResumeState {
+     unsafe fn replace(self, store: &mut StoreOpaque) -> FiberResumeState {
+         let tls = unsafe { self.tls.restore() };
+         let mpk = swap_mpk_states(self.mpk);
++        #[cfg(target_arch = "aarch64")]
++        let fpcr = leave_fiber_fpcr(self.fpcr);
+         // No need to save `_my_guard` since we can re-infer it from the fiber
+         // that this state is attached to.
+         let _my_guard = store.replace_async_guard_range(self.async_guard_range);
+@@ -702,12 +714,60 @@ impl PriorFiberResumeState {
+         FiberResumeState {
+             tls,
+             mpk,
+             executor,
++            #[cfg(target_arch = "aarch64")]
++            fpcr,
+             stack_limit: store.replace_stack_limit(self.stack_limit),
+         }
+     }
+ }
+ 
++#[cfg(target_arch = "aarch64")]
++#[inline]
++fn read_fpcr() -> u64 {
++    let fpcr: u64;
++    // SAFETY: `mrs _, fpcr` reads the current thread's EL0 floating-point
++    // control register without touching memory or condition flags.
++    unsafe {
++        core::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags));
++    }
++    fpcr
++}
++
++#[cfg(target_arch = "aarch64")]
++#[inline]
++fn write_fpcr(fpcr: u64) {
++    // SAFETY: `msr fpcr, _` restores a previously saved EL0 floating-point
++    // control register value for the current thread or fiber.
++    unsafe {
++        core::arch::asm!("msr fpcr, {}", in(reg) fpcr, options(nomem, nostack, preserves_flags));
++    }
++}
++
++#[cfg(target_arch = "aarch64")]
++#[inline]
++fn enter_fiber_fpcr(saved: Option<u64>) -> u64 {
++    let host = read_fpcr();
++    if let Some(target) = saved {
++        if target != host {
++            write_fpcr(target);
++        }
++    }
++    host
++}
++
++#[cfg(target_arch = "aarch64")]
++#[inline]
++fn leave_fiber_fpcr(host: u64) -> Option<u64> {
++    let current = read_fpcr();
++    if current != host {
++        write_fpcr(host);
++        Some(current)
++    } else {
++        None
++    }
++}
++
+ fn swap_mpk_states(mask: Option<ProtectionMask>) -> Option<ProtectionMask> {
+     mask.map(|mask| {
+         let current = mpk::current_mask();
+@@ -879,6 +939,8 @@ where
+                 },
+                 stack_limit: usize::MAX,
+                 executor,
++                #[cfg(target_arch = "aarch64")]
++                fpcr: None,
+             }
+             .into(),
+         ),
+@@ -920,7 +982,6 @@ where
          let fiber = FiberFuture {
              store: store.as_store_opaque(),
              fiber: Some(fiber),
@@ -282,7 +407,7 @@ index 89c5d49..f0b1034 100644
              on_release: OnRelease::ReturnPending,
          }
          .await
-@@ -937,7 +935,6 @@ where
+@@ -937,7 +998,6 @@ where
  ///
  /// This will return `Some` if the fiber suspends with
  /// `StoreFiberYield::ReleaseStore` or else `None` if it resolves.
@@ -290,7 +415,7 @@ index 89c5d49..f0b1034 100644
  pub(crate) async fn resolve_or_release<'a>(
      store: &mut StoreOpaque,
      fiber: StoreFiber<'a>,
-@@ -952,7 +949,6 @@ pub(crate) async fn resolve_or_release<'a>(
+@@ -952,7 +1012,6 @@ pub(crate) async fn resolve_or_release<'a>(
  
  /// Tells a `FiberFuture` what to do if `poll_fiber` returns
  /// `Err(StoreFiberYield::ReleaseStore)`.
@@ -298,7 +423,7 @@ index 89c5d49..f0b1034 100644
  enum OnRelease {
      /// Return `Poll::Pending` from `FiberFuture::poll`
      ReturnPending,
-@@ -966,7 +962,6 @@ enum OnRelease {
+@@ -966,7 +1025,6 @@ enum OnRelease {
  struct FiberFuture<'a, 'b> {
      store: &'a mut StoreOpaque,
      fiber: Option<StoreFiber<'b>>,
@@ -306,7 +431,7 @@ index 89c5d49..f0b1034 100644
      on_release: OnRelease,
  }
  
-@@ -995,7 +990,6 @@ impl<'b> Future for FiberFuture<'_, 'b> {
+@@ -995,7 +1053,6 @@ impl<'b> Future for FiberFuture<'_, 'b> {
              Ok(Ok(())) => Poll::Ready(Ok(None)),
              Ok(Err(e)) => Poll::Ready(Err(e)),
              Err(StoreFiberYield::KeepStore) => Poll::Pending,

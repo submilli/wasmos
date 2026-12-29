@@ -359,7 +359,7 @@ impl ThunkState {
     }
 
     /// State after `bl Callee::Compiled(helper)` returns in a helper thunk.
-    pub fn after_helper_call(&self, has_base: bool) -> Self {
+    pub fn after_helper_call(&self, has_base: bool, fpcr: Fpcr) -> Self {
         let mut x = [Val::Any; 31];
         x[29] = Val::FramePtr;
         let mut slots = [Val::Any; slot::COUNT as usize];
@@ -377,7 +377,7 @@ impl ThunkState {
             saved_d: [DVal::Any; 8],
             fast_x: [Val::Any; 18],
             sp: SpState::HelperRecord,
-            fpcr: Fpcr::Host,
+            fpcr,
             guest_sp_checked: false,
             guest_base_checked: !has_base,
             headroom_checked: None,

@@ -6,8 +6,9 @@
 //!   `MutexGuard<'_, KernelState>` (`!Send`, caught by `clippy::await_holding_lock` and Rust's
 //!   `Send` bounds on worker-pool futures) and records lock wait/hold durations using lock-free
 //!   atomics.
-//! - Uncontended acquisitions take the fast `try_lock` path (zero wait time, one timestamp on
-//!   acquire and one on drop); contended acquisitions measure blocking wait time accurately.
+//! - Uncontended acquisitions take the fast `try_lock` path with sampled hold timing (one in
+//!   [`HOLD_SAMPLE_STRIDE`] uncontended acquisitions is timed and weighted; contended acquisitions
+//!   and any hold that blocks a waiter are always timed accurately).
 //! - Run-queue length, peak run-queue length, context/thread/process switches, and parked vCPU
 //!   counts are exposed through [`Os::scheduler_metrics`].
 
@@ -91,21 +92,52 @@ impl SchedulerMetrics {
     }
 }
 
+/// Sample one in `HOLD_SAMPLE_STRIDE` uncontended kernel-lock acquisitions for hold-duration
+/// timing. Power of two so the uncontended fast path is a single bitmask test with zero host
+/// clock reads on 31 out of 32 acquisitions.
+const HOLD_SAMPLE_STRIDE: u64 = 32;
+const HOLD_SAMPLE_MASK: u64 = HOLD_SAMPLE_STRIDE - 1;
+
 /// Lock-free atomic backing store for [`SchedulerMetrics`] owned by [`Os`].
-#[derive(Default)]
 pub(crate) struct SchedulerMetricsInner {
+    epoch: Instant,
     lock_acquisitions: AtomicU64,
     lock_contentions: AtomicU64,
     lock_wait_total_ns: AtomicU64,
     lock_wait_max_ns: AtomicU64,
     lock_hold_total_ns: AtomicU64,
     lock_hold_max_ns: AtomicU64,
+    /// Earliest waiter arrival time (ns >= 1 since `epoch`) while the lock is held, or `0`.
+    contended_since_ns: AtomicU64,
+    lock_clock_reads: AtomicU64,
     context_switches: AtomicU64,
     thread_switches: AtomicU64,
     process_switches: AtomicU64,
     vcpu_parks: AtomicU64,
     parked_vcpus: AtomicUsize,
     cpu_time_ns: AtomicU64,
+}
+
+impl Default for SchedulerMetricsInner {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            lock_acquisitions: AtomicU64::new(0),
+            lock_contentions: AtomicU64::new(0),
+            lock_wait_total_ns: AtomicU64::new(0),
+            lock_wait_max_ns: AtomicU64::new(0),
+            lock_hold_total_ns: AtomicU64::new(0),
+            lock_hold_max_ns: AtomicU64::new(0),
+            contended_since_ns: AtomicU64::new(0),
+            lock_clock_reads: AtomicU64::new(0),
+            context_switches: AtomicU64::new(0),
+            thread_switches: AtomicU64::new(0),
+            process_switches: AtomicU64::new(0),
+            vcpu_parks: AtomicU64::new(0),
+            parked_vcpus: AtomicUsize::new(0),
+            cpu_time_ns: AtomicU64::new(0),
+        }
+    }
 }
 
 const _: fn() = || {
@@ -115,17 +147,23 @@ const _: fn() = || {
 };
 
 impl SchedulerMetricsInner {
-    fn record_lock_acquire(&self, wait_ns: u64, contended: bool) {
-        self.lock_acquisitions.fetch_add(1, Ordering::Relaxed);
+    fn since_epoch_ns(&self, now: Instant) -> u64 {
+        duration_to_u64_ns(now.saturating_duration_since(self.epoch)).max(1)
+    }
+
+    fn record_lock_acquire(&self, wait_ns: u64, contended: bool) -> u64 {
+        let seq = self.lock_acquisitions.fetch_add(1, Ordering::Relaxed);
         if contended {
             self.lock_contentions.fetch_add(1, Ordering::Relaxed);
             self.lock_wait_total_ns.fetch_add(wait_ns, Ordering::Relaxed);
             self.lock_wait_max_ns.fetch_max(wait_ns, Ordering::Relaxed);
         }
+        seq
     }
 
-    fn record_lock_hold(&self, hold_ns: u64) {
-        self.lock_hold_total_ns.fetch_add(hold_ns, Ordering::Relaxed);
+    fn record_lock_hold_weighted(&self, hold_ns: u64, weight: u64) {
+        self.lock_hold_total_ns
+            .fetch_add(hold_ns.saturating_mul(weight), Ordering::Relaxed);
         self.lock_hold_max_ns.fetch_max(hold_ns, Ordering::Relaxed);
     }
 
@@ -202,13 +240,18 @@ impl SchedulerMetricsInner {
     }
 }
 
+enum HoldTiming {
+    Unsampled,
+    Sampled { acquired_at: Instant, weight: u64 },
+}
+
 /// RAII guard for [`Os::lock_kernel`] that records lock wait and hold durations into the owning
 /// [`Os`]'s [`SchedulerMetrics`] (`docs/arch.md` §4.4; `docs/arch-plan.md` M2-11).
 ///
 /// Wraps `MutexGuard<'a, KernelState>` (`!Send`), preserving Invariant I5 across async boundaries.
 pub struct KernelLockGuard<'a> {
     guard: MutexGuard<'a, KernelState>,
-    acquired_at: Instant,
+    timing: HoldTiming,
     metrics: &'a SchedulerMetricsInner,
     fault: &'a FaultLatch,
 }
@@ -229,8 +272,27 @@ impl DerefMut for KernelLockGuard<'_> {
 
 impl Drop for KernelLockGuard<'_> {
     fn drop(&mut self) {
-        let held_ns = duration_to_u64_ns(self.acquired_at.elapsed());
-        self.metrics.record_lock_hold(held_ns);
+        match self.timing {
+            HoldTiming::Sampled { acquired_at, weight } => {
+                self.metrics.lock_clock_reads.fetch_add(1, Ordering::Relaxed);
+                let held_ns = duration_to_u64_ns(acquired_at.elapsed());
+                self.metrics.record_lock_hold_weighted(held_ns, weight);
+                if self.metrics.contended_since_ns.load(Ordering::Relaxed) != 0 {
+                    self.metrics.contended_since_ns.store(0, Ordering::Relaxed);
+                }
+            }
+            HoldTiming::Unsampled => {
+                if self.metrics.contended_since_ns.load(Ordering::Relaxed) != 0 {
+                    let waited_from = self.metrics.contended_since_ns.swap(0, Ordering::Relaxed);
+                    if waited_from != 0 {
+                        self.metrics.lock_clock_reads.fetch_add(1, Ordering::Relaxed);
+                        let now_ns = self.metrics.since_epoch_ns(Instant::now());
+                        let held_ns = now_ns.saturating_sub(waited_from);
+                        self.metrics.record_lock_hold_weighted(held_ns, 1);
+                    }
+                }
+            }
+        }
         // A panic is unwinding through the lock, which poisons it: no task of the OS can go
         // on. The OS ends now, without waiting for one of them to find the poison, and also
         // when the panic is on a thread that is none of its tasks (`docs/arch.md` §13.3).
@@ -247,28 +309,69 @@ pub(crate) fn acquire_kernel_lock<'a>(
     metrics: &'a SchedulerMetricsInner,
     fault: &'a FaultLatch,
 ) -> Result<KernelLockGuard<'a>, KernelBug> {
-    let (guard, acquired_at, wait_ns, contended) = match mutex.try_lock() {
-        Ok(guard) => (guard, Instant::now(), 0, false),
+    match mutex.try_lock() {
+        Ok(guard) => {
+            let seq = metrics.record_lock_acquire(0, false);
+            if metrics.contended_since_ns.load(Ordering::Relaxed) != 0 {
+                metrics.contended_since_ns.store(0, Ordering::Relaxed);
+            }
+            let sample_weight = if seq & HOLD_SAMPLE_MASK == 0 {
+                Some(if seq == 0 { 1 } else { HOLD_SAMPLE_STRIDE })
+            } else if seq < HOLD_SAMPLE_STRIDE
+                && metrics.lock_hold_total_ns.load(Ordering::Relaxed) == 0
+            {
+                Some(1)
+            } else {
+                None
+            };
+            let timing = match sample_weight {
+                Some(weight) => {
+                    metrics.lock_clock_reads.fetch_add(1, Ordering::Relaxed);
+                    HoldTiming::Sampled {
+                        acquired_at: Instant::now(),
+                        weight,
+                    }
+                }
+                None => HoldTiming::Unsampled,
+            };
+            Ok(KernelLockGuard {
+                guard,
+                timing,
+                metrics,
+                fault,
+            })
+        }
         Err(TryLockError::WouldBlock) => {
+            metrics.lock_clock_reads.fetch_add(2, Ordering::Relaxed);
             let wait_start = Instant::now();
+            let wait_mark = metrics.since_epoch_ns(wait_start);
+            let _ = metrics.contended_since_ns.compare_exchange(
+                0,
+                wait_mark,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
             let guard = mutex
                 .lock()
                 .map_err(|_| KernelBug::Invariant("OS kernel lock poisoned"))?;
             let acquired_at = Instant::now();
             let wait_ns = duration_to_u64_ns(acquired_at.saturating_duration_since(wait_start));
-            (guard, acquired_at, wait_ns, true)
+            let _ = metrics.record_lock_acquire(wait_ns, true);
+            if metrics.contended_since_ns.load(Ordering::Relaxed) != 0 {
+                metrics.contended_since_ns.store(0, Ordering::Relaxed);
+            }
+            Ok(KernelLockGuard {
+                guard,
+                timing: HoldTiming::Sampled {
+                    acquired_at,
+                    weight: 1,
+                },
+                metrics,
+                fault,
+            })
         }
-        Err(TryLockError::Poisoned(_)) => {
-            return Err(KernelBug::Invariant("OS kernel lock poisoned"));
-        }
-    };
-    metrics.record_lock_acquire(wait_ns, contended);
-    Ok(KernelLockGuard {
-        guard,
-        acquired_at,
-        metrics,
-        fault,
-    })
+        Err(TryLockError::Poisoned(_)) => Err(KernelBug::Invariant("OS kernel lock poisoned")),
+    }
 }
 
 /// RAII guard tracking an idle vCPU currently parked in [`crate::run_queue::OsRunQueue::next`].
@@ -357,53 +460,16 @@ impl Os {
 }
 
 #[cfg(test)]
-#[allow(clippy::panic)]
-mod tests {
-    use super::*;
+impl SchedulerMetricsInner {
+    fn record_lock_hold(&self, hold_ns: u64) {
+        self.record_lock_hold_weighted(hold_ns, 1);
+    }
 
-    #[test]
-    fn metrics_record_lock_hold_wait_switches_and_averages() {
-        let m = SchedulerMetricsInner::default();
-        let empty = m.snapshot(0, 0, 0, 0, 0);
-        assert_eq!(empty.avg_kernel_lock_hold(), Duration::ZERO);
-        assert_eq!(empty.avg_kernel_lock_wait(), Duration::ZERO);
-        assert_eq!(empty.avg_contended_lock_wait(), Duration::ZERO);
-
-        m.record_lock_acquire(0, false);
-        m.record_lock_hold(1_000);
-        m.record_lock_acquire(5_000, true);
-        m.record_lock_hold(3_000);
-
-        m.record_context_switch(None, 1, 1);
-        m.record_context_switch(Some((1, 1)), 1, 1);
-        m.record_context_switch(Some((1, 1)), 1, 2);
-        m.record_context_switch(Some((1, 2)), 2, 3);
-
-        {
-            let _parked = ParkedVcpuGuard::enter(&m);
-            assert_eq!(m.parked_vcpus(), 1);
-        }
-        assert_eq!(m.parked_vcpus(), 0);
-
-        let snap = m.snapshot(2, 4, 1, 3, 2);
-        assert_eq!(snap.kernel_lock_acquisitions, 2);
-        assert_eq!(snap.kernel_lock_contentions, 1);
-        assert_eq!(snap.kernel_lock_wait_total, Duration::from_nanos(5_000));
-        assert_eq!(snap.kernel_lock_wait_max, Duration::from_nanos(5_000));
-        assert_eq!(snap.kernel_lock_hold_total, Duration::from_nanos(4_000));
-        assert_eq!(snap.kernel_lock_hold_max, Duration::from_nanos(3_000));
-        assert_eq!(snap.avg_kernel_lock_hold(), Duration::from_nanos(2_000));
-        assert_eq!(snap.avg_kernel_lock_wait(), Duration::from_nanos(2_500));
-        assert_eq!(snap.avg_contended_lock_wait(), Duration::from_nanos(5_000));
-        assert_eq!(snap.run_queue_len, 2);
-        assert_eq!(snap.run_queue_max_len, 4);
-        assert_eq!(snap.running_vms, 1);
-        assert_eq!(snap.parked_vms, 3);
-        assert_eq!(snap.context_switches, 4);
-        assert_eq!(snap.thread_switches, 2);
-        assert_eq!(snap.process_switches, 1);
-        assert_eq!(snap.vcpu_parks, 1);
-        assert_eq!(snap.parked_vcpus, 0);
-        assert_eq!(snap.active_vcpus, 2);
+    fn lock_clock_reads(&self) -> u64 {
+        self.lock_clock_reads.load(Ordering::Relaxed)
     }
 }
+
+#[cfg(test)]
+#[path = "metrics_tests.rs"]
+mod tests;

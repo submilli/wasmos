@@ -329,3 +329,52 @@ fn syscall_fast_clock_mutations_are_refused() {
     bad_vmctx.words[load_vmctx] = nop;
     assert_eq!(verify_thunk(&bad_vmctx, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Register));
 }
+
+#[test]
+fn syscall_thunk_emits_no_fpcr_writes_and_refuses_host_fpcr_switch() {
+    use wasmos_aarch64::decode::sysreg::SysReg;
+
+    let regs_with_base = Regs::assign_with_base(&std::array::from_fn(|reg| 1000 - reg as u64), Some(28));
+    for r in [regs(), regs_with_base, Regs::linked()] {
+        for (imported, dir) in [(false, None), (false, Some(false)), (true, Some(true))] {
+            let layout = vm(imported, dir);
+            let blob = thunk::helper(&r, &layout, HOST, Helper::Syscall).unwrap_or_else(|| panic!("syscall helper"));
+            let fpcr_writes = blob
+                .words
+                .iter()
+                .filter(|&&w| {
+                    let i = decode_word(w);
+                    i.op == Op::Msr && i.imm == SysReg::FPCR
+                })
+                .count();
+            assert_eq!(fpcr_writes, 0, "Helper::Syscall thunk must not write FPCR ({imported}, {dir:?})");
+        }
+    }
+
+    // Mutating `Helper::Syscall` to restore host `FPCR` before calling `Callee::Compiled(Syscall)` is refused.
+    let r = regs();
+    let own = owned(&r);
+    let layout = vm(true, Some(true));
+    let tvm = thunk_vm(&layout);
+    let mut switched = thunk::helper(&r, &layout, HOST, Helper::Syscall).unwrap_or_else(|| panic!("syscall helper"));
+    let sys_word = switched
+        .calls
+        .iter()
+        .find_map(|&(off, c)| (c == Callee::Compiled(Helper::Syscall)).then_some((off / 4) as usize))
+        .unwrap_or_else(|| panic!("no compiled syscall call"));
+    // Replace two adjacent stores to register-file globals before the call with `ldur t0, [x29, HOST_FPCR]; msr fpcr, t0`.
+    let pair = (0..sys_word.saturating_sub(1))
+        .rev()
+        .find(|&i| {
+            let a = decode_word(switched.words[i]);
+            let b = decode_word(switched.words[i + 1]);
+            a.op == Op::Str && a.rn == 30 && b.op == Op::Str && b.rn == 30
+        })
+        .unwrap_or_else(|| panic!("no global store pair before syscall"));
+    switched.words[pair] = asm::ldur(own.t0, 29, crate::native::slot::offset(crate::native::slot::HOST_FPCR));
+    switched.words[pair + 1] = asm::msr(SysReg::FPCR, own.t0);
+    assert_eq!(
+        verify_thunk(&switched, ThunkKind::Helper(Helper::Syscall), own, &tvm, HOST).map_err(|r| r.why),
+        Err(Why::Instruction)
+    );
+}

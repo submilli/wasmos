@@ -358,8 +358,7 @@ pub(crate) fn run_syscall(
         return Err(HostTrap::FaultSignal(SIGILL).into());
     }
 
-    begin_syscall(&mut *lock_caller_kernel(&os)?, tid);
-
+    let mut first = true;
     loop {
         let mem = os
             .process_memory(pid)
@@ -368,6 +367,10 @@ pub(crate) fn run_syscall(
         let outcome = {
             let mut guest_mem = ProcMem::for_caller(caller, mem)?;
             let mut kernel = lock_caller_kernel(&os)?;
+            if first {
+                begin_syscall(&mut kernel, tid);
+                first = false;
+            }
             let mut ctx = SyscallCtx::new(&mut kernel, pid, tid, sp, &mut guest_mem);
             run_handler_step(&mut ctx, |c| handler(c, call_args))
         };

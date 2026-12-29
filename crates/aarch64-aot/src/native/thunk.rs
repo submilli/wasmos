@@ -179,7 +179,9 @@ impl Thunk<'_> {
     /// The thread's registers, from the globals to where the guest's code has them.
     /// Uses `x30`. With `tested = Some((lost_sp, lost_base))`, an out-of-range stack pointer
     /// or [`Home::Base`] register branches there; without, both were tested before.
-    fn load_registers(&mut self, tested: Option<(Label, Label)>) -> Option<()> {
+    /// With `set_fpcr`, sets `FPCR` to `DEFAULT_NAN`; `Helper::Syscall` leaves `FPCR` in
+    /// guest mode across its integer-only kernel call and passes `false`.
+    fn load_registers(&mut self, tested: Option<(Label, Label)>, set_fpcr: bool) -> Option<()> {
         let (t0, mem) = (self.regs.t0, self.regs.mem);
         // What the engine wants the code to stop at may have moved.
         self.slot_load(t0, slot::VMCTX);
@@ -193,8 +195,10 @@ impl Thunk<'_> {
             self.code.emit(asm::ldr(t0, 30, self.global(first, global, 8)?));
             self.slot_store(t0, slot);
         }
-        self.code.emit(asm::movz(t0, DEFAULT_NAN, 1));
-        self.code.emit(asm::msr(SysReg::FPCR, t0));
+        if set_fpcr {
+            self.code.emit(asm::movz(t0, DEFAULT_NAN, 1));
+            self.code.emit(asm::msr(SysReg::FPCR, t0));
+        }
         for reg in 0..32_u8 {
             self.code.emit(asm::ldr_q(reg, 30, self.global(first, Layout::v_global(reg), 16)?));
         }
@@ -242,8 +246,8 @@ impl Thunk<'_> {
 
     /// The other way. Uses `x30` and `t0` (leaving `t1` untouched). With `from_bail`, the
     /// guest stack pointer is taken from `slot::ADDR` and any [`Home::Base`] guest value is
-    /// taken from `t1`.
-    fn store_registers(&mut self, from_bail: bool) -> Option<()> {
+    /// taken from `t1`. With `restore_fpcr`, restores `slot::HOST_FPCR` for the host/engine.
+    fn store_registers(&mut self, from_bail: bool, restore_fpcr: bool) -> Option<()> {
         let t0 = self.regs.t0;
         let first = self.globals()?;
         self.code.emit(asm::mrs(t0, SysReg::NZCV));
@@ -281,9 +285,11 @@ impl Thunk<'_> {
                 }
             }
         }
-        // The host's own code runs next.
-        self.slot_load(t0, slot::HOST_FPCR);
-        self.code.emit(asm::msr(SysReg::FPCR, t0));
+        if restore_fpcr {
+            // The host's own code runs next.
+            self.slot_load(t0, slot::HOST_FPCR);
+            self.code.emit(asm::msr(SysReg::FPCR, t0));
+        }
         Some(())
     }
 
@@ -414,7 +420,7 @@ fn entry(regs: &Regs, vm: &Vm, host: Host, loop_back: bool) -> Option<Blob> {
     thunk.slot_store(other, slot::HOST_FPCR);
     thunk.code_directory()?;
 
-    thunk.load_registers(None)?;
+    thunk.load_registers(None, true)?;
     thunk.slot_load(regs.t0, slot::ARG);
     let again = thunk.code.label();
     thunk.code.bind(again);
@@ -430,7 +436,7 @@ fn entry(regs: &Regs, vm: &Vm, host: Host, loop_back: bool) -> Option<Blob> {
     }
     thunk.code.bind(bail);
     thunk.slot_store(regs.t0, slot::ARG);
-    thunk.store_registers(true)?;
+    thunk.store_registers(true, true)?;
 
     thunk.slot_load(RESULT, slot::ARG);
     thunk.callee_saved(false);
@@ -455,7 +461,8 @@ pub fn helper(regs: &Regs, vm: &Vm, host: Host, helper: Helper) -> Option<Blob> 
     if helper == Helper::Syscall {
         thunk.fast_clock_gettime()?;
     }
-    thunk.store_registers(false)?;
+    let switch_fpcr = helper != Helper::Syscall;
+    thunk.store_registers(false, switch_fpcr)?;
     thunk.slot_load(VMCTX, slot::VMCTX);
     thunk.code.emit(asm::mov_reg(CALLER, VMCTX));
     thunk.slot_load(ARG, slot::ARG);
@@ -470,7 +477,7 @@ pub fn helper(regs: &Regs, vm: &Vm, host: Host, helper: Helper) -> Option<Blob> 
     // own code via `slot::BAIL` with exact guest `sp` in `slot::ADDR`, exact guest `base`
     // in `t1` (if active), and the returned guest PC in `t0`.
     let (lost_sp, lost_base) = (thunk.code.label(), thunk.code.label());
-    thunk.load_registers(Some((lost_sp, lost_base)))?;
+    thunk.load_registers(Some((lost_sp, lost_base)), switch_fpcr)?;
     thunk.slot_load(regs.t0, slot::ARG);
     thunk.code.emit(asm::ldp(asm::Index::Post, 30, regs.t1, asm::SP, 16));
     thunk.code.emit(asm::RET);
