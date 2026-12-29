@@ -63,12 +63,13 @@ impl Clock for CountingClock {
     }
 }
 
-/// Captures `(clock_reads, kernel_lock_acquisitions)` on every 24-byte `getrandom` probe.
+/// Captures `(clock_reads, kernel_lock_acquisitions, context_switches)` on every 24-byte
+/// `getrandom` probe.
 struct ProbeEntropy {
     inner: DeterministicEntropy,
     clock: Arc<CountingClock>,
     os: OsSlot,
-    samples: Mutex<Vec<(u64, u64)>>,
+    samples: Mutex<Vec<(u64, u64, u64)>>,
 }
 
 impl ProbeEntropy {
@@ -81,7 +82,7 @@ impl ProbeEntropy {
         })
     }
 
-    fn samples(&self) -> Vec<(u64, u64)> {
+    fn samples(&self) -> Vec<(u64, u64, u64)> {
         self.samples.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
@@ -91,9 +92,9 @@ impl Entropy for ProbeEntropy {
         if dest.len() == 24 {
             if let Some(os) = self.os.get() {
                 let clocks = self.clock.count();
-                let locks = os.scheduler_metrics().kernel_lock_acquisitions;
+                let m = os.scheduler_metrics();
                 if let Ok(mut s) = self.samples.lock() {
-                    s.push((clocks, locks));
+                    s.push((clocks, m.kernel_lock_acquisitions, m.context_switches));
                 }
             }
         }
@@ -147,21 +148,26 @@ fn wasm64_getpid_takes_one_kernel_lock_and_zero_clock_reads() {
     assert_eq!(out.exit_code, 0);
 
     let samples = probe.samples();
-    let [(clocks_before, locks_before), (clocks_after, locks_after)] = samples.as_slice() else {
+    let [(clocks_before, locks_before, switches_before), (clocks_after, locks_after, switches_after)] =
+        samples.as_slice()
+    else {
         panic!("expected 2 probes, got {samples:?}");
     };
     let clock_delta = clocks_after.saturating_sub(*clocks_before);
     let lock_delta = locks_after.saturating_sub(*locks_before);
+    let slices = switches_after.saturating_sub(*switches_before);
 
-    // Zero `KernelState::clock` reads per `getpid` (allow at most a few for a slice preemption).
+    // Zero `KernelState::clock` reads per `getpid`: only vCPU time-slice boundaries read the clock.
+    let max_slice_clocks = slices.saturating_mul(4).saturating_add(4);
     assert!(
-        clock_delta <= 10,
-        "expected ~0 KernelState::clock reads across {ITERS} getpid calls, got {clock_delta}"
+        clock_delta <= max_slice_clocks,
+        "expected 0 KernelState::clock reads per getpid across {ITERS} calls ({slices} slices), got {clock_delta}"
     );
-    // One kernel lock per `getpid` (+1 for the closing probe), never two.
+    // One kernel lock per `getpid` (+1 for the closing probe + slice boundaries), never two.
+    let max_locks = 1_001_u64.saturating_add(slices.saturating_mul(8)).saturating_add(8);
     assert!(
-        (1_001..=1_050).contains(&lock_delta),
-        "expected ~1001 kernel lock acquisitions across {ITERS} getpid calls, got {lock_delta}"
+        (1_001..=max_locks).contains(&lock_delta),
+        "expected ~1001 kernel lock acquisitions across {ITERS} getpid calls ({slices} slices), got {lock_delta}"
     );
 }
 
@@ -260,18 +266,23 @@ fn aarch64_getpid_takes_one_kernel_lock_and_zero_clock_reads() {
     assert_eq!(out.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
 
     let samples = probe.samples();
-    let [(clocks_before, locks_before), (clocks_after, locks_after)] = samples.as_slice() else {
+    let [(clocks_before, locks_before, switches_before), (clocks_after, locks_after, switches_after)] =
+        samples.as_slice()
+    else {
         panic!("expected 2 probes, got {samples:?}");
     };
     let clock_delta = clocks_after.saturating_sub(*clocks_before);
     let lock_delta = locks_after.saturating_sub(*locks_before);
+    let slices = switches_after.saturating_sub(*switches_before);
+    let max_slice_clocks = slices.saturating_mul(4).saturating_add(4);
     assert!(
-        clock_delta <= 10,
-        "expected ~0 KernelState::clock reads across {ITERS} AArch64 getpid calls, got {clock_delta}"
+        clock_delta <= max_slice_clocks,
+        "expected 0 KernelState::clock reads per AArch64 getpid across {ITERS} calls ({slices} slices), got {clock_delta}"
     );
+    let max_locks = 1_001_u64.saturating_add(slices.saturating_mul(8)).saturating_add(8);
     assert!(
-        (1_001..=1_050).contains(&lock_delta),
-        "expected ~1001 kernel lock acquisitions across {ITERS} AArch64 getpid calls, got {lock_delta}"
+        (1_001..=max_locks).contains(&lock_delta),
+        "expected ~1001 kernel lock acquisitions across {ITERS} AArch64 getpid calls ({slices} slices), got {lock_delta}"
     );
 }
 
