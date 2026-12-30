@@ -80,7 +80,7 @@ impl Layout {
                 return_addr: 0,
                 return_addr_global: None,
             },
-            threads: ThreadLayout { thread_clone: None, mmap: None, munmap: None, madvise: None, clone_func: 0 },
+            threads: ThreadLayout { thread_clone: None, mmap: None, clone_func: 0 },
             exec_func: 0,
             resume_import: 0,
             generated_import: 0,

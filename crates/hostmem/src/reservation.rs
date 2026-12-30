@@ -396,9 +396,15 @@ impl Reservation {
         pages: Range<usize>,
         op: &'static str,
     ) -> Result<(), HostMemError> {
-        let was_committed = self.backing.count(pages.clone(), |e| e & PERM_COMMITTED != 0);
-        let was_shared = self.backing.count(pages.clone(), |e| e & PERM_SHARED != 0);
-        self.backing.update(pages.clone(), |e| e & !ACCESS_BITS);
+        let (was_committed, was_shared) = self.backing.count_and_clear(
+            pages.clone(),
+            PERM_COMMITTED,
+            PERM_SHARED,
+            ACCESS_BITS,
+        );
+        if was_committed == 0 && was_shared == 0 {
+            return Ok(());
+        }
         self.backing
             .decommit(self.layout.mapping_offset(offset), len)
             .map_err(host_err(op))?;
@@ -411,6 +417,22 @@ impl Reservation {
             self.committed_pages.fetch_sub(was_committed, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Calls `f(offset, len, state)` for each maximal contiguous run of pages in
+    /// `[offset, offset + len)` that share one [`PageState`].
+    pub fn for_each_run<E>(
+        &self,
+        offset: usize,
+        len: usize,
+        mut f: impl FnMut(usize, usize, PageState) -> Result<(), E>,
+    ) -> Result<Result<(), E>, HostMemError> {
+        let pages = self.layout.page_range(offset, len)?;
+        Ok(self.backing.for_each_run(pages, |start, end, state| {
+            let run_off = self.layout.offset_of(start);
+            let run_len = self.layout.offset_of(end.saturating_sub(start));
+            f(run_off, run_len, state)
+        }))
     }
 
     /// The state the permission table records for the page containing `offset`.

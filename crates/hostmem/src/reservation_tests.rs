@@ -488,6 +488,36 @@ fn writers_on_separate_ranges_do_not_disturb_each_other() {
 }
 
 #[test]
+fn large_range_decommit_and_for_each_run_agree_with_host() {
+    const PAGES: usize = 34; // 1 guard + 32-page (2 MiB) stack + 1 trailing guard
+    let r = reserve_with_guards(PAGES, PAGE, PAGE);
+    ok(r.commit(PAGE, 32 * PAGE, Access::ReadWrite));
+    assert_eq!(r.committed_bytes(), 32 * PAGE);
+    assert!(poke(at(&r, (PAGE + 17) as isize), 0xA1));
+    assert!(poke(at(&r, (33 * PAGE - 64) as isize), 0xB2));
+    let mut runs = Vec::new();
+    ok(r.for_each_run::<()>(0, PAGES * PAGE, |off, len, st| {
+        runs.push((off, len, st));
+        Ok(())
+    })
+    .and_then(|inner| inner.map_err(|()| HostMemError::InvalidSpec("unreachable"))));
+    assert_eq!(
+        runs,
+        vec![
+            (0, PAGE, PageState::Reserved),
+            (PAGE, 32 * PAGE, PageState::Committed(Access::ReadWrite)),
+            (33 * PAGE, PAGE, PageState::Reserved),
+        ]
+    );
+    ok(r.decommit(PAGE, 32 * PAGE));
+    assert_eq!(r.committed_bytes(), 0);
+    assert_table_matches_host(&r);
+    ok(r.commit(PAGE, 32 * PAGE, Access::Read));
+    assert_eq!(peek(at(&r, (PAGE + 17) as isize)), Some(0));
+    assert_eq!(peek(at(&r, (33 * PAGE - 64) as isize)), Some(0));
+}
+
+#[test]
 fn reservation_is_send_and_sync_and_debug_names_its_geometry() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Reservation>();

@@ -134,9 +134,9 @@ fn every_module_makes_and_starts_threads_itself() {
     for name in FIXTURES {
         let shape = shape(&envelope(name));
         let linux: BTreeSet<&str> = shape.imports.iter().map(|(_, import)| import.as_str()).collect();
-        // The call that makes a thread, and the page its registers travel in. A program that
-        // never names `clone` can still issue it through `syscall()`.
-        for import in ["SYS_thread_clone", "SYS_mmap", "SYS_munmap"] {
+        // The call that makes a thread, and `mmap` for the SIMD slow-path state page. A program
+        // that never names `clone` can still issue it through `syscall()`.
+        for import in ["SYS_thread_clone", "SYS_mmap"] {
             assert!(linux.contains(import), "{name}: no {import} in {linux:?}");
         }
         assert!(shape.exports.contains(EXPORT_THREAD_START), "{name}");

@@ -30,8 +30,6 @@ pub(super) struct SyscallImports {
     pub(super) sigfault: Option<u32>,
     pub(super) rt_sigreturn: Option<SyscallImport>,
     pub(super) mmap: Option<SyscallImport>,
-    pub(super) munmap: Option<SyscallImport>,
-    pub(super) madvise: Option<SyscallImport>,
     pub(super) thread_clone: Option<u32>,
 }
 
@@ -43,14 +41,12 @@ pub(super) fn syscall_imports(program: &Program) -> SyscallImports {
     let sites = program.syscall_sites();
     // Function indices follow the syscall numbers, so the same program always gets the same
     // module. `_start` needs `mprotect` whatever the program calls, signal delivery its two
-    // calls, a new thread a page for its registers, and the counter registers the clock.
+    // calls, the SIMD slow path `mmap` for its state page, and the counter registers the clock.
     let always = [
         syscalls::nr::CLOCK_GETTIME,
         syscalls::nr::MPROTECT,
         syscalls::nr::RT_SIGRETURN,
         syscalls::nr::MMAP,
-        syscalls::nr::MUNMAP,
-        syscalls::nr::MADVISE,
     ];
     let mut numbers: Vec<u32> = sites.values().flatten().copied().chain(always).collect();
     numbers.sort_unstable();
@@ -90,8 +86,6 @@ pub(super) fn syscall_imports(program: &Program) -> SyscallImports {
         sigfault,
         rt_sigreturn: imports.get(&syscalls::nr::RT_SIGRETURN).copied(),
         mmap: imports.get(&syscalls::nr::MMAP).copied(),
-        munmap: imports.get(&syscalls::nr::MUNMAP).copied(),
-        madvise: imports.get(&syscalls::nr::MADVISE).copied(),
         thread_clone,
     }
 }

@@ -197,3 +197,61 @@ fn map_shared_checks_both_mapping_and_object_ranges() {
     }
     assert!(m.map_shared(0, 0, &shm, 2 * page, Access::ReadWrite).is_ok());
 }
+
+#[test]
+fn large_range_commit_protect_and_decommit_cover_both_halves_across_split() {
+    let page = host_page_size();
+    let len = 2 << 20; // 2 MiB: crosses macOS split-decommit/commit threshold (1 MiB).
+    let tail = 65_536_usize.max(page);
+    let m = Mapping::reserve(len + 2 * page).unwrap_or_else(|e| panic!("reserve: {e}"));
+    let base = page;
+    let probes = [0, page, len / 2, len - tail - page, len - tail, len - page];
+
+    // Commit ReadWrite, write across both halves, protect down and back up, then decommit.
+    m.commit(base, len, Access::ReadWrite).unwrap_or_else(|e| panic!("commit rw: {e}"));
+    for (idx, &off) in probes.iter().enumerate() {
+        let p = m.ptr_at(base + off);
+        assert_eq!(peek(p), Some(0), "fresh byte at {off:#x}");
+        assert!(poke(p, 0x30 + idx as u8), "write at {off:#x}");
+    }
+    m.protect(base, len, Access::Read).unwrap_or_else(|e| panic!("protect r: {e}"));
+    for (idx, &off) in probes.iter().enumerate() {
+        let p = m.ptr_at(base + off);
+        assert_eq!(peek(p), Some(0x30 + idx as u8), "preserved across RO at {off:#x}");
+        assert!(!poke(p, 0xFF), "RO refuses write at {off:#x}");
+    }
+    m.protect(base, len, Access::None).unwrap_or_else(|e| panic!("protect none: {e}"));
+    for &off in &probes {
+        assert_eq!(host_access(m.ptr_at(base + off)), Access::None);
+    }
+    m.protect(base, len, Access::ReadWrite).unwrap_or_else(|e| panic!("protect rw: {e}"));
+    for (idx, &off) in probes.iter().enumerate() {
+        assert_eq!(peek(m.ptr_at(base + off)), Some(0x30 + idx as u8), "survived NONE at {off:#x}");
+    }
+
+    m.decommit(base, len).unwrap_or_else(|e| panic!("decommit: {e}"));
+    assert_eq!(host_access(m.ptr_at(0)), Access::None);
+    assert_eq!(host_access(m.ptr_at(base + len)), Access::None);
+    for &off in &probes {
+        assert_eq!(host_access(m.ptr_at(base + off)), Access::None, "decommitted at {off:#x}");
+    }
+
+    // Commit Read, verify zeroed, then upgrade to ReadWrite across both halves (checks max_prot).
+    m.commit(base, len, Access::Read).unwrap_or_else(|e| panic!("commit r: {e}"));
+    for &off in &probes {
+        let p = m.ptr_at(base + off);
+        assert_eq!(host_access(p), Access::Read, "RO after commit at {off:#x}");
+        assert_eq!(peek(p), Some(0), "zeroed after decommit at {off:#x}");
+    }
+    m.protect(base, len, Access::ReadWrite).unwrap_or_else(|e| panic!("upgrade rw: {e}"));
+    for &off in &probes {
+        assert!(poke(m.ptr_at(base + off), 0x77), "upgraded RW writable at {off:#x}");
+    }
+    // Top-only touch followed by decommit (downward-growing thread stack pattern).
+    m.decommit(base, len).unwrap_or_else(|e| panic!("decommit2: {e}"));
+    m.commit(base, len, Access::ReadWrite).unwrap_or_else(|e| panic!("commit3: {e}"));
+    assert!(poke(m.ptr_at(base + len - 64), 0x99));
+    m.decommit(base, len).unwrap_or_else(|e| panic!("decommit3: {e}"));
+    m.commit(base, len, Access::Read).unwrap_or_else(|e| panic!("commit4: {e}"));
+    assert_eq!(peek(m.ptr_at(base + len - 64)), Some(0));
+}

@@ -57,56 +57,42 @@ fn for_each_run(
     pages: &Reservation,
     start: usize,
     len: usize,
-    mut f: impl FnMut(usize, usize, PageState) -> Result<(), Errno>,
+    f: impl FnMut(usize, usize, PageState) -> Result<(), Errno>,
 ) -> Result<(), Errno> {
-    let page = pages.page_size();
-    let end = start.checked_add(len).ok_or(Errno::Efault)?;
-    let mut run_start = start;
-    let mut run_state: Option<PageState> = None;
-    let mut cur = start;
-    while cur < end {
-        let state = pages.page_state(cur).map_err(|e| errno_of(&e))?;
-        match run_state {
-            Some(prev) if prev == state => {}
-            Some(prev) => {
-                f(run_start, cur.saturating_sub(run_start), prev)?;
-                run_start = cur;
-                run_state = Some(state);
-            }
-            None => run_state = Some(state),
-        }
-        cur = cur.saturating_add(page);
-    }
-    match run_state {
-        Some(state) => f(run_start, end.saturating_sub(run_start), state),
-        None => Ok(()),
-    }
+    pages.for_each_run(start, len, f).map_err(|e| errno_of(&e))?
 }
 
 /// Gives every page of the range `access`, keeping what committed pages hold. A page that holds
-/// nothing is committed (zero-filled) if it gets access and left alone if it gets none.
-fn set_access(pages: &Reservation, start: usize, len: usize, access: Access) -> Result<(), Errno> {
+/// nothing is committed (zero-filled) if it gets access and left alone if it gets none. Returns
+/// whether any page in the range was already backed before this call.
+fn set_access(pages: &Reservation, start: usize, len: usize, access: Access) -> Result<bool, Errno> {
     let eff_len = if access == Access::None {
         let hw = pages.committed_high_water();
         let end = start.checked_add(len).ok_or(Errno::Efault)?.min(hw);
         if end <= start {
-            return Ok(());
+            return Ok(false);
         }
         end.saturating_sub(start)
     } else {
         len
     };
+    let mut had_existing = false;
     for_each_run(pages, start, eff_len, |offset, run, state| {
         let res = match state {
             PageState::Reserved if access == Access::None => Ok(()),
             PageState::Reserved => pages.commit(offset, run, access),
             PageState::Committed(current) | PageState::Shared(current) if current == access => {
+                had_existing = true;
                 Ok(())
             }
-            PageState::Committed(_) | PageState::Shared(_) => pages.protect(offset, run, access),
+            PageState::Committed(_) | PageState::Shared(_) => {
+                had_existing = true;
+                pages.protect(offset, run, access)
+            }
         };
         res.map_err(|e| errno_of(&e))
-    })
+    })?;
+    Ok(had_existing)
 }
 
 /// Records whether the guest may execute the pages of the range. Only committed readable pages
@@ -347,11 +333,14 @@ impl GuestMem for ProcMem<'_> {
         self.store.data_mut().code_mut().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, pages_len) = page_range(pages, addr, len, self.mem_len())?;
-        set_access(pages, start, pages_len, access_of(perm))?;
-        set_exec(pages, start, pages_len, perm.exec && perm.read)?;
+        let had_existing = set_access(pages, start, pages_len, access_of(perm))?;
+        let want_exec = perm.exec && perm.read;
+        if want_exec || had_existing {
+            set_exec(pages, start, pages_len, want_exec)?;
+        }
         // In a translated AArch64 process, a jump to these pages now runs what they hold
         // (`docs/arch.md` §8.16).
-        if perm.exec && perm.read {
+        if want_exec {
             crate::elf_dyn::cover(&mut self.store, addr, len);
         }
         Ok(())
@@ -509,9 +498,9 @@ impl<'a> GuestView<'a> {
             return Ok(f(self));
         }
         let (start, len) = page_range(self.pages, addr, len, self.len())?;
-        set_access(self.pages, start, len, Access::Read)?;
+        let _ = set_access(self.pages, start, len, Access::Read)?;
         let out = f(self);
-        set_access(self.pages, start, len, Access::None)?;
+        let _ = set_access(self.pages, start, len, Access::None)?;
         Ok(out)
     }
 }

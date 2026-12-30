@@ -14,6 +14,10 @@ fn backing(table_len: usize) -> Backing {
     Backing::new(4 * page, table_len, page).unwrap_or_else(|e| panic!("backing: {e}"))
 }
 
+fn count(b: &Backing, pages: Range<usize>, pred: impl Fn(u8) -> bool) -> usize {
+    b.slice(pages).iter().filter(|e| pred(e.load(Ordering::Relaxed))).count()
+}
+
 #[test]
 fn new_rejects_a_table_that_does_not_fit() {
     let page = host_page_size();
@@ -36,16 +40,16 @@ fn only_the_table_is_accessible_and_it_starts_zeroed() {
     assert_eq!(b.entry(8), None);
     assert_eq!(b.entry(usize::MAX), None);
     assert_eq!(b.find(0..8, |e| e != 0), None);
-    assert_eq!(b.count(0..8, |e| e == 0), 8);
+    assert_eq!(count(&b, 0..8, |e| e == 0), 8);
 }
 
 #[test]
 fn table_ranges_past_the_end_select_nothing() {
     let b = backing(8);
-    assert_eq!(b.count(4..9, |_| true), 0);
+    assert_eq!(count(&b, 4..9, |_| true), 0);
     assert_eq!(b.find(8..9, |_| true), None);
     b.update(6..10, |_| 0xFF);
-    assert_eq!(b.count(0..8, |e| e == 0), 8);
+    assert_eq!(count(&b, 0..8, |e| e == 0), 8);
 }
 
 #[test]
@@ -58,7 +62,10 @@ fn update_find_and_count_address_exactly_the_given_pages() {
     assert_eq!(b.entry(5), Some(0));
     assert_eq!(b.find(0..8, |e| e != 0), Some(2));
     assert_eq!(b.find(3..8, |e| e == 0), Some(5));
-    assert_eq!(b.count(0..8, |e| e == 0x81), 3);
+    assert_eq!(count(&b, 0..8, |e| e == 0x81), 3);
+    assert_eq!(b.count_and_clear(2..5, 0x80, 0x40, 0x01), (3, 0));
+    assert_eq!(count(&b, 2..5, |e| e == 0x80), 3);
+    b.update(2..5, |e| e | 0x01);
     b.update(3..4, |e| e & 0x80);
     assert_eq!(b.entry(3), Some(0x80));
     b.update(4..4, |_| 0xFF);
@@ -98,7 +105,7 @@ fn host_and_copy_operations_never_reach_the_table_or_leave_the_mapping() {
     }
     assert_eq!(host_access(b.ptr_at(0)), Access::ReadWrite);
     assert_eq!(host_access(b.ptr_at(page)), Access::ReadWrite);
-    assert_eq!(b.count(0..8, |e| e == 0x83), 8);
+    assert_eq!(count(&b, 0..8, |e| e == 0x83), 8);
 
     // Out-of-bounds and misaligned accesses above the table are refused too.
     let end = 4 * page;

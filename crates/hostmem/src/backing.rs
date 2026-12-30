@@ -137,20 +137,72 @@ impl Backing {
             .map(|i| start.saturating_add(i))
     }
 
-    /// Number of pages in `pages` whose entry satisfies `pred`.
-    pub(crate) fn count(&self, pages: Range<usize>, pred: impl Fn(u8) -> bool) -> usize {
-        self.slice(pages)
-            .iter()
-            .filter(|e| pred(e.load(Ordering::Relaxed)))
-            .count()
+    /// Calls `f(start_page, end_page, state)` for each maximal contiguous run of pages in `pages`
+    /// that decode to the same [`crate::access::PageState`].
+    pub(crate) fn for_each_run<E>(
+        &self,
+        pages: Range<usize>,
+        mut f: impl FnMut(usize, usize, crate::access::PageState) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let base = pages.start;
+        let slice = self.slice(pages);
+        let mut run_start = 0_usize;
+        let mut run_state: Option<crate::access::PageState> = None;
+        for (idx, cell) in slice.iter().enumerate() {
+            let state = crate::access::PageState::from_entry(cell.load(Ordering::Relaxed));
+            match run_state {
+                Some(prev) if prev == state => {}
+                Some(prev) => {
+                    f(base.saturating_add(run_start), base.saturating_add(idx), prev)?;
+                    run_start = idx;
+                    run_state = Some(state);
+                }
+                None => run_state = Some(state),
+            }
+        }
+        if let Some(state) = run_state {
+            f(base.saturating_add(run_start), base.saturating_add(slice.len()), state)?;
+        }
+        Ok(())
     }
 
     /// Replaces the entry of every page in `pages` with `f(entry)`. Callers hold the
     /// reservation's writer lock, so the load and store do not race another writer.
     pub(crate) fn update(&self, pages: Range<usize>, f: impl Fn(u8) -> u8) {
         for e in self.slice(pages) {
-            e.store(f(e.load(Ordering::Relaxed)), Ordering::Relaxed);
+            let old = e.load(Ordering::Relaxed);
+            let new = f(old);
+            if new != old {
+                e.store(new, Ordering::Relaxed);
+            }
         }
+    }
+
+    /// Counts entries matching `bit_a` and `bit_b` while clearing `clear_mask` in a single pass.
+    /// Callers hold the reservation's writer lock.
+    pub(crate) fn count_and_clear(
+        &self,
+        pages: Range<usize>,
+        bit_a: u8,
+        bit_b: u8,
+        clear_mask: u8,
+    ) -> (usize, usize) {
+        let mut count_a = 0_usize;
+        let mut count_b = 0_usize;
+        for e in self.slice(pages) {
+            let old = e.load(Ordering::Relaxed);
+            if old & bit_a != 0 {
+                count_a = count_a.saturating_add(1);
+            }
+            if old & bit_b != 0 {
+                count_b = count_b.saturating_add(1);
+            }
+            let new = old & !clear_mask;
+            if new != old {
+                e.store(new, Ordering::Relaxed);
+            }
+        }
+        (count_a, count_b)
     }
 
     /// Has faults on this mapping's pages of host files repaired (`sys::fault`); the pages the

@@ -97,8 +97,49 @@ pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
 /// # Safety
 ///
 /// `[ptr, ptr + len)` must be a host-page-aligned range inside a live region returned by
+/// [`reserve`], and no host code may be reading or writing it.
+unsafe fn map_anon_fixed(ptr: NonNull<u8>, len: usize, access: Access) -> io::Result<()> {
+    let addr = ptr.as_ptr().cast::<libc::c_void>();
+    // SAFETY: the caller guarantees the range lies inside a mapping this crate owns, so
+    // `MAP_FIXED` replaces only this crate's own pages.
+    let got = unsafe {
+        libc::mmap(addr, len, prot(access), RESERVE_FLAGS | libc::MAP_FIXED, -1, 0)
+    };
+    if got == libc::MAP_FAILED {
+        Err(io::Error::last_os_error())
+    } else if got == addr {
+        Ok(())
+    } else {
+        Err(io::Error::other("mmap(MAP_FIXED) returned a different address"))
+    }
+}
+
+/// # Safety
+///
+/// `[ptr, ptr + len)` must be a host-page-aligned range inside a live region returned by
 /// [`reserve`], and its pages must not be committed.
 pub(super) unsafe fn commit(ptr: NonNull<u8>, len: usize, access: Access) -> io::Result<()> {
+    // On macOS, `mprotect(RW)` across a multi-megabyte range inside a populated 32 MiB L2 page
+    // table walks every PTE in `pmap_protect` (~3 us for an 8 MiB stack), whereas
+    // `mmap(MAP_FIXED, prot)` enters fresh anonymous pages without scanning PTEs (~0.35 us).
+    // Splitting the top 64 KiB into its own VM entry also keeps downward-growing thread stacks
+    // from attaching a VM object to the untouched lower megabytes, cutting subsequent `decommit`
+    // from ~5.8 us to ~2.5 us.
+    #[cfg(target_os = "macos")]
+    {
+        const SPLIT_THRESHOLD: usize = 1 << 20;
+        const SPLIT_TAIL: usize = 65_536;
+        let tail = SPLIT_TAIL.max(page_size());
+        if len >= SPLIT_THRESHOLD && len > tail {
+            let head_len = len.saturating_sub(tail);
+            // SAFETY: `head_len < len` and `[ptr, ptr + len)` lies inside one owned reservation.
+            let tail_ptr = unsafe { ptr.add(head_len) };
+            // SAFETY: `[ptr, ptr + head_len)` is a host-page-aligned sub-range of the input.
+            unsafe { map_anon_fixed(ptr, head_len, access)? };
+            // SAFETY: `[tail_ptr, tail_ptr + tail)` is the remaining host-page-aligned sub-range.
+            return unsafe { map_anon_fixed(tail_ptr, tail, access) };
+        }
+    }
     // SAFETY: forwarded from the caller. Uncommitted pages are untouched anonymous pages, so
     // granting access is all it takes to commit them.
     unsafe { protect(ptr, len, access) }
@@ -124,19 +165,25 @@ pub(super) unsafe fn protect(ptr: NonNull<u8>, len: usize, access: Access) -> io
 /// `[ptr, ptr + len)` must be a host-page-aligned range inside a live region returned by
 /// [`reserve`], and no host code may be reading or writing it.
 pub(super) unsafe fn decommit(ptr: NonNull<u8>, len: usize) -> io::Result<()> {
-    let addr = ptr.as_ptr().cast::<libc::c_void>();
-    // SAFETY: the caller guarantees the range lies inside a mapping this crate owns, so
-    // `MAP_FIXED` replaces only this crate's own pages.
-    let got = unsafe {
-        libc::mmap(addr, len, libc::PROT_NONE, RESERVE_FLAGS | libc::MAP_FIXED, -1, 0)
-    };
-    if got == libc::MAP_FAILED {
-        Err(io::Error::last_os_error())
-    } else if got == addr {
-        Ok(())
-    } else {
-        Err(io::Error::other("mmap(MAP_FIXED) returned a different address"))
+    // Paired with the macOS split in `commit`: replacing the top 64 KiB first removes the
+    // resident pages of a downward-growing stack before replacing the untouched lower range.
+    #[cfg(target_os = "macos")]
+    {
+        const SPLIT_THRESHOLD: usize = 1 << 20;
+        const SPLIT_TAIL: usize = 65_536;
+        let tail = SPLIT_TAIL.max(page_size());
+        if len >= SPLIT_THRESHOLD && len > tail {
+            let head_len = len.saturating_sub(tail);
+            // SAFETY: `head_len < len` and `[ptr, ptr + len)` lies inside one owned reservation.
+            let tail_ptr = unsafe { ptr.add(head_len) };
+            // SAFETY: `[tail_ptr, tail_ptr + tail)` is a host-page-aligned sub-range of the input.
+            unsafe { map_anon_fixed(tail_ptr, tail, Access::None)? };
+            // SAFETY: `[ptr, ptr + head_len)` is the remaining host-page-aligned sub-range.
+            return unsafe { map_anon_fixed(ptr, head_len, Access::None) };
+        }
     }
+    // SAFETY: forwarded from the caller.
+    unsafe { map_anon_fixed(ptr, len, Access::None) }
 }
 
 /// # Safety

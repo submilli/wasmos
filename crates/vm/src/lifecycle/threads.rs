@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use wasmos_abi::{Errno, kernel_block};
 use wasmos_kernel::budget::BudgetGuard;
 use wasmos_kernel::mem::GuestMemory;
 use wasmos_kernel::mm::KernelVmaKind;
@@ -326,14 +327,18 @@ pub(crate) async fn spawn_cloned_thread(
     let pid = proc_vm.pid;
     let mem = proc_vm.memory;
     let link_mode = proc_vm.link_mode();
-    let parent_blocked = os
+    let (parent_blocked, parent_kb) = os
         .lock_kernel()?
         .threads
         .get(&parent_tid)
-        .map_or(0, |t| t.sig_blocked);
+        .map_or((0, 0), |t| (t.sig_blocked, t.kb_addr));
 
     let boot_u64 = u64::from_ne_bytes(req.boot_ptr.to_ne_bytes());
-    let wasm_tls = {
+    let is_kb_boot = parent_kb != 0
+        && boot_u64 == parent_kb.saturating_add(kernel_block::THREAD_BOOT_OFFSET);
+    let wasm_tls = if is_kb_boot {
+        0
+    } else {
         let mut slice_mem = ProcMem::new(&mut proc_vm.store, mem)?;
         let tls = slice_mem.read_u64(boot_u64.saturating_add(16)).unwrap_or(0);
         if tls != 0 {
@@ -362,22 +367,31 @@ pub(crate) async fn spawn_cloned_thread(
             return Ok(PostStep::Keep(proc_vm));
         }
     };
+    let child_boot_ptr = if is_kb_boot {
+        let dst = kb_addr.saturating_add(kernel_block::THREAD_BOOT_OFFSET);
+        let mut buf = [0_u8; kernel_block::THREAD_BOOT_BYTES];
+        let mut slice_mem = ProcMem::new(&mut proc_vm.store, mem)?;
+        if slice_mem.read_into(boot_u64, &mut buf).is_err()
+            || slice_mem.write_bytes(dst, &buf).is_err()
+        {
+            let fault = GuestFault::invalid_binary(Errno::Efault, "thread boot snapshot fault");
+            fail_thread_clone(os, &mut proc_vm, parent_tid, &req, Some(kb_addr), &fault)?;
+            return Ok(PostStep::Keep(proc_vm));
+        }
+        i64::from_ne_bytes(dst.to_ne_bytes())
+    } else {
+        req.boot_ptr
+    };
     let sp_i64 = i64::from_ne_bytes(req.sp.to_ne_bytes());
 
     let init_res = match link_mode {
         ThreadLinkMode::Dynamic => {
-            init_dynamic_cloned_thread(os, &mut proc_vm, wasm_tls, kb_addr, sp_i64, req.boot_ptr)
+            init_dynamic_cloned_thread(os, &mut proc_vm, wasm_tls, kb_addr, sp_i64, child_boot_ptr)
                 .await
         }
         ThreadLinkMode::Static => {
             init_static_cloned_thread(
-                os,
-                os.linker(),
-                &mut proc_vm,
-                wasm_tls,
-                kb_addr,
-                sp_i64,
-                req.boot_ptr,
+                os, os.linker(), &mut proc_vm, wasm_tls, kb_addr, sp_i64, child_boot_ptr,
             )
             .await
         }
@@ -436,7 +450,7 @@ pub(crate) async fn spawn_cloned_thread(
                     req.child_tid,
                     ThreadVm {
                         fiber: Some(init.child_fiber),
-                        entry_boot_ptr: Some(req.boot_ptr),
+                        entry_boot_ptr: Some(child_boot_ptr),
                         ctx: init.ctx,
                     },
                 );

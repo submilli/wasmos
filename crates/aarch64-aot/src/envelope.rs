@@ -181,8 +181,6 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
         threads: ThreadLayout {
             thread_clone: linux.thread_clone,
             mmap: linux.mmap,
-            munmap: linux.munmap,
-            madvise: linux.madvise,
             clone_func: func_thread_clone,
         },
         exec_func: func_exec,

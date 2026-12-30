@@ -1423,7 +1423,7 @@ As [16.8](#168-threads): `clone` with `CLONE_THREAD` becomes `SYS_thread_clone`,
 - `sp`, which is the stack the call named (`x1`), or the creator's `sp` if that is null;
 - `TPIDR_EL0`, which is the call's `tls` argument (`x3`) if `CLONE_SETTLS` is set.
 
-The arguments are in Linux's order for arm64: flags, stack, parent tid, tls, child tid. The registers travel in a page laid out so:
+The arguments are in Linux's order for arm64: flags, stack, parent tid, tls, child tid. The registers travel in an 832-byte snapshot at offset 512 of the creator's kernel-block page, which the kernel copies to the same offset of the new thread's kernel-block page before the creator resumes:
 
 | Offset | Size | Field |
 |---:|---:|---|
@@ -1433,7 +1433,7 @@ The arguments are in Linux's order for arm64: flags, stack, parent tid, tls, chi
 | 288 | 32 | `NZCV`, `FPCR`, `FPSR`, `TPIDR_EL0`, eight bytes each |
 | 320 | 512 | `v0`..`v31` |
 
-`__submilli_thread_start(page)` loads them, unmaps the page and enters guest code; `sp` is the kernel's to set. The differences from Linux of 16.8 hold.
+`__submilli_thread_start(boot)` loads them and enters guest code; `sp` is the kernel's to set, and the snapshot goes away with the new thread's kernel block on exit. The differences from Linux of 16.8 hold.
 
 ### 18.9 Floating point and Advanced SIMD
 

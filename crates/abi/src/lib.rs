@@ -221,6 +221,12 @@ pub mod kernel_block {
     /// only as the memory a syscall argument points at.
     pub const SCRATCH_OFFSET: u64 = 64;
     pub const SCRATCH_BYTES: u64 = 64;
+    /// Offset within a thread's 64 KiB kernel-block page where a translated module writes the
+    /// initial register snapshot passed to `SYS_thread_clone` (`docs/abi.md` §18.8). The VM
+    /// copies [`THREAD_BOOT_BYTES`] into the new thread's own kernel-block page at the same
+    /// offset before the creator resumes, keeping both writes inside the page's first 4 KiB.
+    pub const THREAD_BOOT_OFFSET: u64 = 512;
+    pub const THREAD_BOOT_BYTES: usize = 832;
 
     pub const STATE_RUNNING: u32 = 0;
     pub const STATE_UNWINDING: u32 = 1;
