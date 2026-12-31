@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -49,10 +49,17 @@ pub(crate) struct OsEntry {
     pub(crate) done_rx: watch::Receiver<Option<Arc<WaitResult>>>,
 }
 
+pub(crate) struct RecentRm {
+    pub(crate) id: u64,
+    pub(crate) name: Option<String>,
+    pub(crate) done_rx: watch::Receiver<Option<Arc<WaitResult>>>,
+}
+
 #[derive(Default)]
 pub(crate) struct OsTable {
     pub(crate) by_id: BTreeMap<u64, OsEntry>,
     pub(crate) by_name: BTreeMap<String, u64>,
+    pub(crate) recent_rm: VecDeque<RecentRm>,
 }
 
 /// Shared daemon state across all accepted control and attach connections.
@@ -402,11 +409,7 @@ impl DaemonState {
                 {
                     let mut table = self.lock_oses();
                     if rm {
-                        if let Some(removed) = table.by_id.remove(&id_num) {
-                            if let Some(name) = removed.name {
-                                table.by_name.remove(&name);
-                            }
-                        }
+                        table.remove_auto(id_num);
                     } else if let Some(entry) = table.by_id.get_mut(&id_num) {
                         entry.phase = OsPhase::Ended(Box::new(EndedRecord {
                             wait: Arc::clone(&fail_res),
@@ -452,13 +455,7 @@ impl DaemonState {
             let dropped_os = {
                 let mut table = state.lock_oses();
                 if rm {
-                    let removed = table.by_id.remove(&id_num);
-                    if let Some(entry) = &removed {
-                        if let Some(name) = &entry.name {
-                            table.by_name.remove(name);
-                        }
-                    }
-                    removed.map(|e| e.phase)
+                    table.remove_auto(id_num)
                 } else if let Some(entry) = table.by_id.get_mut(&id_num) {
                     Some(std::mem::replace(
                         &mut entry.phase,

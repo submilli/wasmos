@@ -17,7 +17,51 @@ use crate::protocol::{
     AttachExit, OomPolicySpec, OsLifecycleState, OsSummary, OutcomeInfo, PreparedImageInfo,
     RootfsSpec, WaitResult, WinSizeSpec,
 };
-use crate::table::{DaemonState, EndedRecord, OsPhase, validate_os_name};
+use crate::table::{DaemonState, EndedRecord, OsPhase, OsTable, RecentRm, validate_os_name};
+
+/// Maximum number of auto-removed (`rm: true`) exit channels retained so `wait` racing with
+/// a fast-exiting OS still observes its `WaitResult`.
+const RECENT_RM_CAP: usize = 256;
+
+impl OsTable {
+    /// Removes an auto-removed (`rm: true`) OS from active lookup maps while keeping its
+    /// `done_rx` channel in a bounded ring so late `wait` callers still observe the result
+    /// once `Arc<Os>` has been dropped.
+    pub(crate) fn remove_auto(&mut self, id_num: u64) -> Option<OsPhase> {
+        let removed = self.by_id.remove(&id_num)?;
+        if let Some(name) = &removed.name {
+            self.by_name.remove(name);
+        }
+        if self.recent_rm.len() >= RECENT_RM_CAP {
+            self.recent_rm.pop_front();
+        }
+        self.recent_rm.push_back(RecentRm {
+            id: id_num,
+            name: removed.name,
+            done_rx: removed.done_rx,
+        });
+        Some(removed.phase)
+    }
+
+    pub(crate) fn find_recent_rm(
+        &self,
+        target: &str,
+    ) -> Option<watch::Receiver<Option<Arc<WaitResult>>>> {
+        if let Ok(id_num) = target.parse::<u64>() {
+            return self
+                .recent_rm
+                .iter()
+                .rev()
+                .find(|r| r.id == id_num)
+                .map(|r| r.done_rx.clone());
+        }
+        self.recent_rm
+            .iter()
+            .rev()
+            .find(|r| r.name.as_deref() == Some(target))
+            .map(|r| r.done_rx.clone())
+    }
+}
 
 impl DaemonState {
     pub async fn stop(
@@ -72,11 +116,7 @@ impl DaemonState {
                     let broker = Arc::clone(&entry.console);
                     let summary = self.summarize(entry);
                     if entry.rm {
-                        if let Some(removed) = table.by_id.remove(&id_num) {
-                            if let Some(name) = removed.name {
-                                table.by_name.remove(&name);
-                            }
-                        }
+                        table.remove_auto(id_num);
                     }
                     Action::StopCreated {
                         old_os,
@@ -344,12 +384,15 @@ impl DaemonState {
     pub async fn wait(&self, target: &str) -> Result<WaitResult, DaemonError> {
         let mut done_rx = {
             let table = self.lock_oses();
-            let id_num = Self::resolve_id(&table, target)?;
-            let entry = table
-                .by_id
-                .get(&id_num)
-                .ok_or_else(|| DaemonError::remote(ErrorCode::NotFound, "OS not found"))?;
-            entry.done_rx.clone()
+            match Self::resolve_id(&table, target) {
+                Ok(id_num) => table
+                    .by_id
+                    .get(&id_num)
+                    .ok_or_else(|| DaemonError::remote(ErrorCode::NotFound, "OS not found"))?
+                    .done_rx
+                    .clone(),
+                Err(err) => table.find_recent_rm(target).ok_or(err)?,
+            }
         };
         while done_rx.borrow().is_none() {
             if done_rx.changed().await.is_err() {

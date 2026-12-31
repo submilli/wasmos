@@ -14,7 +14,7 @@ use wasmos_abi::wire::IoVec;
 use super::*;
 use crate::fd::{FdEntry, OpenFileKind};
 use crate::mem::{GuestMem, GuestMemExt};
-use crate::signal::{SIGPIPE, sig_bit};
+use crate::signal::{KSigAction, SIGCHLD, SIGPIPE, sig_bit};
 use crate::syscall::io::{
     sys_close, sys_close_range, sys_dup3, sys_fcntl, sys_lseek, sys_pipe2, sys_pread64,
     sys_pwrite64, sys_read, sys_readv, sys_write, sys_writev,
@@ -306,4 +306,40 @@ fn preadv2_pwritev2_support_minus_one_offset_rwf_append_nowait_and_reject_unknow
     assert_eq!(h.call(|c| sys_pwritev2(c, wfd, iov1, 1, -1, 0)), SyscallOutcome::ok(2));
     assert_eq!(h.call(|c| sys_preadv2(c, rfd, riov, 1, -1, RWF_NOWAIT)), SyscallOutcome::ok(2));
     assert_eq!(h.mem.read_bytes(out, 2), Ok(b"AB".to_vec()));
+}
+
+#[test]
+fn read_on_regular_file_or_ready_pipe_is_not_interrupted_by_caught_signal() {
+    let mut h = SyscallHarness::new();
+    assert_eq!(h.kernel.vfs.ensure_file("/num", 0o644, true, false), Ok(()));
+    open_vfs_fd(&mut h, 25, "/num", O_RDWR);
+    let data = h.alloc(16);
+    assert_eq!(h.mem.write_bytes(data, b"8\n"), Ok(()));
+    assert_eq!(h.call(|c| sys_write(c, 25, data, 2)), SyscallOutcome::ok(2));
+    assert_eq!(h.call(|c| sys_lseek(c, 25, 0, 0)), SyscallOutcome::ok(0));
+
+    // Install a non-SA_RESTART SIGCHLD handler and queue a pending SIGCHLD.
+    let act = KSigAction { handler: 0x1000, flags: 0, restorer: 0, mask: 0 };
+    assert_eq!(h.kernel.set_sigaction(1, SIGCHLD, act), Ok(()));
+    h.kernel.send_signal_to_pid(1, SIGCHLD);
+
+    // Regular file reads never block and must return data rather than EINTR.
+    let buf = h.alloc(16);
+    assert_eq!(h.call(|c| sys_read(c, 25, buf, 16)), SyscallOutcome::ok(2));
+    assert_eq!(h.mem.read_bytes(buf, 2), Ok(b"8\n".to_vec()));
+
+    // A pipe with buffered bytes also completes without EINTR; an empty blocking pipe does return EINTR.
+    let pair = h.alloc(16);
+    assert_eq!(h.call(|c| sys_pipe2(c, pair, 0)), SyscallOutcome::ok(0));
+    let rfd = h.mem.read_i32(pair).unwrap_or(-1);
+    let wfd = h.mem.read_i32(pair.saturating_add(4)).unwrap_or(-1);
+    let src = h.alloc(16);
+    assert_eq!(h.mem.write_bytes(src, b"hi"), Ok(()));
+    assert_eq!(h.call(|c| sys_write(c, wfd, src, 2)), SyscallOutcome::ok(2));
+    h.kernel.send_signal_to_pid(1, SIGCHLD);
+    assert_eq!(h.call(|c| sys_read(c, rfd, buf, 16)), SyscallOutcome::ok(2));
+    assert_eq!(h.mem.read_bytes(buf, 2), Ok(b"hi".to_vec()));
+
+    h.kernel.send_signal_to_pid(1, SIGCHLD);
+    assert_eq!(h.call(|c| sys_read(c, rfd, buf, 16)), SyscallOutcome::err(Errno::Eintr));
 }

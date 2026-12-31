@@ -54,13 +54,6 @@ pub(super) fn write_pty_step(
     let Ok(total) = usize::try_from(count) else {
         return (SyscallOutcome::err(Errno::Efbig), written);
     };
-    if let Some(sig_out) = ctx.check_signals_for_wait(true) {
-        return if written > 0 && matches!(sig_out, SyscallOutcome::Done(_)) {
-            done(written)
-        } else {
-            (sig_out, written)
-        };
-    }
     loop {
         if written >= total {
             return done(written);
@@ -82,6 +75,14 @@ pub(super) fn write_pty_step(
     }
     if nonblock {
         return if written > 0 { done(written) } else { (SyscallOutcome::err(Errno::Eagain), written) };
+    }
+    // As on Linux, a pending signal ends a write only when it has to wait.
+    if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+        return if written > 0 && matches!(sig_out, SyscallOutcome::Done(_)) {
+            done(written)
+        } else {
+            (sig_out, written)
+        };
     }
     let Some(wq) = ctx
         .kernel

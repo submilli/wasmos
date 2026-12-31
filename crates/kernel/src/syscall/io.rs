@@ -47,13 +47,6 @@ fn broken_pipe(ctx: &mut SyscallCtx<'_>, written: usize) -> SyscallOutcome {
 }
 
 pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> SyscallOutcome {
-    if !ctx.kernel.fs_async.has_pending(ctx.tid) {
-        if let Some(sig_out) = ctx.check_signals_for_wait(true) {
-            let in_iov = matches!(ctx.block_state(), SyscallBlockState::IovTransfer { .. });
-            if sig_out != SyscallOutcome::Block && !in_iov { ctx.kernel.clear_fs_async_tid(ctx.tid); }
-            return sig_out;
-        }
-    }
     let max_len = usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20);
     let (ofd_id, kind, status_flags, ofd_wq) =
         match lookup_or_pinned_ofd_with_wq(ctx.kernel, ctx.tid, fd) {
@@ -168,6 +161,14 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
     if (status_flags & O_NONBLOCK) != 0 {
         return SyscallOutcome::err(Errno::Eagain);
     }
+    // As on Linux, a pending signal ends a read only when it has to wait.
+    if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+        let in_iov = matches!(ctx.block_state(), SyscallBlockState::IovTransfer { .. });
+        if sig_out != SyscallOutcome::Block && !in_iov {
+            ctx.kernel.clear_fs_async_tid(ctx.tid);
+        }
+        return sig_out;
+    }
     ctx.block_on_wq(&ofd_wq, POLLIN | EPOLLRDNORM | EPOLLRDHUP)
 }
 
@@ -186,13 +187,6 @@ fn write_socket(
     };
     let mut sent = base_sent;
     loop {
-        if let Some(sig_out) = ctx.check_signals_for_wait(true) {
-            return if sent > 0 && matches!(sig_out, SyscallOutcome::Done(_)) {
-                (SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0)), sent)
-            } else {
-                (sig_out, sent)
-            };
-        }
         let rem = payload.get(sent..).unwrap_or(&[]);
         match ctx.kernel.net.try_send_socket(sock_id, rem, None, Vec::new()) {
             Ok(Some(n)) => {
@@ -204,7 +198,13 @@ fn write_socket(
             }
             Ok(None) if sent > 0 => return (SyscallOutcome::ok(i64::try_from(sent).unwrap_or(0)), sent),
             Ok(None) if nonblock => return (SyscallOutcome::err(Errno::Eagain), sent),
-            Ok(None) => return (ctx.block_on_wq(sock_wq, POLLOUT | EPOLLWRNORM), sent),
+            Ok(None) => {
+                // As on Linux, a pending signal ends a write only when it has to wait.
+                if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+                    return (sig_out, sent);
+                }
+                return (ctx.block_on_wq(sock_wq, POLLOUT | EPOLLWRNORM), sent);
+            }
             Err(Errno::Epipe) => return (broken_pipe(ctx, sent), sent),
             Err(e) => return (SyscallOutcome::err(e), sent),
         }
@@ -231,14 +231,6 @@ fn write_pipe_step(
             (SyscallOutcome::ok(0), 0)
         } else {
             (broken_pipe(ctx, 0), 0)
-        };
-    }
-
-    if let Some(sig_out) = ctx.check_signals_for_wait(true) {
-        return if written > 0 && matches!(sig_out, SyscallOutcome::Done(_)) {
-            (SyscallOutcome::ok(i64::try_from(written).unwrap_or(0)), written)
-        } else {
-            (sig_out, written)
         };
     }
 
@@ -282,6 +274,15 @@ fn write_pipe_step(
             (SyscallOutcome::ok(i64::try_from(written).unwrap_or(0)), written)
         } else {
             (SyscallOutcome::err(Errno::Eagain), written)
+        };
+    }
+
+    // As on Linux, a pending signal ends a write only when it has to wait.
+    if let Some(sig_out) = ctx.check_signals_for_wait(true) {
+        return if written > 0 && matches!(sig_out, SyscallOutcome::Done(_)) {
+            (SyscallOutcome::ok(i64::try_from(written).unwrap_or(0)), written)
+        } else {
+            (sig_out, written)
         };
     }
 

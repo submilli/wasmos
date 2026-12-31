@@ -287,6 +287,38 @@ async fn daemon_cache_is_owner_only_shared_and_unreachable_from_mounts() {
         "symlink inside bind mount must never reach host compilation cache"
     );
 
+    // Waiting on an auto-removed (`rm: true`) OS AFTER it has already exited and vanished from
+    // `list()` must still return its `WaitResult` rather than `NotFound`.
+    let os_fast = client
+        .create(CreateSpec {
+            name: Some("os-fast-rm".into()),
+            rootfs: busybox_rootfs(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "exit 42".into()],
+            net_mode: NetModeSpec::None,
+            rm: true,
+            ..CreateSpec::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("create fast-rm: {e}"));
+    let fast_id = os_fast.id.to_string();
+    client
+        .start(&fast_id)
+        .await
+        .unwrap_or_else(|e| panic!("start fast-rm: {e}"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if client.list().await.unwrap_or_else(|e| panic!("list: {e}")).is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "fast-rm did not auto-remove in time");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let late = client
+        .wait(&fast_id)
+        .await
+        .unwrap_or_else(|e| panic!("late wait fast-rm: {e}"));
+    assert_eq!(late.exit_code, 42);
+
     client
         .shutdown_daemon()
         .await
