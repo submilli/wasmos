@@ -1,11 +1,12 @@
 //! The forms of Advanced SIMD that combine lanes across a register (`simd`): pairwise
-//! operations, reductions, widening and narrowing, and table lookups.
+//! operations, reductions, widening and narrowing, high-half add/sub, and table lookups.
 
 use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::types::I64X2;
 use cranelift_codegen::ir::{InstBuilder, Value};
-use wasmos_aarch64::simd::Lane;
+use wasmos_aarch64::simd::{Lane, NarrowClamp};
 
-use super::simd::{lane_type, vector_type};
+use super::simd::{lane_bits, lane_type, ones, vector_type};
 use super::Lower;
 
 /// Bytes of a lane of `size`.
@@ -48,6 +49,36 @@ impl Lower<'_, '_, '_, '_> {
         let (first, second) = (self.as_lanes(evens, size), self.as_lanes(odds, size));
         let value = self.lane(op, vector_type(size), first, first, second);
         self.bytes(value)
+    }
+
+    /// `saddlp`, `uaddlp`, `sadalp`, `uadalp`: adjacent lanes of `rn` widened and summed,
+    /// optionally added to `rd`.
+    pub(super) fn pair_long(&mut self, size: u8, q: bool, signed: bool, accumulate: bool, rd: u8, rn: u8) -> Value {
+        let bytes = lane_bytes(size);
+        let pairs = count(size, q) / 2;
+        let half_bytes = pairs.wrapping_mul(bytes);
+        let mut mask = [32_u8; 16];
+        for j in 0..half_bytes {
+            let (i, k) = split(j, bytes);
+            if let Some(even) = mask.get_mut(usize::from(j)) {
+                *even = i.wrapping_mul(2).wrapping_mul(bytes).wrapping_add(k);
+            }
+            if let Some(odd) = mask.get_mut(usize::from(8_u8.wrapping_add(j))) {
+                *odd = i.wrapping_mul(2).wrapping_add(1).wrapping_mul(bytes).wrapping_add(k);
+            }
+        }
+        let n = self.v(rn);
+        let split_lanes = self.shuffle(n, n, mask);
+        let typed = self.as_lanes(split_lanes, size);
+        let evens = if signed { self.cx.builder.ins().swiden_low(typed) } else { self.cx.builder.ins().uwiden_low(typed) };
+        let odds = if signed { self.cx.builder.ins().swiden_high(typed) } else { self.cx.builder.ins().uwiden_high(typed) };
+        let mut sum = self.cx.builder.ins().iadd(evens, odds);
+        if accumulate {
+            let d = self.typed(rd, size.wrapping_add(1));
+            sum = self.cx.builder.ins().iadd(d, sum);
+        }
+        let bytes = self.bytes(sum);
+        self.half(bytes, q)
     }
 
     /// The first `lanes` lanes of `size` of `value` combined by `op`, in lane 0 of the result,
@@ -111,29 +142,58 @@ impl Lower<'_, '_, '_, '_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments, reason = "the fields of one form")]
-    pub(super) fn long(&mut self, op: Lane, size: u8, upper: bool, signed: bool, wide_n: bool, rd: u8, rn: u8, rm: u8) -> Value {
+    /// Lane `index` of `reg` (of `size`) extended to `size + 1` and splatted across the vector.
+    fn widen_pick(&mut self, reg: u8, size: u8, index: u8, signed: bool) -> Value {
         let wide = size.wrapping_add(1);
-        let n = if wide_n { self.typed(rn, wide) } else { self.widen_half(rn, size, upper, signed) };
-        // A shift reads no second register.
-        let m = if matches!(op, Lane::Shl(_)) { n } else { self.widen_half(rm, size, upper, signed) };
-        let d = self.typed(rd, wide);
-        let value = self.lane(op, vector_type(wide), d, n, m);
-        self.bytes(value)
+        let src = self.typed(reg, size);
+        let elem = self.cx.builder.ins().extractlane(src, index);
+        let extended = if signed {
+            self.cx.builder.ins().sextend(lane_type(wide), elem)
+        } else {
+            self.cx.builder.ins().uextend(lane_type(wide), elem)
+        };
+        self.cx.builder.ins().splat(vector_type(wide), extended)
     }
 
-    /// The lanes of `rn`, of twice `size`, shifted right and cut to `size`.
-    pub(super) fn narrow_lanes(&mut self, shift: u8, size: u8, upper: bool, rd: u8, rn: u8) -> Value {
-        let wide = self.typed(rn, size.wrapping_add(1));
-        let shifted = if shift == 0 { wide } else { self.shift_right(wide, shift, false) };
-        let shifted = self.bytes(shifted);
+    #[allow(clippy::too_many_arguments, reason = "the fields of one form")]
+    pub(super) fn long(
+        &mut self,
+        op: Lane,
+        size: u8,
+        count: u8,
+        upper: bool,
+        signed: bool,
+        wide_n: bool,
+        pick: Option<u8>,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    ) -> Value {
+        let wide = size.wrapping_add(1);
+        let n = if wide_n { self.typed(rn, wide) } else { self.widen_half(rn, size, upper, signed) };
+        let m = if matches!(op, Lane::Shl(_)) {
+            n
+        } else if let Some(index) = pick {
+            self.widen_pick(rm, size, index, signed)
+        } else {
+            self.widen_half(rm, size, upper, signed)
+        };
+        let d = self.typed(rd, wide);
+        let value = self.lane(op, vector_type(wide), d, n, m);
+        let bytes = self.bytes(value);
+        self.mask_width(bytes, wide, count)
+    }
+
+    /// Packs bytes `[offset .. offset + bytes]` from each wide lane of `wide_bytes` into the
+    /// lower or upper 64 bits of `rd` (keeping lower 64 bits of `rd` if `upper`).
+    fn pack_narrow_half(&mut self, wide_bytes: Value, size: u8, offset: u8, upper: bool, rd: u8) -> Value {
         let bytes = lane_bytes(size);
         let mut mask = [32_u8; 16];
         let (narrowed, kept): (u8, u8) = if upper { (8, 0) } else { (0, 8) };
         for j in 0..8_u8 {
             let (i, k) = split(j, bytes);
             if let Some(byte) = mask.get_mut(usize::from(narrowed.wrapping_add(j))) {
-                *byte = i.wrapping_mul(bytes).wrapping_mul(2).wrapping_add(k);
+                *byte = i.wrapping_mul(bytes).wrapping_mul(2).wrapping_add(offset).wrapping_add(k);
             }
             if upper {
                 if let Some(byte) = mask.get_mut(usize::from(kept.wrapping_add(j))) {
@@ -141,8 +201,101 @@ impl Lower<'_, '_, '_, '_> {
                 }
             }
         }
-        let d = if upper { self.v(rd) } else { shifted };
-        self.shuffle(shifted, d, mask)
+        let d = if upper { self.v(rd) } else { wide_bytes };
+        self.shuffle(wide_bytes, d, mask)
+    }
+
+    /// The lanes of `rn`, of twice `size`, shifted right (optionally rounded) and brought to
+    /// `size` according to `clamp`.
+    #[allow(clippy::too_many_arguments, reason = "the fields of one form")]
+    pub(super) fn narrow_lanes(
+        &mut self,
+        shift: u8,
+        size: u8,
+        count: u8,
+        upper: bool,
+        round: bool,
+        clamp: NarrowClamp,
+        rd: u8,
+        rn: u8,
+    ) -> Value {
+        let wide_size = size.wrapping_add(1);
+        let wide_ty = vector_type(wide_size);
+        let src_signed = matches!(clamp, NarrowClamp::Signed | NarrowClamp::SignedToUnsigned);
+        let wide = self.typed(rn, wide_size);
+        let shifted = if shift == 0 {
+            wide
+        } else if round {
+            self.round_shift_right(wide, shift, src_signed)
+        } else {
+            self.shift_right(wide, shift, src_signed)
+        };
+
+        // Fast path for `I16X8 -> I8X16` and `I32X4 -> I16X8` signed-source saturating narrow.
+        if size < 2 && matches!(clamp, NarrowClamp::Signed | NarrowClamp::SignedToUnsigned) {
+            let narrowed = if clamp == NarrowClamp::Signed {
+                self.cx.builder.ins().snarrow(shifted, shifted)
+            } else {
+                self.cx.builder.ins().unarrow(shifted, shifted)
+            };
+            let narrowed = self.bytes(narrowed);
+            return if count == 1 {
+                self.only_lane_0(narrowed, lane_bits(size))
+            } else if upper {
+                let d = self.v(rd);
+                self.shuffle(d, narrowed, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23])
+            } else {
+                self.half(narrowed, false)
+            };
+        }
+
+        let clamped = match clamp {
+            NarrowClamp::Wrap => shifted,
+            NarrowClamp::Unsigned if size < 2 => {
+                let max_v = self.splat_const(wide_ty, ones(lane_bits(size)));
+                self.cx.builder.ins().umin(shifted, max_v)
+            }
+            NarrowClamp::Unsigned => {
+                let max_v = self.splat_const(I64X2, u64::from(u32::MAX));
+                let too_high = self.cx.builder.ins().icmp(IntCC::UnsignedGreaterThan, shifted, max_v);
+                self.cx.builder.ins().bitselect(too_high, max_v, shifted)
+            }
+            NarrowClamp::Signed => {
+                let min_v = self.splat_const(I64X2, i64::from(i32::MIN) as u64);
+                let max_v = self.splat_const(I64X2, i64::from(i32::MAX) as u64);
+                let low = self.cx.builder.ins().icmp(IntCC::SignedLessThan, shifted, min_v);
+                let high = self.cx.builder.ins().icmp(IntCC::SignedGreaterThan, shifted, max_v);
+                let hi_clamped = self.cx.builder.ins().bitselect(high, max_v, shifted);
+                self.cx.builder.ins().bitselect(low, min_v, hi_clamped)
+            }
+            NarrowClamp::SignedToUnsigned => {
+                let zero = self.splat_const(I64X2, 0);
+                let max_v = self.splat_const(I64X2, u64::from(u32::MAX));
+                let neg = self.cx.builder.ins().icmp(IntCC::SignedLessThan, shifted, zero);
+                let high = self.cx.builder.ins().icmp(IntCC::SignedGreaterThan, shifted, max_v);
+                let hi_clamped = self.cx.builder.ins().bitselect(high, max_v, shifted);
+                self.cx.builder.ins().bitselect(neg, zero, hi_clamped)
+            }
+        };
+        let clamped_bytes = self.bytes(clamped);
+        let packed = self.pack_narrow_half(clamped_bytes, size, 0, upper, rd);
+        if count == 1 { self.only_lane_0(packed, lane_bits(size)) } else { packed }
+    }
+
+    /// `addhn`, `raddhn`, `subhn`, `rsubhn` (and `2`): high half of `rn +/- rm` (optionally
+    /// rounded) at `size + 1`, placed into the lower or upper half of `rd`.
+    #[allow(clippy::too_many_arguments, reason = "the fields of one form")]
+    pub(super) fn high_half(&mut self, sub: bool, round: bool, size: u8, upper: bool, rd: u8, rn: u8, rm: u8) -> Value {
+        let wide_size = size.wrapping_add(1);
+        let wide_ty = vector_type(wide_size);
+        let (n, m) = (self.typed(rn, wide_size), self.typed(rm, wide_size));
+        let mut sum = if sub { self.cx.builder.ins().isub(n, m) } else { self.cx.builder.ins().iadd(n, m) };
+        if round {
+            let half = self.splat_const(wide_ty, 1_u64.wrapping_shl(lane_bits(size).saturating_sub(1)));
+            sum = self.cx.builder.ins().iadd(sum, half);
+        }
+        let sum_bytes = self.bytes(sum);
+        self.pack_narrow_half(sum_bytes, size, lane_bytes(size), upper, rd)
     }
 
     /// `tbl` and `tbx`: a lookup of each byte of `rm` in the table of `len` registers from

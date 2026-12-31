@@ -5,17 +5,12 @@
 //! compile instead, and what each computes in terms a compiler of vectors has: operations on
 //! lanes, a permutation of bytes, a constant, a lane to or from a general register, a load or
 //! a store of structures. It is the same decoder the executor uses that says so, and every
-//! word it describes it describes exactly: `tests::forms_compute_what_the_executor_does`
+//! word it describes it describes exactly: `form_tests::forms_compute_what_the_executor_does`
 //! holds the two to one answer. A word it does not describe stays on the executor.
 
-use super::elem::Elem;
-use super::fpvec;
-use super::int::Int;
-use super::lanes::{bits, Shape};
-use super::mem::{Access, Elements};
-use super::plan::{ImmOp, Op, Plan};
-use super::sat::{ByImm, Clamp, Shift};
 use crate::decode::Rounding;
+
+pub use super::form_plan::form;
 
 /// A floating-point operation on lanes of 32 or 64 bits (`double` false or true), of the
 /// destination's `d` and the sources' `n` and `m`. Arithmetic follows the fixed model of
@@ -51,11 +46,11 @@ pub enum Fp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[rustfmt::skip]
 pub enum Lane {
-    Add, Sub,
-    /// Never of bytes.
-    Mul,
-    /// `d + n * m`, `d - n * m`; never of bytes.
+    Add, Sub, Mul,
+    /// `d + n * m`, `d - n * m`.
     Mla, Mls,
+    /// Carryless product of polynomials over GF(2) (8-bit in `Lanes`, 8x8->16 in `Long`).
+    Pmul,
     And, Bic, Orr, Orn, Eor,
     /// `!n`.
     Not,
@@ -71,18 +66,41 @@ pub enum Lane {
     Smax, Smin, Umax, Umin,
     /// `|n - m|`, and `d` plus that.
     Sabd, Uabd, Saba, Uaba,
-    /// `(n + m) >> 1` without losing the carry, and rounded up.
-    Shadd, Uhadd, Srhadd, Urhadd,
-    /// Of `n`; `Cnt` of bytes only.
-    Abs, Neg, Cnt,
+    /// `(n + m) >> 1` and `(n - m) >> 1` without losing the carry, and rounded up for adds.
+    Shadd, Uhadd, Srhadd, Urhadd, Shsub, Uhsub,
+    /// Saturating add, subtract, abs, neg, and mixed-sign accumulate into `d`.
+    Sqadd, Uqadd, Sqsub, Uqsub, Sqabs, Sqneg, Suqadd, Usqadd,
+    /// Saturating doubling multiply high (`(2*n*m) >> W`), optionally rounded (`sqrdmulh`).
+    Sqdmulh, Sqrdmulh,
+    /// Saturating doubling multiply long (`2*n*m` of widened lanes) and accumulate into `d`.
+    Sqdmull, Sqdmlal, Sqdmlsl,
+    /// Of `n`: `Cnt` and `Rbit` of bytes only, `Cls` and `Clz` of 8/16/32-bit lanes.
+    Abs, Neg, Cnt, Cls, Clz, Rbit,
     /// `n` shifted left, or right with zeros or with its sign, by `1..=width` places (`0..width`
-    /// to the left).
-    Shl(u8), Ushr(u8), Sshr(u8),
-    /// `d` plus `n` shifted right.
-    Usra(u8), Ssra(u8),
+    /// to the left). `Urshr`/`Srshr` round half up.
+    Shl(u8), Ushr(u8), Sshr(u8), Urshr(u8), Srshr(u8),
+    /// `d` plus `n` shifted right (optionally rounded).
+    Usra(u8), Ssra(u8), Ursra(u8), Srsra(u8),
+    /// Saturating left shift by `0..width`: signed->signed, unsigned->unsigned, signed->unsigned.
+    Sqshl(u8), Uqshl(u8), Sqshlu(u8),
+    /// Shift by the signed low byte of `m` (positive left, negative right).
+    ShiftReg { signed: bool, round: bool, saturate: bool },
     /// `n` shifted left, or right with zeros, into `d`, which keeps the bits the shift
     /// vacates: by `0..width` places to the left, `1..=width` to the right.
     Sli(u8), Sri(u8),
+}
+
+/// How a narrowing shift brings a wide lane into the narrow width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NarrowClamp {
+    /// Low bits (wrapping).
+    Wrap,
+    /// Signed source clamped to the signed narrow range.
+    Signed,
+    /// Unsigned source clamped to the unsigned narrow range.
+    Unsigned,
+    /// Signed source clamped to the unsigned narrow range (`sqxtun`, `sqshrun`, `sqrshrun`).
+    SignedToUnsigned,
 }
 
 /// How a structure load or store moves memory (`ld1`..`ld4`, `st1`..`st4`, their one-lane
@@ -126,8 +144,9 @@ impl Transfer {
 /// vector of 64 bits (`q` false) the upper half of the destination is cleared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
-    /// `rd` from the same lanes of `rd`, `rn` and `rm`.
-    Lanes { op: Lane, size: u8, q: bool },
+    /// `rd` from `count` lanes of `1 << size` bytes of `rd`, `rn` and `rm`; the rest of `rd`
+    /// is cleared. With `pick`, lane `index` of `rm` supplies `m` for every lane.
+    Lanes { op: Lane, size: u8, count: u8, pick: Option<u8> },
     /// Floating-point `op` on `count` lanes of 64 bits if `double` and 32 if not, from `rd`,
     /// `rn` and `rm`; the rest of `rd` is cleared. With `pick`, lane `index` of `rm` supplies
     /// `m` for every lane.
@@ -137,6 +156,9 @@ pub enum Form {
     /// Floating-point pairwise `op` (`Add`, `Max`, `Min`, `Maxnm`, `Minnm`) of `rn` followed
     /// by `rm`.
     FpPairs { op: Fp, double: bool, q: bool },
+    /// `saddlp`, `uaddlp`, `sadalp`, `uadalp`: adjacent lanes of `size` in `rn` extended to
+    /// twice `size` and added, plus `rd` if `accumulate`.
+    PairLong { size: u8, q: bool, signed: bool, accumulate: bool },
     /// Lane 0 of `rd` from all the lanes of `rn`, combined by `op` (`Add`, `Smax`, `Smin`,
     /// `Umax`, `Umin`); the rest of `rd` cleared.
     Reduce { op: Lane, size: u8, q: bool },
@@ -156,14 +178,18 @@ pub enum Form {
     /// taken as one table, where `j` is byte `i` of `rm`. Where `j` is past the table it is
     /// zero, or if `keep` what `rd` held.
     Table { len: u8, keep: bool, q: bool },
-    /// Lanes of twice `size` from those of `size` in one half of `rn` and of `rm`, the upper
-    /// if `upper`, extended with their sign if `signed`; then `op` at the wide size, which
-    /// reads the whole `rd`. `wide_n` takes `rn` whole instead, at the wide size.
-    Long { op: Lane, size: u8, upper: bool, signed: bool, wide_n: bool },
-    /// The lanes of `rn`, of twice `size`, shifted right by `shift` and cut to `size`: into
-    /// the lower half of `rd`, which is cleared above them, or if `upper` into its upper half,
-    /// which keeps the lower.
-    Narrow { shift: u8, size: u8, upper: bool },
+    /// `count` lanes of twice `size` from those of `size` in one half of `rn` and of `rm`,
+    /// the upper if `upper`, extended with their sign if `signed`; then `op` at the wide size,
+    /// which reads `rd`. `wide_n` takes `rn` whole instead, at the wide size. With `pick`,
+    /// lane `index` of `rm` supplies `m`. Bits above `count` wide lanes are cleared.
+    Long { op: Lane, size: u8, count: u8, upper: bool, signed: bool, wide_n: bool, pick: Option<u8> },
+    /// `count` lanes of `rn` of twice `size`, shifted right by `shift` (rounded if `round`)
+    /// and brought to `size` according to `clamp`: into the lower half of `rd` (rest cleared),
+    /// or if `upper` into its upper half (lower kept).
+    Narrow { shift: u8, size: u8, count: u8, upper: bool, round: bool, clamp: NarrowClamp },
+    /// `addhn`, `raddhn`, `subhn`, `rsubhn` (and `2`): high half of `rn +/- rm` (optionally
+    /// rounded) at `size + 1`, placed into the lower or upper half of `rd`.
+    HighHalf { sub: bool, round: bool, size: u8, upper: bool },
     /// Byte `i` of `rd` is byte `mask[i]` of the 32 bytes of `a` followed by `b`, or zero
     /// where `mask[i]` is 32 or more.
     Shuffle { a: u8, b: u8, mask: [u8; 16] },
@@ -191,242 +217,4 @@ pub struct Compiled {
     pub rd: u8,
     pub rn: u8,
     pub rm: u8,
-}
-
-/// What translated code compiles of the instruction `word`, or `None` if the executor runs
-/// it.
-#[must_use]
-pub fn form(word: u32) -> Option<Compiled> {
-    let plan = super::decode::decode(word)?;
-    if let Some((pick_size, index)) = plan.pick {
-        let Op::Map { f: Elem::Fp(op), shape } = plan.op else { return None };
-        let double = fp_double(shape.size)?;
-        if pick_size != shape.size {
-            return None;
-        }
-        let form = Form::FpLanes { op: fp_op(op)?, double, count: shape.count, pick: Some(index) };
-        return Some(Compiled { form, rd: plan.rd, rn: plan.rn, rm: plan.rm });
-    }
-    let form = match plan.op {
-        Op::Map { f: Elem::Fp(op), shape } => {
-            Form::FpLanes { op: fp_op(op)?, double: fp_double(shape.size)?, count: shape.count, pick: None }
-        }
-        Op::Map { f, shape } => {
-            let q = width(shape)?;
-            Form::Lanes { op: lane(f, shape.size)?, size: shape.size, q }
-        }
-        Op::Pair { f: Elem::Fp(op), shape } => {
-            let op = fp_op(op)?;
-            let double = fp_double(shape.size)?;
-            matches!(op, Fp::Add | Fp::Max | Fp::Min | Fp::Maxnm | Fp::Minnm)
-                .then_some(Form::FpPairs { op, double, q: width(shape)? })?
-        }
-        Op::Pair { f, shape } => {
-            let op = lane(f, shape.size)?;
-            matches!(op, Lane::Add | Lane::Smax | Lane::Smin | Lane::Umax | Lane::Umin)
-                .then_some(Form::Pairs { op, size: shape.size, q: width(shape)? })?
-        }
-        Op::Across { f: Elem::Fp(op), shape } => {
-            let op = fp_op(op)?;
-            let double = fp_double(shape.size)?;
-            matches!(op, Fp::Add | Fp::Max | Fp::Min | Fp::Maxnm | Fp::Minnm)
-                .then_some(Form::FpReduce { op, double, count: shape.count })?
-        }
-        Op::Across { f, shape } => {
-            let op = lane(f, shape.size)?;
-            let q = u32::from(shape.count).wrapping_mul(shape.bits()) == 128;
-            matches!(op, Lane::Add | Lane::Smax | Lane::Smin | Lane::Umax | Lane::Umin)
-                .then_some(Form::Reduce { op, size: shape.size, q })?
-        }
-        Op::AcrossLong { signed, shape } => {
-            let q = u32::from(shape.count).wrapping_mul(shape.bits()) == 128;
-            Form::ReduceLong { size: shape.size, q, signed }
-        }
-        Op::Table { len, keep, q } => Form::Table { len, keep, q },
-        Op::Long { f: Elem::Fp(fpvec::Fp::Widen), size: 2, count: 2, upper, .. } => Form::FpWiden { upper },
-        Op::Long { f, size, count, upper, signed, wide_n } => {
-            let wide = size.wrapping_add(1);
-            // Lanes of the whole register; the scalar forms have one.
-            if u32::from(count).wrapping_mul(bits(wide)) != 128 {
-                return None;
-            }
-            let op = lane(f, wide)?;
-            let fits = matches!(op, Lane::Add | Lane::Sub | Lane::Mul | Lane::Mla | Lane::Mls | Lane::Shl(_));
-            fits.then_some(Form::Long { op, size, upper, signed, wide_n })?
-        }
-        Op::Narrow { f: Elem::Fp(fpvec::Fp::Narrow), size: 2, count: 2, upper } => Form::FpNarrow { upper },
-        Op::Narrow { f: Elem::Shift(Shift::ByImm(shift)), size, count, upper } => {
-            let plain = ByImm { amount: shift.amount, ..WRAP_NARROW };
-            let whole = u32::from(count).wrapping_mul(bits(size)) == 64;
-            (shift == plain && shift.amount <= 0 && whole)
-                .then_some(Form::Narrow { shift: shift.amount.unsigned_abs(), size, upper })?
-        }
-        Op::Uzp { .. } | Op::Trn { .. } | Op::Zip { .. } | Op::Ext { .. } | Op::Rev { .. } => shuffle(&plan)?,
-        Op::DupElement { .. } | Op::InsElement { .. } => shuffle(&plan)?,
-        Op::Imm { value, how, q } => match how {
-            ImmOp::Set => Form::Constant { value },
-            ImmOp::Orr => Form::Bits { value, set: true, q },
-            ImmOp::Bic => Form::Bits { value, set: false, q },
-        },
-        Op::DupGeneral { shape } => Form::Splat { size: shape.size, q: width(shape)? },
-        Op::InsGeneral { size, to } => Form::Insert { size, index: to },
-        Op::Umov { size, index } => Form::Extract { size, index, signed: false, wide: true },
-        Op::Smov { size, index, wide } => Form::Extract { size, index, signed: true, wide },
-        Op::Load(access) => Form::Load(transfer(access)),
-        Op::Store(access) => Form::Store(transfer(access)),
-        _ => return None,
-    };
-    Some(Compiled { form, rd: plan.rd, rn: plan.rn, rm: plan.rm })
-}
-
-/// `xtn` and `shrn`: to half the width, the low bits.
-const WRAP_NARROW: ByImm =
-    ByImm { signed: false, round: false, amount: 0, clamp: Clamp::Wrap, narrow: true, accumulate: false };
-
-/// Whether a shape fills a register (`Some(true)`) or its lower half; `None` for a scalar of
-/// less than 64 bits.
-fn width(shape: Shape) -> Option<bool> {
-    match u32::from(shape.count).wrapping_mul(shape.bits()) {
-        128 => Some(true),
-        64 => Some(false),
-        _ => None,
-    }
-}
-
-const fn fp_double(size: u8) -> Option<bool> {
-    match size {
-        2 => Some(false),
-        3 => Some(true),
-        _ => None,
-    }
-}
-
-const fn fp_rounding(rounding: Rounding) -> Option<Rounding> {
-    match rounding {
-        Rounding::Nearest | Rounding::Current => Some(Rounding::Nearest),
-        Rounding::Up | Rounding::Down | Rounding::Zero => Some(rounding),
-        Rounding::Away => None,
-    }
-}
-
-#[rustfmt::skip]
-fn fp_op(op: fpvec::Fp) -> Option<Fp> {
-    Some(match op {
-        fpvec::Fp::Add => Fp::Add, fpvec::Fp::Sub => Fp::Sub,
-        fpvec::Fp::Mul => Fp::Mul, fpvec::Fp::Div => Fp::Div,
-        fpvec::Fp::Mla => Fp::Mla, fpvec::Fp::Mls => Fp::Mls,
-        fpvec::Fp::Max => Fp::Max, fpvec::Fp::Min => Fp::Min,
-        fpvec::Fp::Maxnm => Fp::Maxnm, fpvec::Fp::Minnm => Fp::Minnm,
-        fpvec::Fp::Abd => Fp::Abd,
-        fpvec::Fp::Cmeq => Fp::Cmeq, fpvec::Fp::Cmge => Fp::Cmge, fpvec::Fp::Cmgt => Fp::Cmgt,
-        fpvec::Fp::Acge => Fp::Acge, fpvec::Fp::Acgt => Fp::Acgt,
-        fpvec::Fp::Cmeq0 => Fp::Cmeq0, fpvec::Fp::Cmge0 => Fp::Cmge0, fpvec::Fp::Cmgt0 => Fp::Cmgt0,
-        fpvec::Fp::Cmle0 => Fp::Cmle0, fpvec::Fp::Cmlt0 => Fp::Cmlt0,
-        fpvec::Fp::Abs => Fp::Abs, fpvec::Fp::Neg => Fp::Neg, fpvec::Fp::Sqrt => Fp::Sqrt,
-        fpvec::Fp::Rint(r) => Fp::Rint(fp_rounding(r)?),
-        fpvec::Fp::FromSigned(0) => Fp::FromSigned,
-        fpvec::Fp::FromUnsigned(0) => Fp::FromUnsigned,
-        fpvec::Fp::ToSigned(r, 0) => Fp::ToSigned(fp_rounding(r)?),
-        fpvec::Fp::ToUnsigned(r, 0) => Fp::ToUnsigned(fp_rounding(r)?),
-        _ => return None,
-    })
-}
-
-/// The lane operation `f` is on lanes of `size`, if it is one.
-fn lane(f: Elem, size: u8) -> Option<Lane> {
-    let width = bits(size);
-    Some(match f {
-        Elem::Int(op) => int(op, size)?,
-        Elem::Shift(Shift::Sli(places)) if u32::from(places) < width => Lane::Sli(places),
-        Elem::Shift(Shift::Sri(places)) if u32::from(places) <= width => Lane::Sri(places),
-        Elem::Shift(Shift::ByImm(shift)) => {
-            let ByImm { signed, round, amount, clamp, narrow, accumulate } = shift;
-            if round || narrow || clamp != Clamp::Wrap {
-                return None;
-            }
-            let places = amount.unsigned_abs();
-            match (amount >= 0, signed, accumulate) {
-                (true, _, false) if u32::from(places) < width => Lane::Shl(places),
-                (false, false, false) => Lane::Ushr(places),
-                (false, true, false) => Lane::Sshr(places),
-                (false, false, true) => Lane::Usra(places),
-                (false, true, true) => Lane::Ssra(places),
-                _ => return None,
-            }
-        }
-        _ => return None,
-    })
-}
-
-#[rustfmt::skip]
-fn int(op: Int, size: u8) -> Option<Lane> {
-    Some(match op {
-        Int::Add => Lane::Add, Int::Sub => Lane::Sub,
-        // Cranelift has no product of bytes on every host.
-        Int::Mul if size > 0 => Lane::Mul,
-        Int::Mla if size > 0 => Lane::Mla,
-        Int::Mls if size > 0 => Lane::Mls,
-        Int::And => Lane::And, Int::Bic => Lane::Bic, Int::Orr => Lane::Orr, Int::Orn => Lane::Orn,
-        Int::Eor => Lane::Eor, Int::Not => Lane::Not,
-        Int::Bsl => Lane::Bsl, Int::Bit => Lane::Bit, Int::Bif => Lane::Bif,
-        Int::Cmeq => Lane::Cmeq, Int::Cmge => Lane::Cmge, Int::Cmgt => Lane::Cmgt,
-        Int::Cmhi => Lane::Cmhi, Int::Cmhs => Lane::Cmhs, Int::Cmtst => Lane::Cmtst,
-        Int::Cmeq0 => Lane::Cmeq0, Int::Cmge0 => Lane::Cmge0, Int::Cmgt0 => Lane::Cmgt0,
-        Int::Cmle0 => Lane::Cmle0, Int::Cmlt0 => Lane::Cmlt0,
-        Int::Smax => Lane::Smax, Int::Smin => Lane::Smin, Int::Umax => Lane::Umax, Int::Umin => Lane::Umin,
-        Int::Sabd => Lane::Sabd, Int::Uabd => Lane::Uabd, Int::Saba => Lane::Saba, Int::Uaba => Lane::Uaba,
-        Int::Shadd => Lane::Shadd, Int::Uhadd => Lane::Uhadd, Int::Srhadd => Lane::Srhadd,
-        Int::Urhadd => Lane::Urhadd,
-        Int::Abs => Lane::Abs, Int::Neg => Lane::Neg,
-        Int::Cnt if size == 0 => Lane::Cnt,
-        _ => return None,
-    })
-}
-
-/// A form that moves bytes about as a shuffle: which bytes of which registers end where,
-/// found by running it on registers whose bytes say where they are. Byte `i` of the first
-/// source holds `i + 1` and of the second `i + 17`, so a zero in the result is a cleared
-/// byte.
-fn shuffle(plan: &Plan) -> Option<Form> {
-    let reads = plan.reads();
-    let mut sources = [(reads.d, plan.rd), (reads.n, plan.rn), (reads.m, plan.rm)]
-        .into_iter()
-        .filter_map(|(used, reg)| used.then_some(reg));
-    let a = sources.next()?;
-    let b = sources.next().unwrap_or(a);
-    if sources.next().is_some() {
-        return None;
-    }
-    let marked = |first: u8| u128::from_le_bytes(core::array::from_fn(|i| first.wrapping_add(i as u8)));
-    let (first, second) = (marked(1), marked(17));
-    // Each register gets the marks of the source it is; a register that is neither is not
-    // read.
-    let pick = |used: bool, reg: u8| match used {
-        true if reg == a => first,
-        true => second,
-        false => 0,
-    };
-    let result = plan.vector(pick(reads.d, plan.rd), pick(reads.n, plan.rn), pick(reads.m, plan.rm), 0);
-    let mask = result.to_le_bytes().map(|mark| if mark == 0 { 32 } else { mark.wrapping_sub(1) });
-    Some(Form::Shuffle { a, b, mask })
-}
-
-/// A load or store of structures.
-fn transfer(access: Access) -> Transfer {
-    let Access { rt, registers, interleave, size, elements } = access;
-    match elements {
-        Elements::All { count } => {
-            let q = u32::from(count).wrapping_mul(bits(size)) == 128;
-            if interleave == 1 {
-                Transfer::Registers { rt, registers, q }
-            } else {
-                Transfer::Interleaved { rt, registers, size, q }
-            }
-        }
-        Elements::One { index } => Transfer::Lane { rt, registers, size, index },
-        Elements::Replicate { count } => {
-            let q = u32::from(count).wrapping_mul(bits(size)) == 128;
-            Transfer::Replicate { rt, registers, size, q }
-        }
-    }
 }

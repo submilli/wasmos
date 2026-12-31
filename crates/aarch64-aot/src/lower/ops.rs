@@ -52,7 +52,7 @@ impl Lower<'_, '_, '_, '_> {
             // Advanced SIMD that has a form of its own (`simd`), and on the reference executor
             // what has not (`slow`).
             SimdV | SimdFromX | SimdToX | SimdLoad | SimdStore => self.simd(inst)?,
-            Crc32 | Crc32c => self.execute(inst)?,
+            Crc32 | Crc32c => self.crc32(inst),
             // These end a block and are lowered as its terminator (`control`).
             B | Bl | Bcond | Cbz | Cbnz | Tbz | Tbnz | Br | Blr | Ret | Svc | Brk | Illegal => {}
         }

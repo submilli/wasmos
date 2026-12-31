@@ -124,7 +124,10 @@ fn advanced_simd_that_is_compiled_is_in_a_region() {
     // `ld1 {v0.16b}, [x0]`, `ld2 {v0.16b, v1.16b}, [x0]`, `ld3 {v0.4s, v1.4s, v2.4s}, [x0]`,
     // `st2 {v0.4s, v1.4s}, [x0]`, `ld4 {v0.b, v1.b, v2.b, v3.b}[0], [x0]`,
     // `add v0.4s, v1.4s, v2.4s`, `cmeq v0.16b, v1.16b, v2.16b`, `umov x0, v1.d[0]`,
-    // `tbl v0.16b, {v1.16b}, v2.16b`, `fadd v0.4s, v1.4s, v2.4s`.
+    // `tbl v0.16b, {v1.16b}, v2.16b`, `fadd v0.4s, v1.4s, v2.4s`,
+    // `sqadd v0.4s, v1.4s, v2.4s`, `ushl v0.4s, v1.4s, v2.4s`, `mul v0.16b, v1.16b, v2.16b`,
+    // `uaddlp v0.8h, v1.16b`, `clz v0.16b, v1.16b`, `rbit v0.16b, v1.16b`,
+    // `sqxtn v0.8b, v1.8h`, `crc32x w0, w1, x2`, `crc32cx w0, w1, x2`.
     for word in [
         0x4c40_7000_u32,
         0x4c40_8000,
@@ -136,6 +139,15 @@ fn advanced_simd_that_is_compiled_is_in_a_region() {
         0x4e08_3c20,
         0x4e02_0020,
         0x4e22_d420,
+        0x4ea2_0c20,
+        0x6ea2_4420,
+        0x4e22_9c20,
+        0x6e20_2820,
+        0x6e20_4820,
+        0x6e60_5820,
+        0x0e21_4820,
+        0x9ac2_4c20,
+        0x9ac2_5c20,
     ] {
         let inst = decode::decode_word(word);
         assert!(!lower::on_executor(&inst), "{word:#010x} is {:?}", inst.op);

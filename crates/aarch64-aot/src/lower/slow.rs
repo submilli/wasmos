@@ -1,8 +1,8 @@
 //! Instructions the reference executor runs (`docs/abi.md` §18.9).
 //!
-//! Advanced SIMD is a few hundred instructions, of which translated code compiles the ones
-//! programs run most (`simd`), and a handful of scalar ones are rare enough not to be worth
-//! code of their own here (CRC32, half precision, fixed point, rounding with ties away).
+//! Advanced SIMD is a few hundred instructions, of which translated code compiles the
+//! integer and single/double floating-point set (`simd`), and a handful of rare ones stay on
+//! the executor (reciprocal estimates, half precision, fixed point, rounding with ties away).
 //! Translated code executes the rest on the executor the interpreter is: it calls the imported `submilli.__a64_exec` with the instruction, and the two ways of
 //! running a program cannot differ.
 //!
@@ -80,7 +80,6 @@ pub fn ic_ivau_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wasm
 /// instruction: the interpreter runs it (`crate::region::translates`).
 pub fn on_executor(inst: &Inst) -> bool {
     match inst.op {
-        Op::Crc32 | Op::Crc32c => true,
         // What `Lower::simd` does not compile.
         Op::SimdV | Op::SimdFromX | Op::SimdToX | Op::SimdLoad | Op::SimdStore => {
             wasmos_aarch64::simd::form(inst.word).is_none()

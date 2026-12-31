@@ -19,6 +19,7 @@
 
 mod atomic;
 mod control;
+mod crc;
 mod entry;
 mod exits;
 mod fault;
@@ -33,6 +34,7 @@ mod region;
 mod signal;
 mod simd;
 mod simd_fp;
+mod simd_int;
 mod simd_lanes;
 mod simd_mem;
 mod slow;

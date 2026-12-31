@@ -30,6 +30,10 @@ mod estimate;
 mod form;
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing, reason = "a second reading of each form, written plainly")]
+mod form_eval;
+mod form_plan;
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing, reason = "a second reading of each form, written plainly")]
 mod form_tests;
 mod fpvec;
 mod imm;
@@ -46,7 +50,7 @@ mod shift;
 mod tests;
 
 use crate::bus::{Bus, BusFault};
-pub use form::{form, Compiled, Form, Fp, Lane, Transfer};
+pub use form::{form, Compiled, Form, Fp, Lane, NarrowClamp, Transfer};
 use plan::Op;
 
 /// The registers `v0`..`v31`, each 128 bits. Bit 0 of a register is bit 0 of its lowest

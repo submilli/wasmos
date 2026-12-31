@@ -31,4 +31,4 @@ pub mod simd;
 
 pub use bus::{Bus, BusFault};
 pub use cpu::{Cpu, HartLayout};
-pub use interp::{run, run_cached, run_profiled, step, DecodeCache, Event, Fault, Heat};
+pub use interp::{run, run_cached, run_profiled, step, DecodeCache, Event, Fault, Heat, CRC32C_POLY, CRC32_POLY};

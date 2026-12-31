@@ -5,8 +5,8 @@
 //! (`slow`). A SIMD register is an `I8X16` and is read as lanes of the size an instruction
 //! names, little-endian as in memory, so lane 0 is the low bits on every host.
 //!
-//! Only what Cranelift lowers on every host is used: a product of bytes, for one, is not
-//! compiled (`form`). Where a 64-bit vector is written, the upper half is cleared.
+//! Only what Cranelift lowers on every host is used. Where fewer than sixteen bytes are
+//! written, the remaining upper bytes of the destination are cleared.
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I16, I16X8, I32, I32X4, I64, I64X2, I8, I8X16};
@@ -43,12 +43,12 @@ pub(super) const fn lane_type(size: u8) -> Type {
 }
 
 /// Bits of a lane of `size`.
-const fn lane_bits(size: u8) -> u32 {
+pub(super) const fn lane_bits(size: u8) -> u32 {
     8_u32.wrapping_shl(size as u32 & 3)
 }
 
 /// The low `bits` bits of a lane set.
-const fn ones(bits: u32) -> u64 {
+pub(super) const fn ones(bits: u32) -> u64 {
     if bits >= 64 { u64::MAX } else { 1_u64.wrapping_shl(bits).wrapping_sub(1) }
 }
 
@@ -84,16 +84,21 @@ impl Lower<'_, '_, '_, '_> {
                 self.set_x(inst.rd, value);
                 return Ok(());
             }
-            Form::Lanes { op, size, q } => {
+            Form::Lanes { op, size, count, pick } => {
                 let ty = vector_type(size);
-                let (d, n, m) = (self.typed(rd, size), self.typed(rn, size), self.typed(rm, size));
+                let (d, n) = (self.typed(rd, size), self.typed(rn, size));
+                let m = match pick {
+                    Some(index) => self.broadcast_lane(rm, size, index),
+                    None => self.typed(rm, size),
+                };
                 let value = self.lane(op, ty, d, n, m);
-                let value = self.bytes(value);
-                self.half(value, q)
+                let bytes = self.bytes(value);
+                self.mask_width(bytes, size, count)
             }
             Form::FpLanes { op, double, count, pick } => self.fp_lanes(op, double, count, pick, rd, rn, rm),
             Form::Pairs { op, size, q } => self.pairs(op, size, q, rn, rm),
             Form::FpPairs { op, double, q } => self.fp_pairs(op, double, q, rn, rm),
+            Form::PairLong { size, q, signed, accumulate } => self.pair_long(size, q, signed, accumulate, rd, rn),
             Form::Reduce { op, size, q } => {
                 let n = self.v(rn);
                 let reduced = self.reduce(op, size, count(size, q), n);
@@ -106,8 +111,13 @@ impl Lower<'_, '_, '_, '_> {
             Form::FpWiden { upper } => self.fp_widen(upper, rn),
             Form::FpNarrow { upper } => self.fp_narrow(upper, rd, rn),
             Form::ReduceLong { size, q, signed } => self.reduce_long(size, q, signed, rn),
-            Form::Long { op, size, upper, signed, wide_n } => self.long(op, size, upper, signed, wide_n, rd, rn, rm),
-            Form::Narrow { shift, size, upper } => self.narrow_lanes(shift, size, upper, rd, rn),
+            Form::Long { op, size, count, upper, signed, wide_n, pick } => {
+                self.long(op, size, count, upper, signed, wide_n, pick, rd, rn, rm)
+            }
+            Form::Narrow { shift, size, count, upper, round, clamp } => {
+                self.narrow_lanes(shift, size, count, upper, round, clamp, rd, rn)
+            }
+            Form::HighHalf { sub, round, size, upper } => self.high_half(sub, round, size, upper, rd, rn, rm),
             Form::Shuffle { a, b, mask } => {
                 let (a, b) = (self.v(a), self.v(b));
                 self.shuffle(a, b, mask)
@@ -185,6 +195,26 @@ impl Lower<'_, '_, '_, '_> {
         self.as_lanes(constant, size)
     }
 
+    /// Lane `index` of `reg` (of `1 << size` bytes) broadcast to every lane of `vector_type(size)`.
+    fn broadcast_lane(&mut self, reg: u8, size: u8, index: u8) -> Value {
+        let bytes: u8 = 1_u8.wrapping_shl(size as u32 & 3);
+        let base = index.wrapping_mul(bytes);
+        let mask = core::array::from_fn(|i| base.wrapping_add((i as u8).checked_rem(bytes).unwrap_or(0)));
+        let v = self.v(reg);
+        let shuffled = self.shuffle(v, v, mask);
+        self.as_lanes(shuffled, size)
+    }
+
+    /// Clears lanes above `count` elements of `size`.
+    pub(super) fn mask_width(&mut self, bytes: Value, size: u8, count: u8) -> Value {
+        let bits = u32::from(count).wrapping_mul(lane_bits(size));
+        match bits {
+            128 => bytes,
+            64 => self.half(bytes, false),
+            _ => self.only_lane_0(bytes, bits),
+        }
+    }
+
     /// `value` with its upper half cleared, unless `q`.
     pub(super) fn half(&mut self, value: Value, q: bool) -> Value {
         if q {
@@ -225,9 +255,10 @@ impl Lower<'_, '_, '_, '_> {
         match op {
             Lane::Add => self.cx.builder.ins().iadd(n, m),
             Lane::Sub => self.cx.builder.ins().isub(n, m),
-            Lane::Mul => self.cx.builder.ins().imul(n, m),
-            Lane::Mla => { let p = self.cx.builder.ins().imul(n, m); self.cx.builder.ins().iadd(d, p) }
-            Lane::Mls => { let p = self.cx.builder.ins().imul(n, m); self.cx.builder.ins().isub(d, p) }
+            Lane::Mul => self.mul_lanes(ty, n, m),
+            Lane::Mla => { let p = self.mul_lanes(ty, n, m); self.cx.builder.ins().iadd(d, p) }
+            Lane::Mls => { let p = self.mul_lanes(ty, n, m); self.cx.builder.ins().isub(d, p) }
+            Lane::Pmul => self.pmul_lanes(ty, n, m),
             Lane::And => self.cx.builder.ins().band(n, m),
             Lane::Bic => self.cx.builder.ins().band_not(n, m),
             Lane::Orr => self.cx.builder.ins().bor(n, m),
@@ -253,13 +284,11 @@ impl Lower<'_, '_, '_, '_> {
             Lane::Umax => self.cx.builder.ins().umax(n, m),
             Lane::Umin => self.cx.builder.ins().umin(n, m),
             Lane::Sabd | Lane::Saba => {
-                let (high, low) = (self.cx.builder.ins().smax(n, m), self.cx.builder.ins().smin(n, m));
-                let diff = self.cx.builder.ins().isub(high, low);
+                let diff = self.abs_diff(ty, true, n, m);
                 if op == Lane::Saba { self.cx.builder.ins().iadd(d, diff) } else { diff }
             }
             Lane::Uabd | Lane::Uaba => {
-                let (high, low) = (self.cx.builder.ins().umax(n, m), self.cx.builder.ins().umin(n, m));
-                let diff = self.cx.builder.ins().isub(high, low);
+                let diff = self.abs_diff(ty, false, n, m);
                 if op == Lane::Uaba { self.cx.builder.ins().iadd(d, diff) } else { diff }
             }
             // Half the sum without its carry: the common bits and half the others; rounded
@@ -275,16 +304,44 @@ impl Lower<'_, '_, '_, '_> {
                     self.cx.builder.ins().isub(any, half)
                 }
             }
+            Lane::Shsub => self.hsub(true, n, m),
+            Lane::Uhsub => self.hsub(false, n, m),
+            Lane::Sqadd => self.sqadd(ty, n, m),
+            Lane::Uqadd => self.uqadd(ty, n, m),
+            Lane::Sqsub => self.sqsub(ty, n, m),
+            Lane::Uqsub => self.uqsub(ty, n, m),
+            Lane::Sqabs => self.sqabs_or_neg(ty, true, n),
+            Lane::Sqneg => self.sqabs_or_neg(ty, false, n),
+            Lane::Suqadd => self.suqadd(ty, d, n),
+            Lane::Usqadd => self.usqadd(ty, d, n),
+            Lane::Sqdmulh => self.sqdmulh(ty, false, n, m),
+            Lane::Sqrdmulh => self.sqdmulh(ty, true, n, m),
+            Lane::Sqdmull => self.sqdmull(ty, n, m),
+            Lane::Sqdmlal => { let p = self.sqdmull(ty, n, m); self.sqadd(ty, d, p) }
+            Lane::Sqdmlsl => { let p = self.sqdmull(ty, n, m); self.sqsub(ty, d, p) }
             Lane::Abs => self.cx.builder.ins().iabs(n),
             Lane::Neg => self.cx.builder.ins().ineg(n),
             Lane::Cnt => self.cx.builder.ins().popcnt(n),
+            Lane::Cls => self.cls_lanes(ty, n),
+            Lane::Clz => self.clz_lanes(ty, n),
+            Lane::Rbit => self.rbit_bytes(n),
             Lane::Shl(k) => self.shift_left(n, k),
             Lane::Ushr(k) => self.shift_right(n, k, false),
             Lane::Sshr(k) => self.shift_right(n, k, true),
+            Lane::Urshr(k) => self.round_shift_right(n, k, false),
+            Lane::Srshr(k) => self.round_shift_right(n, k, true),
             Lane::Usra(k) | Lane::Ssra(k) => {
                 let shifted = self.shift_right(n, k, op == Lane::Ssra(k));
                 self.cx.builder.ins().iadd(d, shifted)
             }
+            Lane::Ursra(k) | Lane::Srsra(k) => {
+                let shifted = self.round_shift_right(n, k, op == Lane::Srsra(k));
+                self.cx.builder.ins().iadd(d, shifted)
+            }
+            Lane::Sqshl(k) => self.sat_shift_left(ty, n, k, true, true),
+            Lane::Uqshl(k) => self.sat_shift_left(ty, n, k, false, false),
+            Lane::Sqshlu(k) => self.sat_shift_left(ty, n, k, true, false),
+            Lane::ShiftReg { signed, round, saturate } => self.shift_by_reg(ty, n, m, signed, round, saturate),
             Lane::Sli(k) => {
                 let kept = self.splat_const(ty, ones(k.into()));
                 let kept = self.cx.builder.ins().band(d, kept);
