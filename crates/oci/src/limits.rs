@@ -30,6 +30,9 @@ pub struct ImageLimits {
     pub max_path_bytes: usize,
     /// Layers of one pull downloaded at once. Default 3.
     pub parallel_downloads: usize,
+    /// Soft total-size cap for the on-disk unpacked image cache under `unpacked/`.
+    /// Setting this to `0` disables the on-disk unpacked image cache. Default 4 GiB.
+    pub max_unpacked_cache_bytes: u64,
 }
 
 impl Default for ImageLimits {
@@ -43,6 +46,7 @@ impl Default for ImageLimits {
             max_entries: 1_000_000,
             max_path_bytes: 4096,
             parallel_downloads: 3,
+            max_unpacked_cache_bytes: 4 << 30,
         }
     }
 }
@@ -57,6 +61,7 @@ impl ImageLimits {
             max_unpacked_bytes: self.max_unpacked_bytes,
             max_entries: self.max_entries,
             max_path_bytes: self.max_path_bytes,
+            max_seen_path_bytes: 0,
         }
     }
 }
@@ -69,6 +74,7 @@ pub struct UnpackBudget {
     max_unpacked_bytes: u64,
     max_entries: u64,
     max_path_bytes: usize,
+    max_seen_path_bytes: usize,
 }
 
 impl UnpackBudget {
@@ -76,6 +82,24 @@ impl UnpackBudget {
     #[must_use]
     pub fn bytes_left(&self) -> u64 {
         self.bytes_left
+    }
+
+    /// Decompressed tar stream bytes spent so far across layers.
+    #[must_use]
+    pub(crate) fn bytes_spent(&self) -> u64 {
+        self.max_unpacked_bytes.saturating_sub(self.bytes_left)
+    }
+
+    /// Tar entries spent so far across layers.
+    #[must_use]
+    pub(crate) fn entries_spent(&self) -> u64 {
+        self.max_entries.saturating_sub(self.entries_left)
+    }
+
+    /// Longest tar path or link target seen so far across layers.
+    #[must_use]
+    pub(crate) fn max_seen_path_bytes(&self) -> usize {
+        self.max_seen_path_bytes
     }
 
     pub(crate) fn spend_bytes(&mut self, n: u64) {
@@ -92,12 +116,15 @@ impl UnpackBudget {
         Ok(())
     }
 
-    pub(crate) fn check_path(&self, what: &str, len: usize) -> Result<(), String> {
+    pub(crate) fn check_path(&mut self, what: &str, len: usize) -> Result<(), String> {
         if len > self.max_path_bytes {
             return Err(format!(
                 "{what} of {len} bytes in a layer is longer than {} bytes (ImageLimits::max_path_bytes)",
                 self.max_path_bytes
             ));
+        }
+        if len > self.max_seen_path_bytes {
+            self.max_seen_path_bytes = len;
         }
         Ok(())
     }

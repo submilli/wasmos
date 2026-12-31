@@ -61,6 +61,53 @@ impl BaseImage {
         img
     }
 
+    #[must_use]
+    pub fn from_parts(
+        entries: BTreeMap<String, BaseEntry>,
+        env: Vec<String>,
+        entrypoint: Vec<String>,
+        cmd: Vec<String>,
+        workdir: String,
+    ) -> Self {
+        let mut img = Self {
+            entries,
+            env,
+            entrypoint,
+            cmd,
+            workdir,
+        };
+        img.ensure_default_skeleton();
+        img
+    }
+
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Approximate in-memory size of this base image in bytes (entry payloads, paths, targets,
+    /// and per-entry map overhead), used to bound in-memory image caches.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> u64 {
+        const ENTRY_OVERHEAD: u64 = 96;
+        let mut total = 0_u64;
+        for (path, entry) in &self.entries {
+            total = total
+                .saturating_add(ENTRY_OVERHEAD)
+                .saturating_add(u64::try_from(path.len()).unwrap_or(0));
+            match entry {
+                BaseEntry::Dir { .. } => {}
+                BaseEntry::File { data, .. } => {
+                    total = total.saturating_add(u64::try_from(data.len()).unwrap_or(0));
+                }
+                BaseEntry::Symlink { target, .. } => {
+                    total = total.saturating_add(u64::try_from(target.len()).unwrap_or(0));
+                }
+            }
+        }
+        total
+    }
+
     pub fn ensure_default_skeleton(&mut self) {
         for dir in [
             "/",

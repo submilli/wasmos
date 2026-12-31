@@ -65,18 +65,39 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = path;
+    let mut suffix = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 /// Validates bind mounts, refusing nonexistent host paths and any mount that overlaps the daemon's
-/// on-disk compilation cache or runtime socket directory (`docs/arch.md` §3.4, §16).
+/// on-disk compilation cache, unpacked image cache, or runtime socket directory
+/// (`docs/arch.md` §3.4, §12.5, §13.6, §16).
 pub(crate) fn validate_mounts(
     specs: &[MountSpec],
     cache_dir: Option<&Path>,
+    store_dir: &Path,
     runtime_dir: &Path,
 ) -> Result<Vec<Mount>, DaemonError> {
-    let canon_cache =
-        cache_dir.and_then(|p| fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())));
-    let canon_runtime = fs::canonicalize(runtime_dir)
-        .ok()
-        .unwrap_or_else(|| runtime_dir.to_path_buf());
+    let canon_cache = cache_dir.map(canonicalize_best_effort);
+    let canon_unpacked = canonicalize_best_effort(&store_dir.join("unpacked"));
+    let canon_runtime = canonicalize_best_effort(runtime_dir);
 
     let mut mounts = Vec::with_capacity(specs.len());
     for m in specs {
@@ -101,6 +122,16 @@ pub(crate) fn validate_mounts(
                     ),
                 ));
             }
+        }
+        if paths_overlap(&canon_mount, &canon_unpacked) {
+            return Err(DaemonError::remote(
+                ErrorCode::InvalidConfig,
+                format!(
+                    "bind mount `{}` overlaps the unpacked image cache `{}`",
+                    m.host_path.display(),
+                    canon_unpacked.display()
+                ),
+            ));
         }
         if canon_mount == canon_runtime || canon_runtime.starts_with(&canon_mount) {
             let sock = canon_runtime.join("wasmosd.sock");
@@ -131,7 +162,7 @@ pub(crate) fn prepare_rootfs_blocking(
     runtime_dir: PathBuf,
     spec: CreateSpec,
 ) -> Result<PreparedRootfs, DaemonError> {
-    let mounts = validate_mounts(&spec.mounts, cache_dir.as_deref(), &runtime_dir)?;
+    let mounts = validate_mounts(&spec.mounts, cache_dir.as_deref(), &store_dir, &runtime_dir)?;
     let cached = load_or_prepare_rootfs_blocking(image_cache, &store_dir, &spec.rootfs, false)?;
     let mut base_image = cached.base_image.clone();
     if !spec.files.is_empty() || !spec.symlinks.is_empty() {

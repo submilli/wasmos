@@ -15,6 +15,8 @@ use crate::ingest::{read_bounded, write_atomic, HashingReader, Staged};
 use crate::layer::BaseImageLayerExt;
 use crate::limits::ImageLimits;
 use crate::reference::ImageReference;
+use crate::unpacked_cache::{LoadReport, LoadSource};
+use crate::unpacked_codec::UnpackedStats;
 use crate::{parse_sha256_hex, verify_digest};
 
 /// Content-addressed OCI Image Layout v1.1 store.
@@ -130,7 +132,13 @@ impl ImageStore {
 
     #[must_use]
     pub fn has_reference(&self, image_ref: &str) -> bool {
-        ImageReference::parse(image_ref).is_ok_and(|parsed| self.ref_path(&parsed).is_file())
+        ImageReference::parse(image_ref).is_ok_and(|parsed| {
+            if parsed.tag.starts_with("sha256:") {
+                self.blob_path(&parsed.tag).is_ok_and(|p| p.is_file())
+            } else {
+                self.ref_path(&parsed).is_file()
+            }
+        })
     }
 
     /// Resolves an OCI tag or digest reference in this store to its `sha256:<64-hex>` manifest digest.
@@ -154,34 +162,78 @@ impl ImageStore {
         self.write_ref(&dst, &digest)
     }
 
-    /// Loads and unpacks all OCI layers in order into a [`BaseImage`] + [`OciRuntimeConfig`].
+    /// Loads and unpacks all OCI layers in order into a [`BaseImage`] + [`OciRuntimeConfig`],
+    /// reusing a verified on-disk unpacked snapshot when present (`unpacked/v1/`).
     /// Each layer is streamed from its blob, its digest checked as it is read; a path to a
     /// file is a rootfs archive, unpacked the same way.
     pub fn load(
         &self,
         image_or_path: &str,
     ) -> Result<(BaseImage, OciRuntimeConfig, Value), String> {
-        let mut budget = self.limits.unpack_budget();
+        let (base, cfg, doc, _) = self.load_with_report(image_or_path)?;
+        Ok((base, cfg, doc))
+    }
+
+    /// Same as [`ImageStore::load`], also returning whether the image came from the unpacked
+    /// disk cache or from unpacking OCI layers.
+    pub fn load_with_report(
+        &self,
+        image_or_path: &str,
+    ) -> Result<(BaseImage, OciRuntimeConfig, Value, LoadReport), String> {
         let direct = Path::new(image_or_path);
         if direct.is_file() {
+            let mut budget = self.limits.unpack_budget();
             let file = File::open(direct).map_err(|e| format!("open {image_or_path}: {e}"))?;
             let cfg = OciRuntimeConfig::default();
             let mut base = base_image_for(&cfg);
             base.apply_layer(BufReader::new(file), "", &mut budget)?;
             let val = cfg.to_oci_config_value(&[]);
-            return Ok((base, cfg, val));
+            let report = LoadReport {
+                source: LoadSource::Unpacked,
+                manifest_digest: None,
+                cache_key: None,
+                cache_bytes: None,
+            };
+            return Ok((base, cfg, val, report));
         }
 
         let parsed = ImageReference::parse(image_or_path)?;
         let manifest_digest = self.manifest_digest(image_or_path)?;
-        let manifest_doc = self.read_json(&manifest_digest, "manifest")?;
+        self.load_manifest_digest_with_report(&manifest_digest, &parsed.display())
+    }
+
+    /// Loads an OCI image by an already-resolved `manifest_digest` (`sha256:<64-hex>`),
+    /// eliminating tag-retagging TOCTOU races between resolution and lookup.
+    pub fn load_manifest_digest_with_report(
+        &self,
+        manifest_digest: &str,
+        display_ref: &str,
+    ) -> Result<(BaseImage, OciRuntimeConfig, Value, LoadReport), String> {
+        let manifest_doc = self.read_json(manifest_digest, "manifest")?;
         let config_digest = config_digest(&manifest_doc)?;
         let config_doc = self.read_json(&config_digest, "image config")?;
         let runtime_cfg = OciRuntimeConfig::from_oci_config_json(&config_doc);
-        runtime_cfg.ensure_wasm64_platform(&parsed.display())?;
+        runtime_cfg.ensure_wasm64_platform(display_ref)?;
 
-        let mut base = base_image_for(&runtime_cfg);
-        for layer in self.manifest_layers(&manifest_doc)? {
+        let layers = self.manifest_layers(&manifest_doc)?;
+        let (base, report) = self.load_or_fill_unpacked(
+            manifest_digest,
+            &config_digest,
+            &layers,
+            &runtime_cfg,
+            || self.unpack_layers(&layers, &runtime_cfg),
+        )?;
+        Ok((base, runtime_cfg, config_doc, report))
+    }
+
+    fn unpack_layers(
+        &self,
+        layers: &[LayerDesc],
+        runtime_cfg: &OciRuntimeConfig,
+    ) -> Result<(BaseImage, UnpackedStats), String> {
+        let mut budget = self.limits.unpack_budget();
+        let mut base = base_image_for(runtime_cfg);
+        for layer in layers {
             let path = self.blob_path(&layer.digest)?;
             let file =
                 File::open(&path).map_err(|e| format!("read layer {}: {e}", layer.digest))?;
@@ -192,7 +244,12 @@ impl ImageStore {
                 .finish(&layer.digest)
                 .map_err(|e| format!("layer {}: {e}", layer.digest))?;
         }
-        Ok((base, runtime_cfg, config_doc))
+        let stats = UnpackedStats {
+            unpacked_tar_bytes: budget.bytes_spent(),
+            tar_entry_count: budget.entries_spent(),
+            max_seen_path_bytes: u32::try_from(budget.max_seen_path_bytes()).unwrap_or(u32::MAX),
+        };
+        Ok((base, stats))
     }
 
     fn read_json(&self, digest: &str, what: &str) -> Result<Value, String> {

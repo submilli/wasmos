@@ -1442,6 +1442,7 @@ name = "wasmos-oci"
 version = "0.2.14"
 dependencies = [
  "base64 0.22.1",
+ "crc32fast",
  "flate2",
  "serde",
  "serde_json",

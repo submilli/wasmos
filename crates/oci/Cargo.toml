@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 wasmos-kernel = { path = "../kernel" }
 base64 = "0.22"
+crc32fast = "1"
 flate2 = "1.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

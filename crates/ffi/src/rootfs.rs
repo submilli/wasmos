@@ -56,12 +56,34 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = path;
+    let mut suffix = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 pub(crate) fn validate_mounts(
     specs: &[MountSpec],
     cache_dir: Option<&Path>,
+    store_dir: &Path,
 ) -> Result<Vec<Mount>, FfiError> {
-    let canon_cache =
-        cache_dir.and_then(|p| fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())));
+    let canon_cache = cache_dir.map(canonicalize_best_effort);
+    let canon_unpacked = canonicalize_best_effort(&store_dir.join("unpacked"));
     let mut mounts = Vec::with_capacity(specs.len());
     for m in specs {
         if !m.host_path.exists() {
@@ -84,6 +106,13 @@ pub(crate) fn validate_mounts(
                     cache.display()
                 )));
             }
+        }
+        if paths_overlap(&canon_mount, &canon_unpacked) {
+            return Err(FfiError::invalid_config(format!(
+                "bind mount `{}` overlaps the unpacked image cache `{}`",
+                m.host_path.display(),
+                canon_unpacked.display()
+            )));
         }
         mounts.push(Mount::host_path(
             &m.guest_path,
@@ -259,7 +288,7 @@ pub(crate) fn resolve_os_boot(
     spec: &FfiOsSpec,
     overlay_files: &[(String, u32, Vec<u8>)],
 ) -> Result<ResolvedOsBoot, FfiError> {
-    let mounts = validate_mounts(&spec.mounts, host.cache_dir.as_deref())?;
+    let mounts = validate_mounts(&spec.mounts, host.cache_dir.as_deref(), &host.store_dir)?;
     let (mut base_image, oci_cfg) = match &spec.rootfs {
         FfiRootfsRef::Empty => {
             let mut img = BaseImage::new();

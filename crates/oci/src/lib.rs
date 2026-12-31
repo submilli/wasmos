@@ -9,7 +9,8 @@
 //! - `blobs/sha256/<64-hex>`: content-addressed manifests, image configs, and layer tarballs
 //! - `refs/<registry>/<repository>/<tag>`: manifest digest (`sha256:<64-hex>`)
 //! - `ingest/`: files being written, each renamed into place when whole
-//! - `locks/<64-hex>`: the lock of a blob being downloaded
+//! - `locks/<name>`: advisory locks for in-flight blob downloads and unpacked cache fills
+//! - `unpacked/v1/<aa>/<key>.img`: bounded on-disk cache of verified unpacked base images
 
 pub mod archive;
 pub mod config;
@@ -22,6 +23,8 @@ pub mod reference;
 pub mod registry;
 pub mod store;
 pub mod transport;
+mod unpacked_cache;
+mod unpacked_codec;
 
 #[cfg(test)]
 mod test_support;
@@ -37,6 +40,8 @@ pub use store::ImageStore;
 pub use transport::{
     HttpRequest, HttpResponse, MockReply, MockTransport, RegistryTransport, Timeouts, UreqTransport,
 };
+pub use unpacked_cache::{LoadReport, LoadSource, UnpackedCacheStats};
+pub use unpacked_codec::UNPACKED_CACHE_FORMAT_VERSION;
 
 /// Validates and strips the `sha256:` prefix from a 64-hex-character SHA-256 digest string.
 pub fn parse_sha256_hex(digest: &str) -> Result<&str, String> {

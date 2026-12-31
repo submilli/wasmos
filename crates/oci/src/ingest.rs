@@ -25,14 +25,21 @@ static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct Staged {
     file: Option<File>,
     path: PathBuf,
-    hasher: Sha256,
+    hasher: Option<Sha256>,
     len: u64,
 }
 
 impl Staged {
     pub(crate) fn create(root: &Path) -> Result<Self, String> {
-        let dir = root.join("ingest");
-        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        Self::create_in(&root.join("ingest"), true)
+    }
+
+    pub(crate) fn create_unhashed_in(dir: &Path) -> Result<Self, String> {
+        Self::create_in(dir, false)
+    }
+
+    fn create_in(dir: &Path, hash: bool) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let pid = std::process::id();
         for _ in 0..MAX_NAME_TRIES {
             let seq = NEXT_NAME.fetch_add(1, Ordering::Relaxed);
@@ -42,7 +49,7 @@ impl Staged {
                     return Ok(Self {
                         file: Some(file),
                         path,
-                        hasher: Sha256::new(),
+                        hasher: hash.then(Sha256::new),
                         len: 0,
                     });
                 }
@@ -60,7 +67,11 @@ impl Staged {
 
     /// `sha256:<hex>` of what was written.
     pub(crate) fn digest(&self) -> String {
-        format!("sha256:{}", hex_lower(&self.hasher.clone().finalize()))
+        let digest = self
+            .hasher
+            .as_ref()
+            .map_or_else(|| Sha256::new().finalize(), |h| h.clone().finalize());
+        format!("sha256:{}", hex_lower(&digest))
     }
 
     /// The file as written so far, to read back before it is committed.
@@ -77,6 +88,20 @@ impl Staged {
             file.sync_all()
                 .map_err(|e| format!("sync {}: {e}", self.path.display()))?;
         }
+        self.rename_to(dst)
+    }
+
+    /// Flushes buffered writes and atomically renames into `dst` without a hardware disk
+    /// barrier (`F_FULLFSYNC`), used for regenerable, checksummed cache artifacts.
+    pub(crate) fn commit_cache(mut self, dst: &Path) -> Result<(), String> {
+        if let Some(mut file) = self.file.take() {
+            file.flush()
+                .map_err(|e| format!("flush {}: {e}", self.path.display()))?;
+        }
+        self.rename_to(dst)
+    }
+
+    fn rename_to(&mut self, dst: &Path) -> Result<(), String> {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
@@ -94,7 +119,9 @@ impl Write for Staged {
             .ok_or_else(|| io::Error::other("staged file committed"))?;
         let n = file.write(buf)?;
         let written = buf.get(..n).unwrap_or_default();
-        self.hasher.update(written);
+        if let Some(hasher) = self.hasher.as_mut() {
+            hasher.update(written);
+        }
         self.len = self
             .len
             .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
