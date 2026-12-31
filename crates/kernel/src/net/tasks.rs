@@ -13,13 +13,15 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
-use crate::fault::FaultLatch;
+use crate::fault::{Contained, FaultLatch};
 
 /// Interest bit requesting host read/EOF readiness notification.
 pub(super) const ARM_READ: u8 = 1 << 0;
@@ -116,6 +118,29 @@ impl Drop for LiveTaskGuard {
     }
 }
 
+/// Runs a contained host socket future behind [`LiveTaskGuard`] with deterministic drop order.
+///
+/// An `async move { let _guard = guard; contained.await; }` block drops captured variables in
+/// capture order when aborted before its first poll (`guard` before `contained`), which would
+/// wake [`SocketTaskRegistry::wait_all_stopped`] while the task still holds its host socket.
+struct GuardedSocketTask {
+    // Field drop order is load-bearing (RFC 1857): `fut` drops first so every host socket
+    // owned by the task is closed before `_guard` decrements `live` and wakes waiters.
+    fut: Contained<()>,
+    _guard: LiveTaskGuard,
+}
+
+impl Future for GuardedSocketTask {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        match Pin::new(&mut self.fut).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(_) => Poll::Ready(()),
+        }
+    }
+}
+
 impl SocketTaskRegistry {
     #[must_use]
     pub fn new() -> Self {
@@ -163,10 +188,7 @@ impl SocketTaskRegistry {
         // A panic in the task would otherwise end it unseen, and leave the socket it served
         // silent for good (`docs/arch.md` §13.3).
         let contained = self.shared.fault.contain("a host socket task", fut);
-        let join_handle = rt.spawn(async move {
-            let _guard = guard;
-            contained.await;
-        });
+        let join_handle = rt.spawn(GuardedSocketTask { fut: contained, _guard: guard });
         let abort_handle = join_handle.abort_handle();
 
         let abort_now = {
@@ -310,6 +332,44 @@ mod tests {
         reg.wait_all_stopped().await;
         assert_eq!(reg.active_tasks(), 0);
         assert!(reg.spawn(std::future::pending::<()>()).is_none());
+    }
+
+    #[tokio::test]
+    async fn aborted_before_first_poll_drops_future_before_releasing_wait_all_stopped() {
+        use std::sync::atomic::AtomicBool;
+
+        struct DropOrderProbe {
+            reg: SocketTaskRegistry,
+            dropped_while_active: Arc<AtomicBool>,
+        }
+
+        impl Drop for DropOrderProbe {
+            fn drop(&mut self) {
+                if self.reg.active_tasks() > 0 {
+                    self.dropped_while_active.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let reg = SocketTaskRegistry::new();
+        let dropped_while_active = Arc::new(AtomicBool::new(false));
+        let probe = DropOrderProbe {
+            reg: reg.clone(),
+            dropped_while_active: Arc::clone(&dropped_while_active),
+        };
+        // Abort immediately without yielding so the spawned task is dropped before its first poll.
+        let handle = reg.spawn(async move {
+            let _keep = probe;
+            std::future::pending::<()>().await;
+        });
+        assert!(handle.is_some());
+        reg.abort_all();
+        reg.wait_all_stopped().await;
+        assert_eq!(reg.active_tasks(), 0);
+        assert!(
+            dropped_while_active.load(Ordering::Acquire),
+            "future resources must drop before LiveTaskGuard wakes wait_all_stopped"
+        );
     }
 
     #[test]
