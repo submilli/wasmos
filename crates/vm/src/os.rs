@@ -173,7 +173,20 @@ impl Os {
             .boot
             .take()
             .ok_or(KernelBug::Invariant("an OS boots once"))?;
-        let (mut os, boot, resolved) = self.mount_and_resolve(boot).await?;
+        let (mut os, mut boot, mut resolved) = self.mount_and_resolve(boot).await?;
+        if let Some(snap_cfg) = boot.runtime_snapshot.take() {
+            let boot_pid = os.main_pid();
+            crate::runtime_snapshot::compat::apply_runtime_snapshot(
+                &mut os,
+                boot_pid,
+                &resolved.exe,
+                &resolved.bytes,
+                &mut resolved.argv,
+                &boot.env,
+                snap_cfg,
+            )
+            .await?;
+        }
         let (module, target_header) = os.host.compile_cached_arc(&resolved.bytes, Some(&resolved.exe))?;
         // From here guest code can run (a start function, then the process): the Host's epoch
         // ticks for this OS. Not earlier, so compiling does not keep the ticker awake.

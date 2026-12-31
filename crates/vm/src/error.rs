@@ -25,6 +25,7 @@ use wasmos_kernel::tty::WinSize;
 
 use crate::admission::Oversubscribed;
 use crate::metrics::SchedulerMetrics;
+use crate::runtime_snapshot::RuntimeRestoreStatus;
 
 /// CLI exit code for [`OsOutcome::Deadlocked`] (`docs/arch.md` §12.3; `docs/arch-plan.md` M2-09).
 pub const DEADLOCK_EXIT_CODE: i32 = 125;
@@ -347,6 +348,8 @@ pub struct RunOutput {
     pub scheduler_metrics: SchedulerMetrics,
     /// Number of times a memory charge hit the OS limit during this run (`docs/arch.md` §6.4).
     pub oom_count: u64,
+    /// Outcome of initialized language-runtime snapshot restoration (`docs/arch.md` §13.8).
+    pub runtime_restore: RuntimeRestoreStatus,
 }
 
 impl RunOutput {

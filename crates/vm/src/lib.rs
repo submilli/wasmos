@@ -57,6 +57,7 @@ pub(crate) mod os_shutdown;
 pub(crate) mod os_instance;
 pub(crate) mod process_vm;
 pub mod run_queue;
+pub mod runtime_snapshot;
 pub(crate) mod aarch64_tier;
 pub(crate) mod tier;
 pub(crate) mod safepoint;
@@ -120,6 +121,12 @@ pub use wasmos_kernel::console::{
 pub use os_handle::{OsHandle, OsState};
 pub use os_registry::{OsId, OsInfo};
 pub use run_queue::VmRunState;
+pub use runtime_snapshot::{
+    DEFAULT_NODE_EXE_PATH, DEFAULT_PREPARE_MEMORY_MAX, DEFAULT_PREPARE_TIMEOUT,
+    MAX_RUNTIME_SNAPSHOT_BYTES, NODE_GUEST_ARCH, NODE_SNAPSHOT_GUEST_PATH, NodeRestorePlan,
+    NodeSnapshotOptions, RuntimeCompatKey, RuntimeKind, RuntimeRestoreMode, RuntimeRestoreStatus,
+    RuntimeSnapshot, RuntimeSnapshotConfig, RuntimeSnapshotError,
+};
 pub use state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 pub use thread_ctx::ThreadLinkMode;
 pub use wasmos_abi::image::ImageFormat;

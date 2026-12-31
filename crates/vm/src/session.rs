@@ -37,6 +37,7 @@ use crate::os_config::OsConfig;
 use crate::os_instance::OsParts;
 use crate::os_registry::Admission;
 use crate::run_queue::OsRunQueue;
+use crate::runtime_snapshot::RuntimeSnapshotConfig;
 
 /// What [`Os::start`] still needs from the configuration once the kernel state exists
 /// (`crate::os`).
@@ -47,6 +48,7 @@ pub(crate) struct BootSpec {
     pub(crate) mounts: Vec<Mount>,
     pub(crate) init: bool,
     pub(crate) tty: bool,
+    pub(crate) runtime_snapshot: Option<RuntimeSnapshotConfig>,
 }
 
 /// The main process's executable, found and compiled: what its `ProcessVm` is loaded from and
@@ -255,6 +257,7 @@ pub(crate) fn build_os(
             mounts: config.mounts,
             init: config.init,
             tty: tty_enabled,
+            runtime_snapshot: config.runtime_snapshot,
         },
     }))
 }
@@ -371,5 +374,6 @@ pub(crate) fn collect_run_output(os: &Os, bug: Option<KernelBug>) -> RunOutput {
         main_fork_info: os.main_fork_info(),
         scheduler_metrics: os.scheduler_metrics(),
         oom_count: os.oom_count(),
+        runtime_restore: os.runtime_restore_status(),
     }
 }

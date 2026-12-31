@@ -42,6 +42,7 @@ use crate::host_limits::HostLimits;
 use crate::linker::build_shared_linker;
 use crate::module_cache::{CompileCtx, ModuleCache, ModuleCacheStats};
 use crate::os_registry::{OsId, OsInfo, OsRegistry};
+use crate::runtime_snapshot::compat::ArcSha256Cache;
 use crate::tier::RegionModules;
 use crate::state::StoreData;
 
@@ -96,6 +97,7 @@ pub struct Host {
     engine_config_hash: [u8; 32],
     linker: Linker<StoreData>,
     module_cache: ModuleCache,
+    arc_hashes: ArcSha256Cache,
     /// Translated regions of generated RV64 code, by what they were translated from
     /// (`docs/arch.md` §8.13).
     region_modules: RegionModules,
@@ -282,6 +284,7 @@ impl Host {
             engine_config_hash,
             linker,
             module_cache,
+            arc_hashes: ArcSha256Cache::default(),
             region_modules: RegionModules::default(),
             disk_cache,
             ticker,
@@ -427,6 +430,10 @@ impl Host {
         label: Option<&str>,
     ) -> VmResult<(Module, TargetHeader)> {
         self.module_cache.compile_or_get_arc(&self.compile_ctx(), wasm_bytes, label)
+    }
+
+    pub(crate) fn content_sha256_arc(&self, bytes: &Arc<[u8]>) -> [u8; 32] {
+        self.arc_hashes.sha256(bytes)
     }
 
     /// Returns `(hits, misses)` for the on-disk compilation cache, if enabled.

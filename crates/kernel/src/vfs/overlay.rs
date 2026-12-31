@@ -162,6 +162,12 @@ impl OverlayTmpFs {
         }
     }
 
+    /// Seeds an immutable shared file into the overlay without charging the guest's memory budget.
+    pub fn seed_readonly_file(&mut self, path: &str, mode: u32, data: Arc<[u8]>) {
+        let entry = BaseEntry::File { mode: mode & 0o555, uid: 0, gid: 0, mtime: DEFAULT_MTIME, data };
+        self.seed_entry(path, &entry);
+    }
+
     pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
         self.clock = clock;
     }

@@ -173,6 +173,11 @@ impl Vfs {
         DevFs::is_builtin(norm_path) || self.pts.slave_index(norm_path).is_some()
     }
 
+    /// Seeds an immutable shared file into the overlay (zero-copy `Arc<[u8]>`, uncharged).
+    pub fn seed_readonly_file(&mut self, path: &str, mode: u32, data: Arc<[u8]>) {
+        self.overlay.seed_readonly_file(&normalize_lexical(path), mode, data);
+    }
+
     pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
         self.overlay.set_clock(clock);
     }

@@ -19,6 +19,7 @@ use crate::aarch64_report::A64NativeInspection;
 use crate::error::KernelError;
 use crate::host::Host;
 use crate::os::Os;
+use crate::runtime_snapshot::RuntimeRestoreStatus;
 use crate::elf_image::ElfArch;
 
 /// The main process of an [`Os`]: the one whose exit ends the run (PID 1, or PID 2 under the
@@ -26,11 +27,16 @@ use crate::elf_image::ElfArch;
 pub(crate) struct MainProcess {
     pid: i32,
     fork_info: Mutex<Option<ProcessForkInfo>>,
+    runtime_restore: Mutex<RuntimeRestoreStatus>,
 }
 
 impl MainProcess {
     pub(crate) const fn new(pid: i32) -> Self {
-        Self { pid, fork_info: Mutex::new(None) }
+        Self {
+            pid,
+            fork_info: Mutex::new(None),
+            runtime_restore: Mutex::new(RuntimeRestoreStatus::NotConfigured),
+        }
     }
 }
 
@@ -43,7 +49,23 @@ impl Os {
 
     /// Records which process is the main one, once booting has decided it.
     pub(crate) fn set_main_pid(&mut self, pid: i32) {
-        self.main = MainProcess::new(pid);
+        self.main.pid = pid;
+        *self.main.fork_info.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Records the runtime-snapshot restore outcome decided during [`Os::start`].
+    pub(crate) fn note_runtime_restore(&self, status: RuntimeRestoreStatus) {
+        *self.main.runtime_restore.lock().unwrap_or_else(PoisonError::into_inner) = status;
+    }
+
+    /// Returns the runtime-snapshot restore outcome for this OS (`docs/arch.md` §13.8).
+    #[must_use]
+    pub fn runtime_restore_status(&self) -> RuntimeRestoreStatus {
+        self.main
+            .runtime_restore
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Records `info` as the main process's fork classification if `pid` is the main process.

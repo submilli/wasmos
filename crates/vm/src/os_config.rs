@@ -24,6 +24,7 @@ use crate::error::KernelError;
 use crate::host_caps::{HostClock, HostEntropy};
 use crate::host_fs::Mount;
 use crate::host_net::TokioHostNet;
+use crate::runtime_snapshot::RuntimeSnapshotConfig;
 use crate::state::StoreResourceLimits;
 use crate::vnet::Attachment;
 
@@ -157,6 +158,9 @@ pub struct OsConfig {
     pub entropy: Arc<dyn Entropy>,
     /// Standard input, output and error of the main process.
     pub console: Console,
+    /// Optional verified initialized language-runtime snapshot to restore into this OS
+    /// (`docs/arch.md` §13.8). `None` runs the normal cold startup path.
+    pub runtime_snapshot: Option<RuntimeSnapshotConfig>,
 }
 
 impl Default for OsConfig {
@@ -183,6 +187,7 @@ impl Default for OsConfig {
             clock: Arc::new(HostClock::new()),
             entropy: Arc::new(HostEntropy),
             console: Console::default(),
+            runtime_snapshot: None,
         }
     }
 }
