@@ -60,7 +60,7 @@ impl InstanceData {
     /// `memory.grow` of compiled code: the size before in pages, or all ones.
     pub(crate) fn grow_memory(&self, memory: u32, delta: u64) -> u64 {
         let memory = usize::try_from(memory).ok().and_then(|index| self.memories.get(index));
-        memory.and_then(|(_, memory)| memory.grow(delta)).map_or(u64::MAX, u64::from)
+        memory.and_then(|(_, memory)| memory.grow(delta)).unwrap_or(u64::MAX)
     }
 
     /// The address of the record of function `func`: what a table element that refers to

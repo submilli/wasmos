@@ -7,7 +7,8 @@
 //!   protection changed from outside (`docs/arch.md` §8.16).
 //!
 //! And one for the Wasm engine (`docs/wasm-engine.md` §9.2), in [`wasm_diff`]:
-//! - [`fuzz_wasm_diff`]: a generated module of WebAssembly 1.0 does the same in
+//! - [`fuzz_wasm_diff`]: a generated module of what the engine has (WebAssembly 1.0,
+//!   `memory64`, tail calls, the atomic instructions) does the same in
 //!   `wasmos-wasm-engine` and in upstream Wasmtime.
 
 #![forbid(unsafe_code)]

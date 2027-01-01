@@ -7,6 +7,7 @@
 //! and written without a panic. The other half, how memories, globals, tables and calls are
 //! reached, is [`env`] and is not a port.
 
+mod atomics;
 mod control;
 mod env;
 mod memory;
@@ -170,6 +171,27 @@ impl Cx<'_, '_> {
                 self.s.popn(params)?;
                 self.s.values.extend(results);
             }
+            Operator::ReturnCall { function_index } => {
+                let params = self
+                    .env
+                    .desc
+                    .func_type(*function_index)
+                    .ok_or(CompileError::Internal("a call of an unknown function"))?
+                    .params()
+                    .len();
+                let args = self.s.peekn(params)?.to_vec();
+                self.env.return_call(&mut self.b, *function_index, &args)?;
+                self.s.popn(params)?;
+                self.s.reachable = false;
+            }
+            Operator::ReturnCallIndirect { type_index, table_index } => {
+                let params = self.env.func_type(*type_index)?.params().len();
+                let index = self.s.pop1()?;
+                let args = self.s.peekn(params)?.to_vec();
+                self.env.return_call_indirect(&mut self.b, *table_index, *type_index, index, &args)?;
+                self.s.popn(params)?;
+                self.s.reachable = false;
+            }
             Operator::Unreachable
             | Operator::Block { .. }
             | Operator::Loop { .. }
@@ -181,7 +203,7 @@ impl Cx<'_, '_> {
             | Operator::BrTable { .. }
             | Operator::Return => control::operator(self, op)?,
             _ => {
-                if !memory::operator(self, op)? {
+                if !memory::operator(self, op)? && !atomics::operator(self, op)? {
                     numeric::operator(self, op)?;
                 }
             }

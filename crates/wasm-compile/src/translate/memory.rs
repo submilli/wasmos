@@ -13,7 +13,7 @@ use crate::trap::TrapCode;
 
 /// The flags of an access to guest memory: little-endian, and a fault is an access out of
 /// bounds.
-fn guest() -> MemFlagsData {
+pub(super) fn guest() -> MemFlagsData {
     MemFlagsData::new()
         .with_endianness(cranelift_codegen::ir::Endianness::Little)
         .with_trap_code(Some(TrapCode::MemoryOutOfBounds.to_ir()))

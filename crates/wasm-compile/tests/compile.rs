@@ -4,7 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use wasmos_wasm_compile::layout::{self, GlobalPlace, MemoryPlan};
-use wasmos_wasm_compile::{CompileError, Compiler, FuncType, Options, TrapCode, ValType};
+use wasmos_wasm_compile::{
+    AddrType, CompileError, Compiler, FuncType, Options, TrapCode, ValType,
+};
 
 fn compiler() -> Compiler {
     Compiler::for_host(&Options::default()).unwrap()
@@ -45,7 +47,29 @@ fn the_thread_context_is_the_documented_one() {
     assert_eq!((layout::func_ref::TYPE_ID, layout::func_ref::SIZE), (16, 32));
     assert_eq!(layout::VALUE_SLOT, 16);
     assert_eq!(MemoryPlan::default().guard, MemoryPlan::FULL_GUARD);
-    assert_eq!(MemoryPlan::default().reservation(), Some((1 << 33) + 65536));
+    let plan = MemoryPlan::default();
+    assert_eq!(plan.mapping(AddrType::I32), Some((1 << 33) + 65536));
+    assert_eq!(plan.mapping(AddrType::I64), Some((1 << 34) + (1 << 32) + 65536));
+}
+
+#[test]
+fn a_plan_admits_only_the_memory_it_describes() {
+    let plan = MemoryPlan { guard: 0x1_0000, reservation64: 1 << 30 };
+    assert!(plan.admits(AddrType::I32, 1 << 32, 0x1_0000));
+    assert!(plan.admits(AddrType::I64, 1 << 30, 0x1_0000));
+    // A longer guard is more than was asked for; a shorter one is less.
+    assert!(plan.admits(AddrType::I64, 1 << 30, 0x2_0000));
+    assert!(!plan.admits(AddrType::I64, 1 << 30, 0xf000));
+    // Compiled code clamps an index to the plan's reservation, so no other will do.
+    assert!(!plan.admits(AddrType::I64, 1 << 31, 0x1_0000));
+    assert!(!plan.admits(AddrType::I32, 1 << 30, 0x1_0000));
+    // Not a power of two, less than a page of memory, and past the address space.
+    for reservation64 in [3 << 29, 0x8000, 0] {
+        let plan = MemoryPlan { guard: 0x1_0000, reservation64 };
+        assert!(!plan.admits(AddrType::I64, reservation64, 0x1_0000), "{reservation64:#x}");
+    }
+    let plan = MemoryPlan { guard: u64::MAX, reservation64: 1 << 30 };
+    assert!(!plan.admits(AddrType::I64, 1 << 30, u64::MAX));
 }
 
 #[test]
@@ -116,15 +140,73 @@ fn compiling_in_parallel_gives_one_result() {
 fn a_small_guard_compiles_a_comparison() {
     let far = wasm("(module (memory 1) (func (param i32) (result i32) (i32.load offset=0x10000 (local.get 0))))");
     let guarded = compiler().compile(&far).unwrap();
-    let small = Options { memory: MemoryPlan { guard: 0x1000 }, ..Options::default() };
+    let small = MemoryPlan { guard: 0x1000, ..MemoryPlan::default() };
+    let small = Options { memory: small, ..Options::default() };
     let compared = Compiler::for_host(&small).unwrap().compile(&far).unwrap();
     assert_eq!(Compiler::for_host(&small).unwrap().memory_plan().guard, 0x1000);
     // The comparison is code, and a trap site of its own.
     assert!(compared.code.text.len() > guarded.code.text.len());
-    let sites = |code: &wasmos_wasm_compile::Code| {
-        code.traps.iter().filter(|site| site.code == TrapCode::MemoryOutOfBounds).count()
+    assert!(out_of_bounds_sites(&compared.code) > out_of_bounds_sites(&guarded.code));
+}
+
+fn out_of_bounds_sites(code: &wasmos_wasm_compile::Code) -> usize {
+    code.traps.iter().filter(|site| site.code == TrapCode::MemoryOutOfBounds).count()
+}
+
+/// The two forms of an access to a memory indexed by `i64` (`docs/wasm-engine.md` §3.4).
+#[test]
+fn a_64_bit_index_is_clamped_or_compared() {
+    let load = |offset: u64| {
+        wasm(&format!(
+            "(module (memory i64 1) (func (param i64) (result i32) (i32.load offset={offset} (local.get 0))))"
+        ))
     };
-    assert!(sites(&compared.code) > sites(&guarded.code));
+    let compiler = compiler();
+    let guard = compiler.memory_plan().guard;
+    // Within the guard: the only place that can trap is the access itself.
+    for offset in [0, 8, guard - 4] {
+        let code = compiler.compile(&load(offset)).unwrap().code;
+        assert_eq!(out_of_bounds_sites(&code), 1, "offset {offset:#x}");
+    }
+    // Past it: the sum that can overflow, the comparison, and the access. An offset that
+    // no index can make fit has a sum more.
+    for (offset, sites) in [(guard - 3, 3), (1 << 40, 3), (u64::MAX - 3, 4), (u64::MAX, 4)] {
+        let code = compiler.compile(&load(offset)).unwrap().code;
+        assert_eq!(out_of_bounds_sites(&code), sites, "offset {offset:#x}");
+    }
+    // An `i32` index cannot pass its reservation, so nothing is clamped: the same access
+    // is less code.
+    let narrow = wasm("(module (memory 1) (func (param i32) (result i32) (i32.load (local.get 0))))");
+    let narrow = compiler.compile(&narrow).unwrap().code.text.len();
+    assert!(compiler.compile(&load(0)).unwrap().code.text.len() > narrow);
+}
+
+#[test]
+fn tail_calls_and_atomics_compile() {
+    let module = wasm(
+        r#"(module
+          (type $t (func (param i64) (result i64)))
+          (import "env" "f" (func $imported (type $t)))
+          (table i64 2 funcref)
+          (memory i64 1)
+          (elem (i64.const 0) $direct $imported)
+          (func $direct (type $t) (return_call $direct (local.get 0)))
+          (func (type $t) (return_call $imported (local.get 0)))
+          (func (type $t) (return_call_indirect (type $t) (local.get 0) (local.get 0)))
+          (func (param i64) (result i32)
+            (i32.atomic.rmw.cmpxchg (local.get 0) (i32.const 1) (i32.const 2)))
+          (func (param i64) (result i32)
+            (memory.atomic.notify (local.get 0) (i32.const 1)))
+          (func (param i64) (result i32)
+            (memory.atomic.wait64 (local.get 0) (i64.const 1) (i64.const -1))))"#,
+    );
+    let code = compiler().compile(&module).unwrap().code;
+    let sites = |wanted: TrapCode| code.traps.iter().filter(|site| site.code == wanted).count();
+    // One test of alignment in each of the three atomic functions, and one `wait` that
+    // cannot do anything else.
+    assert_eq!(sites(TrapCode::UnalignedAtomic), 3);
+    assert_eq!(sites(TrapCode::ExpectedSharedMemory), 1);
+    assert_eq!(sites(TrapCode::UndefinedElement), 1);
 }
 
 #[test]
@@ -149,10 +231,9 @@ fn a_module_of_a_later_proposal_is_refused() {
         ("reference types", "(module (func (param externref)))"),
         ("a second table", "(module (table 1 funcref) (table 1 funcref))"),
         ("a second memory", "(module (memory 1) (memory 1))"),
-        ("a 64-bit memory", "(module (memory i64 1))"),
         ("a shared memory", "(module (memory 1 1 shared))"),
         ("SIMD", "(module (func (result v128) (v128.const i64x2 0 0)))"),
-        ("a tail call", "(module (func $f (return_call $f)))"),
+        ("a memory of other pages", "(module (memory 1 (pagesize 1)))"),
         ("an exported mutable global", r#"(module (global (export "g") (mut i32) (i32.const 0)))"#),
         ("an extended constant", "(module (global i32 (i32.add (i32.const 1) (i32.const 2))))"),
     ];

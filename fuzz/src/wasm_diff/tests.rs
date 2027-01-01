@@ -1,8 +1,15 @@
 //! The harness, run on inputs that are made here: it has to find modules to compare, and the
 //! two engines have to agree on every one.
 
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(clippy::arithmetic_side_effects)]
+
+use wasmparser::{Parser, Payload, Validator, WasmFeatures};
+
+use super::generate::Call;
 use super::{
-    compare, compare_wasm_engines, plan, Compared, Instantiated, Outcome, Trace, Trap, Value,
+    compare, compare_wasm_engines, ours, plan, upstream, Compared, Instantiated, Outcome, Plan,
+    Trace, Trap, Value,
 };
 
 /// SplitMix64: the bytes of input number `seed`.
@@ -20,19 +27,199 @@ fn input(seed: u64, len: usize) -> Vec<u8> {
     bytes
 }
 
+/// What a generated module has of the proposals: a memory indexed by `i64`, a tail call, an
+/// atomic instruction. `None` if one of its memories is shared.
+fn proposals(wasm: &[u8]) -> Option<[bool; 3]> {
+    let mut has = [false; 3];
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload.ok()? {
+            Payload::MemorySection(reader) => {
+                for memory in reader {
+                    let memory = memory.ok()?;
+                    if memory.shared {
+                        return None;
+                    }
+                    has[0] |= memory.memory64;
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                for op in body.get_operators_reader().ok()? {
+                    let name = format!("{:?}", op.ok()?);
+                    has[1] |= name.starts_with("ReturnCall");
+                    has[2] |= name.contains("Atomic");
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(has)
+}
+
 #[test]
-fn a_generated_module_is_of_webassembly_1_0_and_exports_what_is_compared() {
-    let features = wasmparser::WasmFeatures::MVP;
+fn a_generated_module_is_of_what_the_engine_has_and_exports_what_is_compared() {
+    let features = WasmFeatures::MVP
+        | WasmFeatures::MEMORY64
+        | WasmFeatures::TAIL_CALL
+        | WasmFeatures::THREADS;
     let mut made = 0usize;
+    let mut with = [0usize; 3];
     for seed in 0..200 {
         let Some(plan) = plan(&input(seed, 2048)) else { continue };
-        let valid = wasmparser::Validator::new_with_features(features).validate_all(&plan.wasm);
+        let valid = Validator::new_with_features(features).validate_all(&plan.wasm);
         let invalid = valid.err().map(|err| err.to_string());
-        assert!(invalid.is_none(), "input {seed} made a module that is not of 1.0: {invalid:?}");
+        assert!(invalid.is_none(), "input {seed} made a module the engine has not: {invalid:?}");
         assert!(!plan.calls.is_empty(), "input {seed} made a module with no function");
+        let has = proposals(&plan.wasm);
+        let has = has.unwrap_or_else(|| panic!("input {seed} made a module with a shared memory"));
+        for (count, has) in with.iter_mut().zip(has) {
+            *count = count.saturating_add(usize::from(has));
+        }
         made = made.saturating_add(1);
     }
     assert!(made >= 150, "only {made} of 200 inputs made a module");
+    // Each proposal is in what is compared: `wasm-smith` puts atomic instructions on a
+    // memory that is not shared, so they are too.
+    println!("of {made} modules: {with:?} with a 64-bit memory, a tail call, an atomic instruction");
+    assert!(with.iter().all(|count| *count >= 10), "{with:?}");
+}
+
+/// Both engines on a module written here: each export called with its arguments.
+fn by_hand(wat: &str, calls: &[(&str, &[Value])]) -> (Trace, Trace) {
+    let wasm = wat::parse_str(wat).unwrap_or_else(|err| panic!("{err}"));
+    let calls = calls
+        .iter()
+        .map(|(export, args)| Call { export: (*export).to_string(), args: args.to_vec() })
+        .collect();
+    let plan = Plan { wasm, imports: Vec::new(), calls, memory: Some("m".to_string()), globals: Vec::new() };
+    let ours = ours::run(&plan).unwrap_or_else(|why| panic!("this engine: {why}"));
+    let upstream = upstream::run(&plan).unwrap_or_else(|why| panic!("upstream: {why}"));
+    (ours, upstream)
+}
+
+/// A chain of tail calls is far longer than any stack is deep, and exhausts it in neither
+/// engine: of every kind, and with arguments that come and go on the stack.
+#[test]
+fn a_long_chain_of_tail_calls_exhausts_the_stack_in_neither() {
+    let wat = r#"(module
+      (type $count (func (param i64 i64) (result i64)))
+      (type $wide (func (param i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) (result i64)))
+      (memory (export "m") 1 1)
+      (table 2 2 funcref)
+      (elem (i32.const 0) $through_table $wide)
+      (func $count (export "count") (type $count)
+        (if (i64.eqz (local.get 0)) (then (return (local.get 1))))
+        (return_call $count (i64.sub (local.get 0) (i64.const 1)) (i64.add (local.get 1) (i64.const 3))))
+      (func $even (export "even") (type $count)
+        (if (i64.eqz (local.get 0)) (then (return (local.get 1))))
+        (return_call $odd (i64.sub (local.get 0) (i64.const 1)) (i64.add (local.get 1) (i64.const 1))))
+      (func $odd (type $count)
+        (if (i64.eqz (local.get 0)) (then (return (i64.sub (i64.const 0) (local.get 1)))))
+        (return_call $even (i64.sub (local.get 0) (i64.const 1)) (i64.add (local.get 1) (i64.const 1))))
+      (func $through_table (export "through-table") (type $count)
+        (if (i64.eqz (local.get 0)) (then (return (local.get 1))))
+        (return_call_indirect (type $count)
+          (i64.sub (local.get 0) (i64.const 1)) (i64.add (local.get 1) (i64.const 1)) (i32.const 0)))
+      (func $narrow (export "widening") (type $count)
+        (if (i64.eqz (local.get 0)) (then (return (local.get 1))))
+        (return_call_indirect (type $wide)
+          (i64.sub (local.get 0) (i64.const 1)) (local.get 1) (i64.const 1) (i64.const 2)
+          (i64.const 3) (i64.const 4) (i64.const 5) (i64.const 6) (i64.const 7) (i64.const 8)
+          (i32.const 1)))
+      (func $wide (type $wide)
+        (return_call $narrow (local.get 0)
+          (i64.add (local.get 1) (i64.add (local.get 2) (i64.add (local.get 3) (local.get 9))))))
+      ;; The same depth without tail calls, which no stack holds.
+      (func $deep (export "deep") (type $count)
+        (if (i64.eqz (local.get 0)) (then (return (local.get 1))))
+        (i64.add (i64.const 1) (call $deep (i64.sub (local.get 0) (i64.const 1)) (local.get 1)))))"#;
+    const LONG: i64 = 3_000_000;
+    let args = [Value::I64(LONG), Value::I64(0)];
+    let odd = [Value::I64(LONG + 1), Value::I64(0)];
+    let calls: [(&str, &[Value]); 5] = [
+        ("count", &args),
+        ("even", &args),
+        ("even", &odd),
+        ("through-table", &args),
+        ("widening", &args),
+    ];
+    let (ours, upstream) = by_hand(wat, &calls);
+    let returned = |value| Outcome::Returned(vec![Value::I64(value)]);
+    let wanted = [LONG * 3, LONG, -(LONG + 1), LONG, LONG * 11];
+    let wanted: Vec<Outcome> = wanted.into_iter().map(returned).collect();
+    assert_eq!(ours.calls, wanted);
+    assert_eq!(upstream.calls, wanted);
+    let compared = compare(&ours, &upstream).unwrap();
+    assert_eq!((compared.calls, compared.stack_exhausted), (5, false));
+    // And the chain is what did it: the same depth of ordinary calls ends both.
+    let (ours, upstream) = by_hand(wat, &[("deep", &args)]);
+    let exhausted = vec![Outcome::Trapped(Trap::StackExhausted)];
+    assert_eq!((ours.calls, upstream.calls), (exhausted.clone(), exhausted));
+}
+
+/// The atomic instructions where they trap, on a memory indexed by `i32` and one by `i64`.
+#[test]
+fn atomic_accesses_trap_alike() {
+    for index in ["i32", "i64"] {
+        let wat = format!(
+            r#"(module
+          (memory (export "m") {index} 1 1)
+          (func (export "add") (param {index}) (result i32)
+            (i32.atomic.rmw.add (local.get 0) (i32.const 1)))
+          (func (export "far") (param {index}) (result i64)
+            (i64.atomic.rmw.cmpxchg offset=0xfffffff1 (local.get 0) (i64.const 0) (i64.const 1)))
+          (func (export "notify") (param {index}) (result i32)
+            (memory.atomic.notify (local.get 0) (i32.const 1)))
+          (func (export "wait") (param {index}) (result i32)
+            (memory.atomic.wait64 offset=8 (local.get 0) (i64.const 0) (i64.const -1))))"#
+        );
+        let at = |value: u32| match index {
+            "i32" => [Value::I32(value.cast_signed())],
+            _ => [Value::I64(i64::from(value))],
+        };
+        let mut calls: Vec<(&str, [Value; 1])> = Vec::new();
+        for export in ["add", "notify", "wait"] {
+            let near = [0, 1, 2, 4, 8, 0xfff0, 0xfff4, 0xfff8, 0xfffc, 0x1_0000, 0x1_0002];
+            for value in near.into_iter().chain([u32::MAX - 3, u32::MAX]) {
+                calls.push((export, at(value)));
+            }
+        }
+        // An index and an offset whose sum is aligned: in a 32-bit memory it passes 2^32.
+        calls.push(("far", at(7)));
+        calls.push(("far", at(15)));
+        let calls: Vec<(&str, &[Value])> = calls.iter().map(|(export, args)| (*export, &args[..])).collect();
+        let (ours, upstream) = by_hand(&wat, &calls);
+        let compared = compare(&ours, &upstream).unwrap_or_else(|why| panic!("{index}: {why}"));
+        let count = |trap: Trap| compared.by_trap[trap as usize];
+        assert!(count(Trap::UnalignedAtomic) >= 6 && count(Trap::MemoryOutOfBounds) >= 6);
+        // A `wait` at an address a word could be read at is a trap all the same, for the
+        // memory is not shared.
+        assert_eq!(count(Trap::ExpectedSharedMemory), 3, "{index}");
+        assert!(compared.calls > compared.traps);
+    }
+}
+
+/// Where the two are allowed to differ, they do: if this fails because upstream says what
+/// the specification says, `same_outcome` has nothing left to allow.
+#[test]
+fn an_unaligned_sum_past_the_index_type_is_out_of_bounds_upstream() {
+    let wat = r#"(module
+      (memory (export "m") 1 1)
+      (func (export "notify") (param i32) (result i32)
+        (memory.atomic.notify offset=0xfffffff1 (local.get 0) (i32.const 1)))
+      (func (export "load") (param i32) (result i32)
+        (i32.atomic.load offset=0xfffffff1 (local.get 0))))"#;
+    // 0xfffffff1 + 16 is 2^32 + 1: not aligned, and not a number of 32 bits. The sum with
+    // 1 is both. An access is tested for alignment first by both, whatever the sum.
+    let (far, near) = ([Value::I32(16)], [Value::I32(1)]);
+    let calls: [(&str, &[Value]); 4] = [("notify", &far), ("notify", &near), ("load", &far), ("load", &near)];
+    let (ours, upstream) = by_hand(wat, &calls);
+    let unaligned = Outcome::Trapped(Trap::UnalignedAtomic);
+    let outside = Outcome::Trapped(Trap::MemoryOutOfBounds);
+    assert_eq!(ours.calls, vec![unaligned.clone(); 4]);
+    assert_eq!(upstream.calls, vec![outside, unaligned.clone(), unaligned.clone(), unaligned]);
+    assert_eq!(compare(&ours, &upstream).map(|c| c.traps), Ok(4));
+    // The other way around is a difference.
+    assert!(compare(&upstream, &ours).is_err());
 }
 
 #[test]
@@ -63,7 +250,8 @@ fn the_engine_agrees_with_upstream_wasmtime_on_generated_modules() {
         "compared with upstream Wasmtime: {inputs} inputs, {modules} modules, {instantiated} \
          instantiated, {} calls of which {} trapped, {exhausted} ended by the stack\n  traps \
          (unreachable, memory, divide by zero, overflow, conversion, undefined element, \
-         uninitialized element, type mismatch, stack): {:?}",
+         uninitialized element, type mismatch, stack, unaligned atomic, expected shared \
+         memory): {:?}",
         total.calls, total.traps, total.by_trap
     );
     // The harness must not agree by doing nothing.

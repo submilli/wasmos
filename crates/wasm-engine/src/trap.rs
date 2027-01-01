@@ -29,7 +29,9 @@ impl Trap {
 
     /// For an access outside a memory that the host's page protection caught: the index in
     /// that memory of the byte whose access faulted, offset included. It can be 4 GiB or
-    /// more. `None` for every other trap, and for an access that a comparison refused
+    /// more. In a memory indexed by `i64` an index past the memory's reservation is
+    /// reported as the reservation's size: the access is made there, not where the index
+    /// said. `None` for every other trap, and for an access that a comparison refused
     /// before it was made (`docs/wasm-engine.md` §3.4).
     pub fn fault_address(&self) -> Option<u64> {
         self.fault_address
@@ -49,6 +51,8 @@ impl fmt::Display for Trap {
             TrapCode::IndirectCallTypeMismatch => "indirect call type mismatch",
             TrapCode::StackExhausted => "call stack exhausted",
             TrapCode::Host => "a host function did not return",
+            TrapCode::UnalignedAtomic => "unaligned atomic",
+            TrapCode::ExpectedSharedMemory => "expected shared memory",
         })?;
         match self.fault_address {
             Some(address) => write!(f, " at {address:#x}"),

@@ -35,9 +35,9 @@ feature bulk-memory              waits SUB-2933
 feature reference-types          waits SUB-2933
 
 # The proposals that each change one mechanism.
-feature memory64                 waits SUB-2934
-feature tail-call                waits SUB-2934
-feature threads                  waits SUB-2934
+feature memory64                 has
+feature tail-call                has
+feature threads                  has
 feature simd                     waits SUB-2935
 feature exceptions               waits SUB-2936
 

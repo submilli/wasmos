@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wasmos_wasm_compile::layout::MemoryPlan;
-use wasmos_wasm_compile::{Limits, MemoryType, MAX_PAGES, PAGE_SIZE};
+use wasmos_wasm_compile::{AddrType, Limits, MemoryType, PAGE_SIZE};
 
 use crate::error::Error;
 use crate::registry;
@@ -14,42 +14,65 @@ use crate::sys::{self, Mapping};
 
 /// A memory of a store.
 pub(crate) struct MemoryData {
-    /// The 4 GiB an index can name and the guard after them. What is accessible is the
-    /// memory's length from the start; an access anywhere else in it faults, and the fault
-    /// is the trap.
+    /// The memory's reservation and the guard after it. What is accessible is the memory's
+    /// length from the start; an access anywhere else in it faults, and the fault is the
+    /// trap.
     mapping: Mapping,
     /// The length in bytes. Compiled code reads it through its address, for `memory.size`
     /// and where an access has to be compared.
     length: AtomicU64,
-    /// The most pages it may have.
-    max: u32,
+    /// The most pages it may have: its declared maximum, or what its reservation holds if
+    /// that is less.
+    max: u64,
     /// The maximum it was declared with.
-    declared_max: Option<u32>,
+    declared_max: Option<u64>,
+    /// The type of its indices.
+    addr: AddrType,
     /// Taken to grow.
     growing: Mutex<()>,
 }
 
 impl MemoryData {
+    /// A memory of type `ty`, laid out as `plan` says, which is what compiled code of the
+    /// engine assumes of every memory it is given (`docs/wasm-engine.md` §3.4). This is
+    /// where that is checked: a memory whose layout the plan does not admit is not made.
     pub(crate) fn new(ty: &MemoryType, plan: MemoryPlan) -> Result<Self, Error> {
-        let max = ty.limits.max.unwrap_or(MAX_PAGES).min(MAX_PAGES);
-        if ty.limits.min > max {
+        let too_large = || Error::Internal("a memory reservation the host cannot address");
+        let bytes = |len: u64| usize::try_from(len).map_err(|_| too_large());
+        let reservation = plan.reservation(ty.addr);
+        let guard = sys::round_to_pages(bytes(plan.guard)?).ok_or_else(too_large)?;
+        let admitted =
+            u64::try_from(guard).is_ok_and(|guard| plan.admits(ty.addr, reservation, guard));
+        // The end of the reservation is where the guard starts, so it is a page boundary.
+        let page = u64::try_from(sys::page_size()).unwrap_or(u64::MAX);
+        if !admitted || !reservation.is_multiple_of(page) {
+            let guard = plan.guard;
+            return Err(Error::Arguments(format!(
+                "a memory of {reservation:#x} bytes and a guard of {guard:#x}: not one compiled \
+                 code can use"
+            )));
+        }
+        let Limits { min, max } = ty.limits;
+        if min > ty.max_pages() || max.is_some_and(|max| min > max || max > ty.max_pages()) {
             return Err(Error::Arguments("a memory larger than its maximum".to_string()));
         }
-        let too_large = || Error::Internal("a memory reservation the host cannot address");
-        let reservation = plan
-            .reservation()
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .and_then(sys::round_to_pages)
-            .ok_or_else(too_large)?;
-        let bytes = u64::from(ty.limits.min).saturating_mul(PAGE_SIZE);
-        let mapping = Mapping::reserve(reservation)?;
-        mapping.grow_accessible(usize::try_from(bytes).map_err(|_| too_large())?)?;
+        let room = reservation / PAGE_SIZE;
+        if ty.limits.min > room {
+            let why = format!("a memory of {} pages in a reservation of {room}", ty.limits.min);
+            return Err(Error::Resource(std::io::Error::new(std::io::ErrorKind::OutOfMemory, why)));
+        }
+        let max = ty.limits.max.unwrap_or(room).min(room);
+        let length = ty.limits.min.saturating_mul(PAGE_SIZE);
+        let whole = bytes(reservation)?.checked_add(guard).ok_or_else(too_large)?;
+        let mapping = Mapping::reserve(whole)?;
+        mapping.grow_accessible(bytes(length)?)?;
         registry::register_memory(mapping.base(), mapping.len());
         Ok(Self {
             mapping,
-            length: AtomicU64::new(bytes),
+            length: AtomicU64::new(length),
             max,
             declared_max: ty.limits.max,
+            addr: ty.addr,
             growing: Mutex::new(()),
         })
     }
@@ -70,21 +93,24 @@ impl MemoryData {
     }
 
     /// The length in pages.
-    pub(crate) fn pages(&self) -> u32 {
-        u32::try_from(self.len() / PAGE_SIZE).unwrap_or(MAX_PAGES)
+    pub(crate) fn pages(&self) -> u64 {
+        self.len() / PAGE_SIZE
     }
 
-    /// The type the memory has now: its length and the maximum it was declared with.
+    /// The type the memory has now: its length, the maximum it was declared with, and the
+    /// type of its indices.
     pub(crate) fn ty(&self) -> MemoryType {
-        MemoryType { limits: Limits { min: self.pages(), max: self.declared_max } }
+        let limits = Limits { min: self.pages(), max: self.declared_max };
+        MemoryType { limits, addr: self.addr }
     }
 
     /// Grows by `delta` pages and returns the length before, in pages. `None`, with nothing
-    /// changed, past the maximum or when the host has no memory for it.
-    pub(crate) fn grow(&self, delta: u64) -> Option<u32> {
+    /// changed, past the maximum, past the reservation, or when the host has no memory for
+    /// it.
+    pub(crate) fn grow(&self, delta: u64) -> Option<u64> {
         let _growing = self.growing.lock().unwrap_or_else(PoisonError::into_inner);
         let old = self.pages();
-        let new = u64::from(old).checked_add(delta).filter(|new| *new <= u64::from(self.max))?;
+        let new = old.checked_add(delta).filter(|new| *new <= self.max)?;
         let bytes = new.checked_mul(PAGE_SIZE)?;
         // The pages are accessible before the length says so: code that sees the new
         // length never finds a page of it missing.
@@ -116,7 +142,8 @@ impl Drop for MemoryData {
 pub struct Memory(pub(crate) Handle);
 
 impl Memory {
-    /// A new memory, zeroed, of the type's minimum.
+    /// A new memory, zeroed, of the type's minimum. A minimum that the engine's reservation
+    /// for a memory cannot hold is [`Error::Resource`].
     pub fn new(store: &Store, ty: MemoryType) -> Result<Self, Error> {
         let plan = store.engine().compiler().memory_plan();
         let data = Arc::new(MemoryData::new(&ty, plan)?);
@@ -129,14 +156,16 @@ impl Memory {
     }
 
     /// The size in pages.
-    pub fn size(&self, store: &Store) -> Result<u32, Error> {
+    pub fn size(&self, store: &Store) -> Result<u64, Error> {
         Ok(store.memory(self.0)?.pages())
     }
 
     /// Grows by `delta` pages and returns the size before, or `None` if it cannot grow
-    /// that far.
-    pub fn grow(&self, store: &Store, delta: u32) -> Result<Option<u32>, Error> {
-        Ok(store.memory(self.0)?.grow(u64::from(delta)))
+    /// that far: past its maximum, or past what the engine reserves for a memory
+    /// ([`Config::memory64_reservation`](crate::Config::memory64_reservation) for one
+    /// indexed by `i64`).
+    pub fn grow(&self, store: &Store, delta: u64) -> Result<Option<u64>, Error> {
+        Ok(store.memory(self.0)?.grow(delta))
     }
 
     /// Copies `bytes.len()` bytes from `offset` out of the memory. An error, with nothing

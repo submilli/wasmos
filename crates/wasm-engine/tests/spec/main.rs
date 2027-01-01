@@ -26,6 +26,7 @@
 
 mod expect;
 mod manifest;
+mod partial;
 mod probe;
 mod retired;
 mod script;

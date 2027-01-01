@@ -31,5 +31,6 @@ pub use module::{
 pub use parse::FEATURES;
 pub use trap::TrapCode;
 pub use types::{
-    ExternType, FuncType, GlobalType, Limits, MemoryType, TableType, ValType, MAX_PAGES, PAGE_SIZE,
+    AddrType, ExternType, FuncType, GlobalType, Limits, MemoryType, TableType, ValType, MAX_PAGES,
+    MAX_PAGES64, PAGE_SIZE,
 };

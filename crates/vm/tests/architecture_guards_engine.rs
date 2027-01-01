@@ -202,26 +202,42 @@ fn unsafe_in_the_runtime_half_is_only_in_the_listed_modules() {
 }
 
 /// The sandbox is one function: `FuncEnv::address` turns an index into a memory and an
-/// offset into an address that is inside the memory's reservation, and nothing else in
-/// the translator makes an address of guest memory (`docs/wasm-engine.md` §3.4).
+/// offset into an address that is inside the memory's reservation or its guard, and
+/// nothing else in the translator makes an address of guest memory
+/// (`docs/wasm-engine.md` §3.4).
 #[test]
 fn guest_memory_is_addressed_by_one_function() {
     let root = workspace_root();
-    let access = "translate/memory.rs";
+    let (access, atomic) = ("translate/memory.rs", "translate/atomics.rs");
+    let accesses = |src: &str| -> Vec<String> {
+        let uses = src.lines().filter(|line| line.contains("guest()") && !line.contains("fn guest()"));
+        uses.map(|line| line.trim().to_string()).collect()
+    };
     for file in rust_files(&root, "crates/wasm-compile/src") {
         let src = read_text(&root.join(&file));
         if file.ends_with(access) {
             // Every load and store takes the address that function gave, with no offset
             // of its own.
-            let accesses: Vec<&str> = src
-                .lines()
-                .filter(|line| line.contains("guest()") && !line.contains("fn guest()"))
-                .collect();
+            let accesses = accesses(&src);
             assert_eq!(accesses.len(), 11, "seven loads and four stores in {file}");
             for line in accesses {
-                assert!(line.trim_end().ends_with("address, 0),"), "{file}: `{}`", line.trim());
+                assert!(line.ends_with("address, 0),"), "{file}: `{line}`");
             }
             assert_eq!(src.matches("= cx.env.address(").count(), 2, "one for loads, one for stores");
+        } else if file.ends_with(atomic) {
+            // Every atomic operation takes the address of `atomic_address`, which is that
+            // function's after a test of alignment, and no atomic operation has an offset.
+            let accesses = accesses(&src);
+            assert_eq!(accesses.len(), 5, "load, store, rmw, cmpxchg and the probe in {file}");
+            for line in &accesses {
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                assert!(line.split(|c| !word(c)).any(|name| name == "address"), "{file}: `{line}`");
+            }
+            let made = "let address = atomic_address(cx, memarg, index, access)?;";
+            assert_eq!(src.matches(made).count(), accesses.len(), "one address for each in {file}");
+            assert_eq!(src.matches(".address(").count(), 1, "{file}: only `atomic_address` asks");
+            let asks = "cx.env.address(&mut cx.b, memarg.memory, index, memarg.offset, size)";
+            assert!(src.contains(&format!("\n    {asks}\n}}")), "{file}: `atomic_address` ends so");
         } else {
             assert!(!src.contains(".address("), "{file} must not make an address of guest memory");
             assert!(!src.contains("guest()"), "{file} must not access guest memory");

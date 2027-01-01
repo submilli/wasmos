@@ -33,6 +33,10 @@ const MODULE: &str = r#"(module
   (func $deep (export "deep") (param i32) (result i32)
     (i32.add (call $deep (local.get 0)) (i32.const 1)))
   (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
+  (func (export "atomic-add") (param i32) (result i32)
+    (i32.atomic.rmw.add (local.get 0) (i32.const 1)))
+  (func (export "wait") (param i32) (result i32)
+    (memory.atomic.wait32 (local.get 0) (i32.const 0) (i64.const 0)))
 )"#;
 
 struct Fixture {
@@ -138,6 +142,31 @@ fn a_small_guard_is_checked_by_comparison() {
     // A small offset is still left to the guard.
     assert_eq!(f.trap("load", &[Val::I32(0x1_0000)]).fault_address(), Some(0x1_0000));
     assert_eq!(f.call("load", &[Val::I32(0xfffc)]).unwrap(), vec![Val::I32(0)]);
+}
+
+#[test]
+fn unaligned_atomic() {
+    let mut f = fixture();
+    let trap = f.trap("atomic-add", &[Val::I32(2)]);
+    assert_eq!((trap.code(), trap.fault_address()), (TrapCode::UnalignedAtomic, None));
+    assert_eq!(trap.to_string(), "unaligned atomic");
+    // It is a test that comes before the access: nothing was added.
+    assert_eq!(f.call("atomic-add", &[Val::I32(0)]).unwrap(), vec![Val::I32(0)]);
+    assert_eq!(f.call("atomic-add", &[Val::I32(4)]).unwrap(), vec![Val::I32(0)]);
+    // An aligned address outside the memory is a fault, like that of any access.
+    let trap = f.trap("atomic-add", &[Val::I32(0x1_0000)]);
+    assert_eq!((trap.code(), trap.fault_address()), (TrapCode::MemoryOutOfBounds, Some(0x1_0000)));
+}
+
+#[test]
+fn expected_shared_memory() {
+    let mut f = fixture();
+    // The module's memory is not shared, so nothing could ever wake a `wait` on it.
+    let trap = f.trap("wait", &[Val::I32(8)]);
+    assert_eq!((trap.code(), trap.fault_address()), (TrapCode::ExpectedSharedMemory, None));
+    assert_eq!(trap.to_string(), "expected shared memory");
+    assert_eq!(f.code("wait", &[Val::I32(0x1_0000)]), TrapCode::MemoryOutOfBounds);
+    assert_eq!(f.code("wait", &[Val::I32(1)]), TrapCode::UnalignedAtomic);
 }
 
 #[test]

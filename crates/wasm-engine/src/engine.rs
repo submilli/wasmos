@@ -6,7 +6,7 @@ use std::io;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use wasmos_wasm_compile::layout::MemoryPlan;
-use wasmos_wasm_compile::{Compiler, FuncType, Options};
+use wasmos_wasm_compile::{AddrType, Compiler, FuncType, Options};
 
 use crate::code::CodeMemory;
 use crate::config::{Config, MIN_HOST_STACK};
@@ -59,8 +59,22 @@ impl Engine {
                 config.stack_size, config.host_stack
             )));
         }
-        let options =
-            Options { memory: MemoryPlan { guard: config.memory_guard }, baseline: config.baseline };
+        let memory =
+            MemoryPlan { guard: config.memory_guard, reservation64: config.memory64_reservation };
+        // What compiled code will assume of a memory, checked before any is compiled. Each
+        // memory is checked against the same plan when it is made (`MemoryData::new`).
+        for addr in [AddrType::I32, AddrType::I64] {
+            if !memory.admits(addr, memory.reservation(addr), memory.guard) {
+                return Err(Error::Arguments(format!(
+                    "a memory reservation of {:#x} bytes with a guard of {:#x}: the reservation \
+                     has to be a power of two of at least 64 KiB, and the two have to fit the \
+                     address space",
+                    memory.reservation(addr),
+                    memory.guard
+                )));
+            }
+        }
+        let options = Options { memory, baseline: config.baseline };
         let compiler = Compiler::for_host(&options)?;
         sys::install_fault_handler()?;
         let inner = Inner { config: *config, compiler, types: Mutex::new(HashMap::new()) };

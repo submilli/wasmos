@@ -71,6 +71,6 @@ pub use thread::{Progress, Thread};
 pub use trap::Trap;
 pub use val::Val;
 pub use wasmos_wasm_compile::{
-    CompileError, ExternType, FuncType, GlobalType, Limits, MemoryType, TableType, TrapCode,
-    ValType, MAX_PAGES, PAGE_SIZE,
+    AddrType, CompileError, ExternType, FuncType, GlobalType, Limits, MemoryType, TableType,
+    TrapCode, ValType, MAX_PAGES, MAX_PAGES64, PAGE_SIZE,
 };

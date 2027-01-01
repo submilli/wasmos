@@ -28,13 +28,17 @@ pub enum TrapCode {
     StackExhausted = 9,
     /// A host function did not return normally. What it left is in the thread, not here.
     Host = 10,
+    /// An atomic instruction at an address that is not a multiple of the size of its access.
+    UnalignedAtomic = 11,
+    /// `memory.atomic.wait32` or `wait64` on a memory that is not shared.
+    ExpectedSharedMemory = 12,
 }
 
 const USER_BASE: u8 = 1;
 
 impl TrapCode {
     /// Every code, for tables and tests.
-    pub const ALL: [TrapCode; 10] = [
+    pub const ALL: [TrapCode; 12] = [
         TrapCode::Unreachable,
         TrapCode::MemoryOutOfBounds,
         TrapCode::IntegerDivideByZero,
@@ -45,6 +49,8 @@ impl TrapCode {
         TrapCode::IndirectCallTypeMismatch,
         TrapCode::StackExhausted,
         TrapCode::Host,
+        TrapCode::UnalignedAtomic,
+        TrapCode::ExpectedSharedMemory,
     ];
 
     /// The code from its number, as an artifact or a trap record holds it.
@@ -65,7 +71,9 @@ impl TrapCode {
             | Self::UndefinedElement
             | Self::UninitializedElement
             | Self::IndirectCallTypeMismatch
-            | Self::Host => ir::TrapCode::unwrap_user((self as u8).saturating_add(USER_BASE)),
+            | Self::Host
+            | Self::UnalignedAtomic
+            | Self::ExpectedSharedMemory => ir::TrapCode::unwrap_user((self as u8).saturating_add(USER_BASE)),
         }
     }
 

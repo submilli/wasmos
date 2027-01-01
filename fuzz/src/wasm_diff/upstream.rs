@@ -17,6 +17,10 @@ fn engine() -> Result<&'static Engine, String> {
             // Faults as signals on macOS too, so that the handlers of the two engines are of
             // one kind and each passes on what is not its own.
             config.macos_use_mach_ports(false);
+            // What the engine has beyond WebAssembly 1.0, said and not left to a default.
+            config.wasm_memory64(true);
+            config.wasm_tail_call(true);
+            config.wasm_threads(true);
             Engine::new(&config).map_err(|err| err.to_string())
         })
         .as_ref()
@@ -55,6 +59,8 @@ fn trap(err: &wasmtime::Error) -> Result<Trap, String> {
         Some(Theirs::IndirectCallToNull) => Trap::UninitializedElement,
         Some(Theirs::BadSignature) => Trap::IndirectCallTypeMismatch,
         Some(Theirs::StackOverflow) => Trap::StackExhausted,
+        Some(Theirs::HeapMisaligned) => Trap::UnalignedAtomic,
+        Some(Theirs::AtomicWaitNonSharedMemory) => Trap::ExpectedSharedMemory,
         _ => return Err(format!("{err:?}")),
     })
 }

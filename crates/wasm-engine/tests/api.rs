@@ -40,7 +40,7 @@ fn a_module_says_what_it_imports_and_exports() {
     assert_eq!(imports.len(), 2);
     assert_eq!((imports[0].module.as_str(), imports[0].name.as_str()), ("env", "f"));
     assert_eq!(imports[0].ty, ExternType::Func(FuncType::new([ValType::I64], [])));
-    let memory = MemoryType { limits: Limits { min: 1, max: None } };
+    let memory = MemoryType::new(1, None);
     assert_eq!(imports[1].ty, ExternType::Memory(memory));
     let exports = module.exports();
     let global = GlobalType { content: ValType::F64, mutable: false };
@@ -152,19 +152,19 @@ fn imports_are_matched_by_type() {
     };
     assert!(link(&[Extern::Func(wrong.unwrap())], &mut thread));
     assert!(link(&[], &mut thread));
-    let memory = Memory::new(&store, MemoryType { limits: Limits { min: 1, max: None } }).unwrap();
+    let memory = Memory::new(&store, MemoryType::new(1, None)).unwrap();
     assert!(link(&[Extern::Memory(memory)], &mut thread));
 
     // A memory has to be at least as large and bounded at least as tightly as asked.
     let bounded = module(&engine, r#"(module (import "m" "mem" (memory 2 3)))"#);
-    let small = MemoryType { limits: Limits { min: 1, max: Some(3) } };
+    let small = MemoryType::new(1, Some(3));
     let small = Memory::new(&store, small).unwrap();
     let unlinkable = Instance::new(&store, &bounded, &[Extern::Memory(small)], &mut thread);
     assert!(matches!(unlinkable, Err(Error::Link(_))));
     small.grow(&store, 1).unwrap();
     Instance::new(&store, &bounded, &[Extern::Memory(small)], &mut thread).unwrap();
 
-    let table = Table::new(&store, TableType { limits: Limits { min: 1, max: None } }).unwrap();
+    let table = Table::new(&store, TableType::new(1, None)).unwrap();
     let with_table = module(&engine, r#"(module (import "m" "t" (table 1 2 funcref)))"#);
     let unlinkable = Instance::new(&store, &with_table, &[Extern::Table(table)], &mut thread);
     assert!(matches!(unlinkable, Err(Error::Link(_))));
@@ -175,7 +175,7 @@ fn a_segment_that_does_not_fit_changes_nothing() {
     let engine = engine();
     let store = Store::new(&engine);
     let mut thread = Thread::new(&store).unwrap();
-    let memory = Memory::new(&store, MemoryType { limits: Limits { min: 1, max: None } }).unwrap();
+    let memory = Memory::new(&store, MemoryType::new(1, None)).unwrap();
     let wat = r#"(module
       (import "m" "mem" (memory 1))
       (data (i32.const 0) "written")
@@ -192,7 +192,7 @@ fn a_handle_is_of_one_store() {
     let engine = engine();
     let (one, other) = (Store::new(&engine), Store::new(&engine));
     let mut thread = Thread::new(&one).unwrap();
-    let ty = MemoryType { limits: Limits { min: 1, max: None } };
+    let ty = MemoryType::new(1, None);
     let memory = Memory::new(&other, ty).unwrap();
     assert!(matches!(memory.size(&one), Err(Error::WrongStore)));
     let func = Func::new(&other, FuncType::new([], []), |_, _, _| Ok(())).unwrap();

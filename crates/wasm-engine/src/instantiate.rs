@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use wasmos_wasm_compile::layout::{func_ref, instance, GlobalPlace, InstanceLayout};
-use wasmos_wasm_compile::{ConstExpr, ImportKind, ModuleDesc};
+use wasmos_wasm_compile::{AddrType, ConstExpr, ImportKind, ModuleDesc};
 
 use crate::context::Context;
 use crate::entry;
@@ -59,14 +59,14 @@ fn resolve(store: &Store, module: &Module, given: &[Extern]) -> Result<Imports, 
             }
             (ImportKind::Table(ty), Extern::Table(table)) => {
                 let data = store.table(table.0)?;
-                if !data.ty().limits.satisfies(&ty.limits) {
+                if !data.ty().satisfies(ty) {
                     return Err(wrong());
                 }
                 imports.tables.push((*table, data));
             }
             (ImportKind::Memory(ty), Extern::Memory(memory)) => {
                 let data = store.memory(memory.0)?;
-                if !data.ty().limits.satisfies(&ty.limits) {
+                if !data.ty().satisfies(ty) {
                     return Err(wrong());
                 }
                 imports.memories.push((*memory, data));
@@ -181,27 +181,32 @@ fn imported_then<'a>(
 /// A segment with its offset evaluated: where it goes.
 struct Placed<'a, T> {
     into: &'a Arc<T>,
-    offset: u32,
+    offset: u64,
 }
 
-/// Evaluates a segment's offset and checks that `len` items fit at it.
+/// Evaluates a segment's offset and checks that `len` items fit at it. `room` gives the
+/// size of what the segment goes into and the type of its indices.
 fn place<'a, T>(
     targets: &'a [Arc<T>],
     target: u32,
     offset: &ConstExpr,
     len: usize,
-    room: impl Fn(&T) -> u64,
+    room: impl Fn(&T) -> (u64, AddrType),
     globals: &[(Global, Arc<GlobalData>)],
     what: &str,
 ) -> Result<Placed<'a, T>, Error> {
     let into = usize::try_from(target).ok().and_then(|target| targets.get(target)).ok_or(LAYOUT)?;
-    // An offset is an `i32` read as unsigned.
-    let offset = constant(offset, globals)? & 0xffff_ffff;
+    let (room, addr) = room(into);
+    // An offset is a value of the index type, read as unsigned.
+    let offset = match addr {
+        AddrType::I32 => constant(offset, globals)? & 0xffff_ffff,
+        AddrType::I64 => constant(offset, globals)?,
+    };
     let end = u64::try_from(len).ok().and_then(|len| offset.checked_add(len));
-    if end.is_none_or(|end| end > room(into)) {
+    if end.is_none_or(|end| end > room) {
         return Err(Error::Link(format!("{what} segment does not fit")));
     }
-    Ok(Placed { into, offset: u32::try_from(offset).map_err(|_| LAYOUT)? })
+    Ok(Placed { into, offset })
 }
 
 pub(crate) fn instantiate(
@@ -234,7 +239,7 @@ pub(crate) fn instantiate(
     // Every segment is checked before any is written.
     let mut elements = Vec::with_capacity(desc.elements.len());
     for segment in &desc.elements {
-        let room = |table: &TableData| u64::from(table.len());
+        let room = |table: &TableData| (table.len(), table.ty().addr);
         let len = segment.funcs.len();
         let placed =
             place(&tables, segment.table, &segment.offset, len, room, &imports.globals, "elements")?;
@@ -248,7 +253,7 @@ pub(crate) fn instantiate(
             segment.memory,
             &segment.offset,
             len,
-            MemoryData::len,
+            |memory: &MemoryData| (memory.len(), memory.ty().addr),
             &imports.globals,
             "data",
         )?;
@@ -278,13 +283,14 @@ pub(crate) fn instantiate(
 
     for (placed, funcs) in elements {
         for (at, func) in funcs.iter().enumerate() {
-            let element = index(at)?.checked_add(placed.offset).ok_or(LAYOUT)?;
+            let element = u64::try_from(at).ok().and_then(|at| at.checked_add(placed.offset));
+            let element = element.ok_or(LAYOUT)?;
             let record = instance.record_of(*func).ok_or(LAYOUT)?;
             placed.into.set(element, record).ok_or(LAYOUT)?;
         }
     }
     for (placed, bytes) in data {
-        placed.into.write(u64::from(placed.offset), bytes).ok_or(LAYOUT)?;
+        placed.into.write(placed.offset, bytes).ok_or(LAYOUT)?;
     }
 
     if let Some(start) = desc.start {

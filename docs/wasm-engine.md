@@ -1,6 +1,6 @@
 # The Wasm engine
 
-Status: written 2026-12-31 with the first step of the engine (SUB-2931, under SUB-2930). What this document describes as built is in `crates/wasm-compile` and `crates/wasm-engine` and is tested; what it describes as left room for is marked so. `wasmos-vm` does not use the engine yet: it runs on Wasmtime until the engine has what the kernel needs. This document is changed by the issue that changes the engine, not reviewed ahead of it.
+Status: written 2026-12-31 with the first step of the engine (SUB-2931, under SUB-2930), and changed with SUB-2934 (`memory64`, tail calls, the atomic instructions). What this document describes as built is in `crates/wasm-compile` and `crates/wasm-engine` and is tested; what it describes as left room for is marked so. `wasmos-vm` does not use the engine yet: it runs on Wasmtime until the engine has what the kernel needs. This document is changed by the issue that changes the engine, not reviewed ahead of it.
 
 | Topic | Section |
 |---|---|
@@ -30,7 +30,7 @@ Two properties are in it from the start, because they cannot be added later with
 - **Compiled code runs on a stack of the engine's own.** A call into a module can be suspended from inside a host function and resumed later, by any host thread. That is what lets one host thread run many guests, and a guest block without a host thread blocking.
 - **Nothing assumes one host thread.** A store is not an exclusive borrow. Two threads of one store may run at the same time on two host threads; whether they do is the embedder's choice.
 
-This step is WebAssembly 1.0 (the MVP), with every later proposal off. A module that uses one is refused when it is compiled.
+What it runs is WebAssembly 1.0 (the MVP) and three proposals that each change one mechanism: `memory64` (memories and tables indexed by `i64`, §3.4), tail calls (§3.3), and the atomic instructions of the threads proposal (§3.4). Every other proposal is off, and a module that uses one is refused when it is compiled. So is a memory declared `shared`, which is the other half of the threads proposal and waits for SUB-2939.
 
 ## 2. The module model
 
@@ -64,7 +64,7 @@ A compiled function is
 fn(instance context, thread context, parameters...) -> results
 ```
 
-in Cranelift's `Tail` convention on every host. The convention is an internal one, so it is the same whatever the host's own is, and it is the one that will let `return_call` be a jump. Both contexts are addresses. Every function of every module has this shape, imported functions and host functions included, so a call never has to know what it is calling.
+in Cranelift's `Tail` convention on every host. The convention is an internal one, so it is the same whatever the host's own is, and it is the one in which `return_call` is a jump. Both contexts are addresses. Every function of every module has this shape, imported functions and host functions included, so a call never has to know what it is calling.
 
 The host never calls such a function directly and is never called by one directly. Between the two conventions are trampolines (§3.5).
 
@@ -101,31 +101,52 @@ One per instance, an array whose shape `InstanceLayout` computes from the module
 
 A **global** is a 16-byte cell, aligned to 16, so that a 128-bit value will fit without the layout changing. A global the module defines is in its context; an imported one is reached through its address, which is the cell in the exporting instance or one the embedder made.
 
-A **function record** is what a function reference is the address of: code address, context, type identifier. A table element is such an address, or 0 for none. `call_indirect` compares the index with the table's length (`UndefinedElement`), loads the element and tests it for 0 (`UninitializedElement`), compares the record's type identifier with the one the instance has for the type it expects (`IndirectCallTypeMismatch`), and calls the record's code with the record's context. A host function has a record of the same shape, whose code is a host trampoline and whose context is the host function itself.
+A **function record** is what a function reference is the address of: code address, context, type identifier. A table element is such an address, or 0 for none. `call_indirect` compares the index (of 32 or 64 bits, as the table's type says, and never cut to fewer) with the table's length (`UndefinedElement`), loads the element and tests it for 0 (`UninitializedElement`), compares the record's type identifier with the one the instance has for the type it expects (`IndirectCallTypeMismatch`), and calls the record's code with the record's context. A host function has a record of the same shape, whose code is a host trampoline and whose context is the host function itself.
 
 The length of a table or a memory is not in the context but behind an address in it, because a table or memory can be shared by instances and its length is one fact.
 
-The one **builtin** so far is `memory.grow`. Builtins are called in the host's C convention through the table the header points at, with the two contexts as their first arguments.
+A **tail call** (`return_call`, `return_call_indirect`) is the same call with Cranelift's `return_call` in place of `call`: the callee takes the caller's frame and returns to the caller's caller. Because every function has the one shape of §3.1, the callee can be anything a call can go to (a function of the module, of another instance with that instance's context, a host function's trampoline), and a callee with more arguments than its caller takes the room for them and gives it back. A chain of tail calls is therefore as deep as one call: `tail_calls.rs` runs chains of millions in a stack that holds a few thousand frames, and finds the stack limit exactly where it is without them. Nothing else had to change. The stack limit is compared in the callee's prologue like in any function; the checks of a table element are made by the function that makes the tail call, before it gives its frame up, so they trap in it; and a trap does not walk frames (§3.5), so it does not care which are gone.
+
+The one **builtin** so far is `memory.grow`. Builtins are called in the host's C convention through the table the header points at, with the two contexts as their first arguments. The number of pages goes in and comes out as 64 bits whatever the memory's index type, and compiled code cuts the result to 32 for an `i32` memory (all ones is -1 in either).
 
 ### 3.4 Memory
 
-There is one strategy. A memory is a reservation of address space that never moves: 4 GiB, which is everything an index can name, then a guard that is never accessible. Of the 4 GiB, what is within the memory's current length can be read and written and the rest cannot. Growing makes more of it accessible and changes the length word; the base stays, so compiled code loads it once per function and nothing has to be told when a memory grows.
+There is one strategy. A memory is a **reservation** of address space that never moves, then a **guard** that is never accessible. Of the reservation, what is within the memory's current length can be read and written and the rest cannot. Growing makes more of it accessible and changes the length word; the base stays, so compiled code loads it once per function and nothing has to be told when a memory grows.
 
-**Every access goes through one function**, `FuncEnv::address` in `crates/wasm-compile/src/translate/env.rs`: it is given the memory, the 32-bit index, the constant offset and the size of the access, and returns the address. There is no other way to make an address of guest memory in the translator, and an architecture guard checks that the loads and stores use what it returns (§10). This is the sandbox, and everything a later issue adds about memory (a 64-bit index, a shared memory, pages the embedder has protected) goes into this function.
+| Index | Reservation | Guard |
+|---|---|---|
+| `i32` | 4 GiB, which is everything the index can name | `Config::memory_guard`, by default 4 GiB + 64 KiB |
+| `i64` | `Config::memory64_reservation`, by default 16 GiB; a power of two | the same |
 
-What it does:
+A memory indexed by `i64` can grow to its reservation and no further, whatever maximum it declares: `memory.grow` past it answers -1, as for any memory the host has no room for, and a module whose memory starts larger than the reservation is not instantiated (`Error::Resource`). The reservation is one number for the engine, not one per memory, so that a memory made by one module or by the embedder is one that any module of the engine can import.
 
-- The index is extended with zeros to 64 bits and added to the base and the offset. The sum cannot wrap.
-- If `offset + size` is within the guard, nothing is compared. An access past the memory's length lands on a page that is not accessible, the processor faults, and the fault is a trap (§7.2). With the default guard (4 GiB + 64 KiB) that is every access.
-- Otherwise (`Config::memory_guard` was made small, to save address space) the index plus `offset + size` is compared with the memory's length first, and the trap is explicit.
+**Every access goes through one function**, `FuncEnv::address` in `crates/wasm-compile/src/translate/env.rs`: it is given the memory, the index, the constant offset and the size of the access, and returns the address. There is no other way to make an address of guest memory in the translator, and an architecture guard checks that the loads, the stores and the atomic operations use what it returns (§10). This is the sandbox, and everything a later issue adds about memory (a shared memory, pages the embedder has protected, a memory that moves) goes into this function.
 
-The guard is part of what the compiler assumes (`MemoryPlan`), and the runtime reserves exactly what the compiler was told.
+It has two forms, and chooses by the offset:
 
-A store across the end of a memory has to write nothing. The engine relies on the processor for that: the end of a memory is a page boundary, and a store that crosses into a page that is not accessible faults before any byte is written. That holds on x86-64. The arm64 architecture allows a processor to have written the bytes of the accessible page when it faults on the other; the processors the engine was run on (Apple's, and the Linux arm64 runner of CI) do not, upstream's translator relies on the same, and `traps.rs` and `memory_trap.wast` test it on each host. If a processor is found that does write them, the fix is a probe of the store's last byte before the store, in the one function above.
+- **`offset + size` is within the guard: nothing is compared with the memory's length.** The index is extended with zeros to 64 bits. An `i32` index cannot name a byte past its 4 GiB. An `i64` index can name anything, so it is compared with the reservation and **clamped** to it: `index > reservation ? reservation : index`. Then base, index and offset are added. Whatever the index was, the access now lies inside the reservation or the guard, so one past the memory's length lands on a page that is not accessible, the processor faults, and the fault is a trap (§7.2). The clamp depends on the index alone, so the compiler makes it once for the accesses to the fields of one structure, and the offset is folded into each instruction's address. This is the check of our Wasmtime fork (`bounds_checks.rs`, the case of a memory that does not move and has a reservation). As there, the clamp is a conditional move that speculation cannot skip (`select_spectre_guard`), so the access is bounded speculatively as well.
+- **Otherwise the access is compared with the memory's length first**, and the trap is explicit: `index + offset + size > length`. For an `i64` index the sum can pass 2^64, and each addition traps if it does, so an index cannot bring the sum back around to the start of the memory. This is also the form a memory that could move, or had no reservation, would take: it assumes nothing but the length.
+
+With the defaults the first form is every access whose offset is below 4 GiB, which in practice is every access.
+
+**What the first form assumes of a memory** is the `MemoryPlan` (`layout.rs`), and it is checked where a memory is given to the engine, not in compiled code:
+
+1. The reservation is exactly the one the plan says for the memory's index type. Compiled code clamps to that number.
+2. It is a power of two of at least 64 KiB (4 GiB for `i32`). Its end is then a page boundary on every host, which is where the guard has to start.
+3. The guard after it is at least `Config::memory_guard`, the largest `offset + size` that compiled code leaves to it.
+4. Nothing in the reservation past the memory's length, and nothing in the guard, is accessible; and the memory never moves.
+
+`Engine::new` refuses a configuration whose plan is not one (1 to 3; `Error::Arguments`), before anything is compiled. `MemoryData::new`, the one place a memory is made, asks `MemoryPlan::admits` about the mapping it is about to make, so a memory that compiled code could be wrong about does not exist; when a memory comes from the embedder (pages it protects, §11), that is where it will be asked too. 4 is what a `Mapping` is.
+
+A store across the end of a memory has to write nothing. The engine relies on the processor for that: the end of a memory is a page boundary, and a store that crosses into a page that is not accessible faults before any byte is written. That holds on x86-64. The arm64 architecture allows a processor to have written the bytes of the accessible page when it faults on the other; the processors the engine was run on (Apple's, and the Linux arm64 runner of CI) do not, upstream's translator relies on the same, and `traps.rs`, `bounds.rs` and `memory_trap.wast` test it on each host. If a processor is found that does write them, the fix is a probe of the store's last byte before the store, in the one function above.
+
+**The atomic instructions** of the threads proposal (`translate/atomics.rs`) are the host's atomic operations: a load, a store, a read-modify-write and a compare-exchange of 1, 2, 4 or 8 bytes, sequentially consistent, and `atomic.fence` a full barrier. They are the same on any memory: nothing about them needs the memory to be declared shared, and two threads of a store that use them on one memory get what the instructions promise (`atomics.rs` counts with them from eight host threads). An atomic access has one more check than another: its address has to be a multiple of its size, or it traps with `UnalignedAtomic`. That is tested first, on the index and the low bits of the offset, as the specification orders it; then the address is made by `FuncEnv::address` like any other. Being aligned, an atomic access never crosses a page.
+
+A memory declared `shared` is refused when a module is compiled, so every memory is one that is not shared, and of such a memory the specification says: `memory.atomic.wait32` and `wait64` trap (`ExpectedSharedMemory`), since nothing could wake them, and `memory.atomic.notify` wakes nobody and returns 0. Both look at their address first, as an access of 4 or 8 bytes there would, and trap like one if it is not aligned or outside the memory. Shared memories, and a `wait` that blocks, are SUB-2939.
 
 The host reads and writes a memory through `Memory::read` and `Memory::write`, which check the range against the length and copy. The engine hands out no slice of guest memory: with more than one thread there is no moment at which a `&mut [u8]` of it would be true.
 
-There are no Spectre mitigations in this step: a bounds check that is a fault needs none, and the explicit comparison of a small guard and the table bounds check are not hardened against speculation. §11 says where that would go.
+Spectre: a bounds check that is a fault needs no mitigation, and the clamp of an `i64` index is one. The explicit comparison with a memory's length and the table bounds check are not hardened against speculation; §11 says where that would go.
 
 ### 3.5 Trampolines
 
@@ -171,13 +192,13 @@ It is where later checks go: fuel (load the counter from the thread context, sub
 
 ### 4.1 `Engine` and `Module`
 
-`Engine::new(&Config)` makes a compiler for the host's processor and the tables an engine shares: interned types and their trampolines. `Config` is the memory guard, the size of a thread's stack and how much of it is kept for the host (§6.2), and `baseline`, which compiles for the least processor of the architecture and exists so that tests reach the code an old x86-64 gets.
+`Engine::new(&Config)` makes a compiler for the host's processor and the tables an engine shares: interned types and their trampolines. `Config` is the memory guard and the reservation of a memory indexed by `i64` (§3.4), the size of a thread's stack and how much of it is kept for the host (§6.2), and `baseline`, which compiles for the least processor of the architecture and exists so that tests reach the code an old x86-64 gets.
 
 `Module::new(&engine, bytes)` validates, compiles, links and publishes (§5). A `Module` is the code at an address, shared by every instance of it in every store of the engine, and freed when the last of them is gone. `imports()` and `exports()` give names and types.
 
 ### 4.2 Values and types
 
-`Val` is `I32`, `I64`, `F32`, `F64`; a float is carried as its bits, so a NaN goes through the host unchanged. `FuncType`, `TableType`, `MemoryType`, `GlobalType`, `Limits` are the specification's.
+`Val` is `I32`, `I64`, `F32`, `F64`; a float is carried as its bits, so a NaN goes through the host unchanged. `FuncType`, `TableType`, `MemoryType`, `GlobalType`, `Limits` are the specification's. A table's or a memory's type has its limits, as 64-bit numbers, and the type of its index (`AddrType`: `I32` or `I64`); `Memory::size` and `grow`, and `Table::size`, `get` and `set`, count in 64 bits for both.
 
 ### 4.3 `Store` and handles
 
@@ -201,7 +222,7 @@ A handle to an instance names the instance's context and what it is linked to. A
 
 `Instance::new(&store, &module, imports, &mut thread)`, with the imports in the module's order. The steps are the specification's, and a failure leaves the store as it was up to the step that can no longer be undone:
 
-1. Each import is matched by kind and type: a function by its type identifier, a table and a memory by limits (at least as large now, and bounded at least as tightly), a global by type and mutability. A mismatch is `Error::Link`.
+1. Each import is matched by kind and type: a function by its type identifier, a table and a memory by the type of their index and by limits (at least as large now, and bounded at least as tightly), a global by type and mutability. A mismatch is `Error::Link`.
 2. Tables and memories the module defines are made, and the context is filled in.
 3. Every element and data segment is checked against the table or memory it goes to, all of them before any is written. One that does not fit is `Error::Link` and nothing was changed, which is what WebAssembly 1.0 asks (later versions write the segments in order and trap).
 4. The instance is put into the store and the segments are written.
@@ -221,9 +242,9 @@ It returns `Ok(())`, a `Trap` of its own, or any error (`Error::host`), which co
 
 ### 5.1 Validate and translate
 
-`wasmparser` parses and validates, with `WasmFeatures::MVP` (`parse::FEATURES`): every proposal off. Two things the parser accepts without asking a feature are refused by hand, because they are of proposals: a data count section, and a compact group of imports.
+`wasmparser` parses and validates, with the features of `parse::FEATURES`: the MVP, `MEMORY64`, `TAIL_CALL` and `THREADS`, and every other proposal off. Three things the parser then accepts are refused by hand, because they are of proposals the engine does not have: a data count section, a compact group of imports, and a memory declared `shared` (which `THREADS` brings with the atomic instructions).
 
-Each function is validated and translated in one pass, operator by operator: the validator is given the operator, then the translator is. The translator (`crates/wasm-compile/src/translate/`) is upstream's `cranelift-wasm`-style translation, reduced to the MVP and to this engine's contract: a stack of SSA values and a stack of control frames (`stack.rs`, `control.rs`), numeric instructions with the traps the specification gives them (`numeric.rs`), memory instructions (`memory.rs`), and everything that touches the contract in `FuncEnv` (`env.rs`): globals, tables, calls, the memory address, the safepoint.
+Each function is validated and translated in one pass, operator by operator: the validator is given the operator, then the translator is. The translator (`crates/wasm-compile/src/translate/`) is upstream's `cranelift-wasm`-style translation, reduced to the MVP and to this engine's contract: a stack of SSA values and a stack of control frames (`stack.rs`, `control.rs`), numeric instructions with the traps the specification gives them (`numeric.rs`), memory instructions (`memory.rs`), the atomic ones (`atomics.rs`), and everything that touches the contract in `FuncEnv` (`env.rs`, and `env/calls.rs` for calls and tail calls): globals, tables, the memory address, the safepoint.
 
 The compile crate has no `unsafe` and never runs what it makes. Its input is untrusted: every size is checked, and an error is a `CompileError`, never a panic.
 
@@ -283,13 +304,13 @@ A host function that calls `suspend` may continue on another host thread. Rust c
 
 Two threads of one store can run on two host threads at the same time: `threads.rs` runs eight. The store's lock is held only to look an object up. A table element, a global's cell and a memory's length are read and written as atomics by the runtime, and by compiled code as plain loads and stores, which on every host the engine runs on are whole for an aligned word.
 
-What the engine does not yet do for parallel threads is the subject of SUB-2939: a memory that two threads use at once is an ordinary memory here, with the data races of one, and `memory.grow` from two threads is serialised by the memory's lock. Whether an embedder runs threads in parallel is its choice; nothing in the engine forces one host thread, and nothing promises more than the above.
+What the engine does not yet do for parallel threads is the subject of SUB-2939: a memory that two threads use at once is an ordinary memory here, with the data races of one except where the module uses the atomic instructions (§3.4), which are atomic on any memory; no thread can wait for another (`memory.atomic.wait` traps); and `memory.grow` from two threads is serialised by the memory's lock. Whether an embedder runs threads in parallel is its choice; nothing in the engine forces one host thread, and nothing promises more than the above.
 
 ## 7. Traps
 
 ### 7.1 What comes out
 
-`Error::Trap(Trap)`, where a `Trap` has a `code()` and, for an access outside a memory that the processor caught, a `fault_address()`: **the address is a field, as an offset from the start of the memory**, not text. An access the comparison of a small guard refused has no address, because no access was made.
+`Error::Trap(Trap)`, where a `Trap` has a `code()` and, for an access outside a memory that the processor caught, a `fault_address()`: **the address is a field, as an offset from the start of the memory**, not text. An access that was refused by a comparison with the memory's length (§3.4: its offset was past the guard) has no address, because no access was made. In a memory indexed by `i64`, an index past the memory's reservation is clamped to it before the access, so the address such a trap has is the reservation's size plus the offset, not the index plus the offset: the trap is right and the address says where the access was made.
 
 | Code | When |
 |---|---|
@@ -298,10 +319,12 @@ What the engine does not yet do for parallel threads is the subject of SUB-2939:
 | `IntegerDivideByZero` | division or remainder by zero |
 | `IntegerOverflow` | `INT_MIN / -1`; a float too large for the integer it is truncated to |
 | `InvalidConversionToInteger` | truncating a NaN |
-| `UndefinedElement` | `call_indirect` past the end of the table |
-| `UninitializedElement` | `call_indirect` of an element that holds nothing |
-| `IndirectCallTypeMismatch` | `call_indirect` of a function of another type |
+| `UndefinedElement` | `call_indirect` or `return_call_indirect` past the end of the table |
+| `UninitializedElement` | the same of an element that holds nothing |
+| `IndirectCallTypeMismatch` | the same of a function of another type |
 | `StackExhausted` | the stack limit |
+| `UnalignedAtomic` | an atomic access, `wait` or `notify` at an address that is not a multiple of its size |
+| `ExpectedSharedMemory` | `memory.atomic.wait32` or `wait64` on a memory that is not shared, which is every memory for now |
 | `Host` | never seen by the embedder: how a host function's error crosses compiled frames |
 
 ### 7.2 The fault handler
@@ -358,15 +381,27 @@ The runner (`tests/spec/`) reads a script with the `wast` crate and honours ever
 
 The test prints the three counts (passed, waiting by issue, outside the profile) and the commit. It runs in CI on every host.
 
+Two of the three proposals of SUB-2934 have scripts the manifest keeps waiting, because the one module everything in them is invoked on also uses something the engine lacks. `return_call.wast` and `return_call_indirect.wast` have functions with two results and a second table (SUB-2933), and one that returns a typed function reference, which is outside the profile. The four scripts of the threads proposal each declare a `shared` memory (SUB-2939). So that the official vectors of what this engine has are run now and not when those issues land, `tests/spec/partial.rs` runs three of these scripts **for the part the engine has**, with the text changed in memory and the files as upstream has them; what is taken out is named in that file, line by line:
+
+| Script | Taken out | Directives that pass |
+|---|---|---|
+| `return_call.wast` | the two functions with two results and the two of "result subtyping", and the two directives that invoke them | 51 |
+| `return_call_indirect.wast` | the same functions, the second to fifth table and what calls through them, and six directives | 78 |
+| `proposals/threads/atomic.wast` | the word `shared` from the first module; the second module, which expects a `wait` on a shared memory to time out, and its four directives | 292 |
+
+Every cut has to be needed: each script is also run with one cut at a time left in, and that run has to fail. So when an issue brings what a cut was made for, the test fails and names the cut to take out, and the part that runs grows. These runs are not counted among the scripts that pass: the manifest's count is of whole scripts.
+
 `tests/testsuite-1.0/` is the same suite as it was when WebAssembly 1.0 became a Recommendation, with its own manifest. It is there because today's scripts mix a few later instructions into most files (`i32.wast` has `i32.extend8_s`, `block.wast` has blocks with parameters), so those wait for SUB-2933, and the scripts of 1.0 test the same MVP instructions now. Its fifteen skipped directives are each a place where the specification itself changed since 1.0 and the validator follows today's text; the manifest says which for each.
 
 ### 9.2 Against upstream
 
-`fuzz/` has a harness that generates modules with `wasm-smith`, runs each in this engine and in unpatched upstream Wasmtime, and compares: whether the module compiles, whether it instantiates, and for every function, called with generated arguments, the results bit for bit or the trap, and afterwards the contents of the memory and the value of every immutable global (1.0 cannot export a mutable one; what the functions did to those shows in what they return and write). The modules import host functions and a global, so calls out to the host and a host function that traps are compared too. A call that exhausts the stack in either engine ends the comparison of that module, since the two need not have the same depth. It is a test of the fuzz crate (`cargo test --manifest-path fuzz/Cargo.toml --lib`, on made-up inputs) and a libFuzzer target (`wasm_diff`, run by `scripts/run-fuzz.py`). Upstream is a dependency of that harness only; `fuzz/` is outside the workspace, and an architecture guard checks that nothing of Wasmtime is among the engine's dependencies.
+`fuzz/` has a harness that generates modules with `wasm-smith` (of WebAssembly 1.0 with `memory64`, tail calls and the atomic instructions on; a memory of either index type is at most four pages), runs each in this engine and in unpatched upstream Wasmtime, and compares: whether the module compiles, whether it instantiates, and for every function, called with generated arguments, the results bit for bit or the trap, and afterwards the contents of the memory and the value of every immutable global (1.0 cannot export a mutable one; what the functions did to those shows in what they return and write). The modules import host functions and a global, so calls out to the host and a host function that traps are compared too. A call that exhausts the stack in either engine ends the comparison of that module, since the two need not have the same depth; a chain of tail calls exhausts it in neither, and the harness's tests run chains of millions in both. `wasm-smith` puts atomic instructions on any memory, and declares a quarter of the memories `shared`; the harness takes that word out of the module, so the atomic instructions are compared on memories that are not shared, `wait` and `notify` included. The two engines differ in one place, which the comparison allows and a test pins: a `wait` or `notify` whose index and offset together overflow the index type and are not aligned is `UnalignedAtomic` here, as the specification orders the checks, and out of bounds upstream, which adds the two first. It is a test of the fuzz crate (`cargo test --manifest-path fuzz/Cargo.toml --lib`, on made-up inputs) and a libFuzzer target (`wasm_diff`, run by `scripts/run-fuzz.py`). Upstream is a dependency of that harness only; `fuzz/` is outside the workspace, and an architecture guard checks that nothing of Wasmtime is among the engine's dependencies.
 
 ### 9.3 Each trap, on each host
 
-`crates/wasm-engine/tests/traps.rs` raises every trap of §7.1 and checks the code and the fault address; `threads.rs` and `api.rs` test §6 and §4. They run on every host in CI, because what differs between hosts is how a fault reaches the engine, which is most of what can go wrong.
+`crates/wasm-engine/tests/traps.rs` raises every trap of §7.1 and checks the code and the fault address; `threads.rs` and `api.rs` test §6 and §4, `memory64.rs` the 64-bit index of memories and tables and the reservation, `tail_calls.rs` and `atomics.rs` what their names say. They run on every host in CI, because what differs between hosts is how a fault reaches the engine, which is most of what can go wrong.
+
+`bounds.rs` is the test of §3.4's one function: **an access outside a memory is a trap at every offset a module can name**. It makes every kind of access (load, store, the four atomic ones, `wait`, `notify`) of every size, at offsets and indices on both sides of each edge the function knows (the memory's length, the guard, the reservation, 2^32, 2^64), for a memory of each index type, before and after it grows, under each layout a configuration gives: the default, a guard of one page, no guard, a reservation the memory fills, a large one. Each of nearly two million calls has to end as the specification says, which knows none of those edges: a trap if `index + offset + size` is past the length, the access otherwise; with the fault address where the access was made, or none where it was compared; and the memory afterwards holding what the stores that did not trap wrote, and nothing else.
 
 ## 10. The crates
 
@@ -390,11 +425,12 @@ None of this is built. Each is a place the design already has.
 | Fuel | The word at offset 8 of the thread context, checked at the safepoints (§3.7). |
 | Stopping a thread from outside | A word of the thread context, read at the safepoints. |
 | Releasing a module and its instances from a live store (SUB-2943) | A generation in handles and slots (§4.3). |
-| The later proposals (SUB-2933 to SUB-2936) | The validator's features and the translator; the manifest moves their scripts to `has`. Global cells and value slots are already 16 bytes for `v128`; the calling convention is already `Tail` for `return_call`. |
-| 64-bit memories, shared memories, pages the embedder protects | `FuncEnv::address` and `MemoryPlan` (§3.4). |
+| The other proposals (SUB-2933, SUB-2935, SUB-2936) | The validator's features and the translator; the manifest moves their scripts to `has`. Global cells and value slots are already 16 bytes for `v128`. |
+| Shared memories, and `wait` and `notify` that block (SUB-2939) | `parse.rs` refuses the declaration; `translate/atomics.rs` has the two instructions as what they are on a memory that is not shared. The atomic accesses are already the host's. |
+| Pages the embedder protects, a memory the embedder gives, a memory that moves | `FuncEnv::address` and `MemoryPlan` (§3.4): the embedder's memory is asked `MemoryPlan::admits`, and a memory that moves takes the compared form. |
 | Freezing a thread and continuing it elsewhere, what the kernel needs for `fork` (SUB-2937) | A thread's stack is the engine's own mapping and its registers are saved in one place. |
 | Storing compiled code | An `Artifact` holds no address (§5.2). |
-| Spectre hardening (SUB-2944) | The explicit bounds comparisons in `FuncEnv` (memory with a small guard, table index). |
+| Spectre hardening (SUB-2944) | The explicit bounds comparisons in `FuncEnv`: of an access with a memory's length (the form of §3.4 that compares), and of a table index. |
 | Code larger than 128 MiB on arm64 (SUB-2942, before the cutover) | Veneers in `link.rs`. |
 
 ## 12. Hosts

@@ -1,10 +1,16 @@
-//! From bytes to a module of WebAssembly 1.0 and the calls to make in it.
+//! From bytes to a module of what the engine has and the calls to make in it.
 //!
-//! `wasm-smith` generates the module, with every proposal off and with a counter that ends
-//! every loop and recursion after a while. It is generated without exports, and then given
-//! one for every function, the memory and every immutable global, so that everything can be
-//! called and looked at. (WebAssembly 1.0 has no export of a mutable global, and
-//! `wasm-smith` knows no such rule, which is why it is not asked to export everything.)
+//! `wasm-smith` generates the module, with the proposals the engine has on and every other
+//! off, and with a counter that ends every loop and recursion after a while. It is
+//! generated without exports, and then given one for every function, the memory and every
+//! immutable global, so that everything can be called and looked at. (WebAssembly 1.0 has
+//! no export of a mutable global, and `wasm-smith` knows no such rule, which is why it is
+//! not asked to export everything.)
+//!
+//! With threads on, `wasm-smith` puts atomic instructions on any memory, and declares a
+//! quarter of the memories `shared`. The engine has no shared memory yet, so that word is
+//! taken out of the module ([`SHARED`]): the atomic instructions are compared on a memory
+//! that is not shared, where a `wait` traps and a `notify` wakes nobody in both engines.
 
 use arbitrary::Unstructured;
 use wasm_encoder::{EntityType, ExportKind, ExportSection, ImportSection, Section, TypeSection};
@@ -68,7 +74,11 @@ fn available_imports() -> Vec<u8> {
     module.finish()
 }
 
-/// WebAssembly 1.0 and nothing after it, small enough to run thousands of.
+/// The flag of a memory's limits that declares it shared.
+const SHARED: u8 = 0x02;
+
+/// WebAssembly 1.0 and the proposals the engine has (`memory64`, tail calls, the atomic
+/// instructions of threads), small enough to run thousands of.
 fn config() -> wasm_smith::Config {
     wasm_smith::Config {
         available_imports: Some(available_imports()),
@@ -78,7 +88,7 @@ fn config() -> wasm_smith::Config {
         exceptions_enabled: false,
         extended_const_enabled: false,
         gc_enabled: false,
-        memory64_enabled: false,
+        memory64_enabled: true,
         multi_value_enabled: false,
         reference_types_enabled: false,
         relaxed_simd_enabled: false,
@@ -86,8 +96,8 @@ fn config() -> wasm_smith::Config {
         shared_everything_threads_enabled: false,
         sign_extension_ops_enabled: false,
         simd_enabled: false,
-        tail_call_enabled: false,
-        threads_enabled: false,
+        tail_call_enabled: true,
+        threads_enabled: true,
         wide_arithmetic_enabled: false,
         // The two engines may choose different instructions for a float operation, and a NaN
         // that comes out of one has whatever bits the instruction gave it.
@@ -107,6 +117,8 @@ fn config() -> wasm_smith::Config {
         max_tables: 1,
         max_tags: 0,
         max_memory32_bytes: 4 * 65536,
+        // A memory indexed by `i64` has a bound of its own, and no more room than the other.
+        max_memory64_bytes: 4 * 65536,
         memory_max_size_required: true,
         max_table_elements: 64,
         table_max_size_required: true,
@@ -127,6 +139,8 @@ struct Shape {
     memories: u32,
     /// Whether each global is mutable, imported ones first.
     globals: Vec<bool>,
+    /// Where in the module the limits of each memory declared `shared` start.
+    shared: Vec<usize>,
 }
 
 fn shape(wasm: &[u8]) -> Option<Shape> {
@@ -160,7 +174,15 @@ fn shape(wasm: &[u8]) -> Option<Shape> {
                     shape.funcs.push(ty.ok()?);
                 }
             }
-            Payload::MemorySection(reader) => shape.memories = reader.count(),
+            Payload::MemorySection(reader) => {
+                shape.memories = reader.count();
+                for memory in reader.into_iter_with_offsets() {
+                    let (at, memory) = memory.ok()?;
+                    if memory.shared {
+                        shape.shared.push(usize::try_from(at).ok()?);
+                    }
+                }
+            }
             Payload::GlobalSection(reader) => {
                 for global in reader {
                     shape.globals.push(global.ok()?.ty.mutable);
@@ -214,8 +236,13 @@ pub(crate) fn plan(data: &[u8]) -> Option<Plan> {
     let mut u = Unstructured::new(data);
     let mut module = wasm_smith::Module::new(config(), &mut u).ok()?;
     module.ensure_termination(FUEL).ok()?;
-    let bare = module.to_bytes();
+    let mut bare = module.to_bytes();
     let shape = shape(&bare)?;
+    // The limits of a memory start with their flags.
+    for at in &shape.shared {
+        let flags = bare.get_mut(*at)?;
+        *flags &= !SHARED;
+    }
 
     let mut exports = ExportSection::new();
     let mut calls = Vec::new();

@@ -46,6 +46,8 @@ fn trap(code: TrapCode) -> Result<Trap, String> {
         TrapCode::UninitializedElement => Trap::UninitializedElement,
         TrapCode::IndirectCallTypeMismatch => Trap::IndirectCallTypeMismatch,
         TrapCode::StackExhausted => Trap::StackExhausted,
+        TrapCode::UnalignedAtomic => Trap::UnalignedAtomic,
+        TrapCode::ExpectedSharedMemory => Trap::ExpectedSharedMemory,
         other => return Err(format!("a trap the embedder should never see: {other:?}")),
     })
 }

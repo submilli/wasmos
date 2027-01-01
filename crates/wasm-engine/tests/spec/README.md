@@ -11,6 +11,7 @@
 | `manifest.txt`, `manifest-1.0.txt` | For each copy: the commit, the features the engine has, and what each script needs. |
 | `main.rs`, `script.rs`, `expect.rs`, `spectest.rs` | The runner. |
 | `manifest.rs`, `probe.rs`, `retired.rs` | Reading a manifest; finding what a module needs; two directives of 1.0 that today's script syntax lacks. |
+| `partial.rs` | Three scripts that wait, run for the part of them the engine has: `proposals/threads/atomic.wast` without `shared`, and `return_call.wast` and `return_call_indirect.wast` without the functions that need more (`docs/wasm-engine.md` §9.1). The text is changed in memory, never in the file. |
 
 Both copies are the upstream files, byte for byte. From `testsuite` only upstream's `.github/` and `.gitignore` were left out; from the specification's repository only `test/core/*.wast` and `LICENSE` were taken. Both are under the Apache License 2.0 (`LICENSE` in each directory). `.gitattributes` keeps git from converting their line endings, and an architecture guard checks that it does.
 

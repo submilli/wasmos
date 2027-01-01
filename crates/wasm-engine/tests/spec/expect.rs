@@ -17,6 +17,8 @@ fn trap_of(message: &str) -> Option<TrapCode> {
         ("uninitialized element", TrapCode::UninitializedElement),
         ("indirect call type mismatch", TrapCode::IndirectCallTypeMismatch),
         ("call stack exhausted", TrapCode::StackExhausted),
+        ("unaligned atomic", TrapCode::UnalignedAtomic),
+        ("expected shared memory", TrapCode::ExpectedSharedMemory),
     ];
     known.iter().find(|(text, _)| message.starts_with(text)).map(|(_, code)| *code)
 }

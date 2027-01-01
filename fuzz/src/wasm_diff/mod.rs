@@ -1,14 +1,18 @@
 //! The Wasm engine against upstream Wasmtime (`docs/wasm-engine.md` §9.2).
 //!
-//! Bytes become a module of WebAssembly 1.0 ([`generate`]), which is compiled, instantiated
-//! and called in `wasmos-wasm-engine` ([`ours`]) and in Wasmtime as it is published
-//! ([`upstream`]). The two have to agree on everything an embedder can see: whether the
-//! module compiles and instantiates, what each call returns bit for bit or which trap it
-//! ends in, and afterwards the memory and the globals.
+//! Bytes become a module of what the engine has ([`generate`]: WebAssembly 1.0, `memory64`,
+//! tail calls and the atomic instructions), which is compiled, instantiated and called in
+//! `wasmos-wasm-engine` ([`ours`]) and in Wasmtime as it is published ([`upstream`]). The
+//! two have to agree on everything an embedder can see: whether the module compiles and
+//! instantiates, what each call returns bit for bit or which trap it ends in, and
+//! afterwards the memory and the globals.
 //!
 //! Where the two may differ without either being wrong is how deep a stack is. A call that
 //! exhausts the stack in either ends the comparison of that module, because what the module
-//! wrote on the way down differs too.
+//! wrote on the way down differs too. A chain of tail calls exhausts it in neither.
+//!
+//! They differ in one more place, where upstream is not what the specification says
+//! ([`same_outcome`]).
 
 mod generate;
 mod ours;
@@ -37,6 +41,8 @@ pub(crate) enum Trap {
     UninitializedElement,
     IndirectCallTypeMismatch,
     StackExhausted,
+    UnalignedAtomic,
+    ExpectedSharedMemory,
 }
 
 /// How a call ended.
@@ -94,7 +100,7 @@ pub struct Compared {
     /// How many of those ended in a trap.
     pub traps: usize,
     /// The same by trap, in the order of the specification's list (`Trap`).
-    pub by_trap: [usize; 9],
+    pub by_trap: [usize; 11],
     /// The comparison ended at a call that exhausted the stack.
     pub stack_exhausted: bool,
 }
@@ -114,9 +120,23 @@ fn same_instantiation(ours: Instantiated, upstream: Instantiated) -> bool {
     }
 }
 
+/// Whether a call ended the same way. A `memory.atomic.wait` or `notify` whose index and
+/// offset together pass the end of what the index type holds, and are not aligned, is the
+/// one place they may not: the specification tests the alignment of the sum before anything
+/// else, and so does this engine, while upstream adds the two in the index type first and
+/// says a sum that overflows is out of bounds. (For the atomic accesses upstream tests the
+/// alignment first as well.) Either is a trap before anything is done, so the two are in
+/// the same state after it. The comparison does not see which instruction trapped, so it
+/// allows the pair of traps wherever it comes up.
+fn same_outcome(ours: &Outcome, upstream: &Outcome) -> bool {
+    let unaligned = Outcome::Trapped(Trap::UnalignedAtomic);
+    let outside = Outcome::Trapped(Trap::MemoryOutOfBounds);
+    ours == upstream || (*ours == unaligned && *upstream == outside)
+}
+
 fn compare(ours: &Trace, upstream: &Trace) -> Result<Compared, String> {
     let mut compared = Compared { module: true, ..Compared::default() };
-    // The module is of WebAssembly 1.0 by construction: both have to take it.
+    // The module is of what both engines have by construction: both have to take it.
     if ours.refused.is_some() || upstream.refused.is_some() {
         return Err(differ("compiling", &ours.refused, &upstream.refused));
     }
@@ -139,7 +159,7 @@ fn compare(ours: &Trace, upstream: &Trace) -> Result<Compared, String> {
             compared.stack_exhausted = true;
             return Ok(compared);
         }
-        if a != b {
+        if !same_outcome(a, b) {
             return Err(differ(&format!("call {index}"), a, b));
         }
         compared.calls = compared.calls.saturating_add(1);

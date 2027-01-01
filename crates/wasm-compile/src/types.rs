@@ -1,8 +1,7 @@
 //! The types of the module model (`docs/wasm-engine.md` §2).
 //!
 //! These are the specification's types for the part of Wasm the engine accepts. A table holds
-//! function references and nothing else, and a memory is indexed by `i32`, so neither type
-//! says so.
+//! function references and nothing else, so its type does not say so.
 
 use std::fmt;
 
@@ -75,13 +74,33 @@ impl fmt::Display for FuncType {
     }
 }
 
+/// The type of an index into a memory or a table: the specification's address type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AddrType {
+    /// Indexed by `i32`, as every memory and table of WebAssembly 1.0 is.
+    #[default]
+    I32,
+    /// Indexed by `i64` (the `memory64` proposal).
+    I64,
+}
+
+impl AddrType {
+    /// The value type of an index.
+    pub fn val_type(self) -> ValType {
+        match self {
+            Self::I32 => ValType::I32,
+            Self::I64 => ValType::I64,
+        }
+    }
+}
+
 /// The least size of a table or memory, and the most it may grow to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Limits {
     /// The size it starts with.
-    pub min: u32,
+    pub min: u64,
     /// The size it may not grow past, if it has one.
-    pub max: Option<u32>,
+    pub max: Option<u64>,
 }
 
 impl Limits {
@@ -104,6 +123,25 @@ impl Limits {
 pub struct TableType {
     /// The table's size limits.
     pub limits: Limits,
+    /// The type of its indices.
+    pub addr: AddrType,
+}
+
+impl TableType {
+    /// The type of a table indexed by `i32`.
+    pub fn new(min: u64, max: Option<u64>) -> Self {
+        Self { limits: Limits { min, max }, addr: AddrType::I32 }
+    }
+
+    /// The type of a table indexed by `i64`.
+    pub fn new64(min: u64, max: Option<u64>) -> Self {
+        Self { limits: Limits { min, max }, addr: AddrType::I64 }
+    }
+
+    /// Whether a table of this type can stand in where one of type `wanted` is imported.
+    pub fn satisfies(&self, wanted: &TableType) -> bool {
+        self.addr == wanted.addr && self.limits.satisfies(&wanted.limits)
+    }
 }
 
 /// The type of a memory. Sizes are in pages of 64 KiB.
@@ -111,6 +149,34 @@ pub struct TableType {
 pub struct MemoryType {
     /// The memory's size limits.
     pub limits: Limits,
+    /// The type of its indices.
+    pub addr: AddrType,
+}
+
+impl MemoryType {
+    /// The type of a memory indexed by `i32`.
+    pub fn new(min: u64, max: Option<u64>) -> Self {
+        Self { limits: Limits { min, max }, addr: AddrType::I32 }
+    }
+
+    /// The type of a memory indexed by `i64`.
+    pub fn new64(min: u64, max: Option<u64>) -> Self {
+        Self { limits: Limits { min, max }, addr: AddrType::I64 }
+    }
+
+    /// Whether a memory of this type can stand in where one of type `wanted` is imported.
+    pub fn satisfies(&self, wanted: &MemoryType) -> bool {
+        self.addr == wanted.addr && self.limits.satisfies(&wanted.limits)
+    }
+
+    /// The most pages a memory with indices of this type can have: what the indices can
+    /// name.
+    pub fn max_pages(&self) -> u64 {
+        match self.addr {
+            AddrType::I32 => MAX_PAGES,
+            AddrType::I64 => MAX_PAGES64,
+        }
+    }
 }
 
 /// The type of a global: what it holds and whether it can be written.
@@ -138,5 +204,8 @@ pub enum ExternType {
 /// The bytes of one page of memory.
 pub const PAGE_SIZE: u64 = 65536;
 
-/// The most pages a memory can have: 4 GiB.
-pub const MAX_PAGES: u32 = 65536;
+/// The most pages a memory indexed by `i32` can have: 4 GiB.
+pub const MAX_PAGES: u64 = 65536;
+
+/// The most pages a memory indexed by `i64` can have: 2^64 bytes.
+pub const MAX_PAGES64: u64 = 1 << 48;

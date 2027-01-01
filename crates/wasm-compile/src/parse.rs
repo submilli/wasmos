@@ -13,12 +13,19 @@ use crate::error::CompileError;
 use crate::module::{
     ConstExpr, DataSegment, ElementSegment, Export, ExternKind, Import, ImportKind, ModuleDesc,
 };
-use crate::types::{FuncType, GlobalType, Limits, MemoryType, TableType, ValType};
+use crate::types::{AddrType, FuncType, GlobalType, Limits, MemoryType, TableType, ValType};
 
-/// What the validator accepts: the MVP, with every proposal off. A module that uses a later
-/// feature is invalid, the import or export of a mutable global included. (`wasmparser`
-/// counts floats and its own type representation as features of the MVP.)
-pub const FEATURES: WasmFeatures = WasmFeatures::MVP;
+/// What the validator accepts: the MVP and the three proposals of `docs/wasm-engine.md` §1,
+/// with every other proposal off. A module that uses another feature is invalid, the import
+/// or export of a mutable global included. (`wasmparser` counts floats and its own type
+/// representation as features of the MVP.)
+///
+/// `THREADS` is the atomic instructions and memories declared `shared`; the engine has the
+/// first and refuses the second by hand ([`memory_type`]).
+pub const FEATURES: WasmFeatures = WasmFeatures::MVP
+    .union(WasmFeatures::MEMORY64)
+    .union(WasmFeatures::TAIL_CALL)
+    .union(WasmFeatures::THREADS);
 
 /// A function body that has not been validated yet.
 pub(crate) struct Body<'a> {
@@ -53,27 +60,30 @@ fn func_type(ty: &wasmparser::FuncType) -> Result<FuncType, CompileError> {
     Ok(FuncType::new(params, results))
 }
 
-fn limits(min: u64, max: Option<u64>, what: &'static str) -> Result<Limits, CompileError> {
-    let min = u32::try_from(min).map_err(|_| CompileError::TooLarge(what))?;
-    let max = match max {
-        Some(max) => Some(u32::try_from(max).map_err(|_| CompileError::TooLarge(what))?),
-        None => None,
-    };
-    Ok(Limits { min, max })
+fn addr_type(index64: bool) -> AddrType {
+    if index64 {
+        AddrType::I64
+    } else {
+        AddrType::I32
+    }
 }
 
 fn table_type(ty: &wasmparser::TableType) -> Result<TableType, CompileError> {
-    if ty.table64 || ty.shared || ty.element_type != wasmparser::RefType::FUNCREF {
-        return Err(unsupported("a table that is not a table of funcref indexed by i32"));
+    if ty.shared || ty.element_type != wasmparser::RefType::FUNCREF {
+        return Err(unsupported("a table that is not an unshared table of funcref"));
     }
-    Ok(TableType { limits: limits(ty.initial, ty.maximum, "table")? })
+    let limits = Limits { min: ty.initial, max: ty.maximum };
+    Ok(TableType { limits, addr: addr_type(ty.table64) })
 }
 
+/// The type of a memory. One declared `shared` is of the part of the threads proposal the
+/// engine does not have yet, and is refused as a module that is not valid.
 fn memory_type(ty: &wasmparser::MemoryType) -> Result<MemoryType, CompileError> {
-    if ty.memory64 || ty.shared || ty.page_size_log2.is_some() {
-        return Err(unsupported("a memory that is not unshared, indexed by i32, of 64 KiB pages"));
+    if ty.shared || ty.page_size_log2.is_some() {
+        return Err(unsupported("a memory that is shared, or not of 64 KiB pages,"));
     }
-    Ok(MemoryType { limits: limits(ty.initial, ty.maximum, "memory")? })
+    let limits = Limits { min: ty.initial, max: ty.maximum };
+    Ok(MemoryType { limits, addr: addr_type(ty.memory64) })
 }
 
 fn global_type(ty: &wasmparser::GlobalType) -> Result<GlobalType, CompileError> {
