@@ -1,4 +1,4 @@
-//! Tests for configurable `TASK_SIZE` (`256 GiB` default), immovable `memory64` reservation
+//! Tests for configurable `TASK_SIZE` (`32 GiB` default), immovable `memory64` reservation
 //! enforcement, and guard-zone index clamping in Cranelift (`docs/arch.md` §6.1, §15).
 
 #![allow(clippy::panic)]
@@ -81,19 +81,19 @@ fn assert_oob_trap<T: std::fmt::Debug>(res: wasmtime::Result<T>, ctx: &str) {
 }
 
 #[test]
-fn default_task_size_is_256_gib_and_exceeding_task_size_returns_enomem() {
-    assert_eq!(DEFAULT_TASK_SIZE, 256 << 30);
+fn default_task_size_is_32_gib_and_exceeding_task_size_returns_enomem() {
+    assert_eq!(DEFAULT_TASK_SIZE, 32 << 30);
 
     let default_host =
         Host::new(HostConfig::default()).unwrap_or_else(|e| panic!("Host::new: {e:?}"));
-    assert_eq!(default_host.task_size(), 256 << 30);
+    assert_eq!(default_host.task_size(), 32 << 30);
 
     let default_os = new_host()
         .create_os(OsConfig { memory_max: 64 << 20, ..OsConfig::default() })
         .unwrap_or_else(|e| panic!("create_os: {e:?}"));
-    assert_eq!(default_os.task_size(), 256 << 30);
+    assert_eq!(default_os.task_size(), 32 << 30);
 
-    for bad_task_size in [0_u64, 4096, 100_000] {
+    for bad_task_size in [0_u64, 4096, 100_000, 192 << 10, 3 << 30] {
         let res = Host::new(HostConfig { task_size: bad_task_size, ..HostConfig::default() });
         assert!(matches!(res, Err(KernelError::InvalidConfig(_))));
     }

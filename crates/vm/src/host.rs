@@ -26,6 +26,7 @@ use wasmtime::{
     Config, Engine, Linker, MemoryCreator, Module, ModuleVersionStrategy, WasmBacktraceDetails,
 };
 
+use crate::admission::{PROCESS_MEMORY_GUARD_BYTES, reservation_va_cost};
 use crate::backtrace::ENGINE_BACKTRACE_MAX_FRAMES;
 use crate::disk_cache::cache_module_version;
 use crate::disk_store::DiskModuleCache;
@@ -231,6 +232,7 @@ impl Host {
         cfg.max_wasm_stack(max_wasm_stack_for_fiber(fiber_stack_size));
         cfg.async_stack_size(fiber_stack_size);
         cfg.memory_reservation(task_size_bytes);
+        cfg.memory_guard_size(PROCESS_MEMORY_GUARD_BYTES);
         cfg.memory_may_move(false);
         // Every linear memory is a `hostmem` reservation in which the engine commits nothing:
         // the kernel maps each page a process may touch (`docs/arch.md` §6.2).
@@ -288,7 +290,11 @@ impl Host {
             region_modules: RegionModules::default(),
             disk_cache,
             ticker,
-            oses: Arc::new(OsRegistry::new(limits.admission_capacity)),
+            oses: Arc::new(OsRegistry::new(
+                limits.admission_capacity,
+                limits.address_space_capacity,
+                reservation_va_cost(task_size_bytes),
+            )),
             limits,
         })
     }
@@ -388,6 +394,14 @@ impl Host {
     #[must_use]
     pub fn admitted_memory(&self) -> u64 {
         self.oses.admitted()
+    }
+
+    /// Host virtual address space held by this Host's OSes for admission: one `TASK_SIZE`
+    /// reservation (plus table and guards) per admitted OS, or per live process when an OS
+    /// has forked (`docs/arch.md` §13.4).
+    #[must_use]
+    pub fn admitted_address_space(&self) -> u64 {
+        self.oses.admitted_va()
     }
 
     fn compile_ctx(&self) -> CompileCtx<'_> {

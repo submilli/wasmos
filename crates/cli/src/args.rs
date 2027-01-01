@@ -252,8 +252,8 @@ pub(crate) struct RunArgs {
     /// Number of virtual CPUs exposed to the OS instance (1..=1024).
     #[arg(long = "cpus", default_value = "1")]
     pub(crate) cpus: String,
-    /// Per-process virtual address-space reservation (`TASK_SIZE`, e.g. `4g`, `16g`, `64g`).
-    #[arg(long = "task-size", default_value = "256g")]
+    /// Per-process virtual address-space reservation (`TASK_SIZE`, power of two, e.g. `4g`, `16g`, `32g`, `64g`).
+    #[arg(long = "task-size", default_value = "32g")]
     pub(crate) task_size: String,
     /// Most memory mappings (VMAs) the OS may hold at once; each is a host mapping (`vm.max_map_count`).
     #[arg(long = "max-vmas", default_value = "16384", value_parser = clap::value_parser!(u64).range(1..))]
@@ -367,9 +367,9 @@ pub(crate) fn parse_memory_bytes(spec: &str) -> Result<u64, String> {
 pub(crate) fn parse_task_size_bytes(spec: &str) -> Result<u64, String> {
     let bytes =
         parse_memory_bytes(spec).map_err(|_| format!("invalid --task-size `{spec}`"))?;
-    if bytes < PAGE_SIZE || (bytes & PAGE_SIZE.saturating_sub(1)) != 0 {
+    if bytes < PAGE_SIZE || !bytes.is_power_of_two() {
         return Err(format!(
-            "invalid --task-size `{spec}`: must be a non-zero multiple of 64 KiB (e.g. `4g`, `16g`, `64g`)"
+            "invalid --task-size `{spec}`: must be a power of two of at least 64 KiB (e.g. `4g`, `16g`, `32g`, `64g`)"
         ));
     }
     Ok(bytes)

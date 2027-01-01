@@ -68,8 +68,8 @@ pub(crate) struct DaemonServeArgs {
     /// Soft total-size limit for the on-disk compiled-module cache (e.g. `2g`, `512m`).
     #[arg(long)]
     pub(crate) cache_max_bytes: Option<String>,
-    /// Per-process virtual address-space reservation (`TASK_SIZE`, e.g. `4g`, `16g`, `256g`).
-    #[arg(long, default_value = "256g")]
+    /// Per-process virtual address-space reservation (`TASK_SIZE`, power of two, e.g. `4g`, `16g`, `32g`, `256g`).
+    #[arg(long, default_value = "32g")]
     pub(crate) task_size: String,
     /// Host worker-pool thread count (defaults to host hardware parallelism).
     #[arg(long)]

@@ -89,6 +89,9 @@ impl FfiError {
             KernelError::Guest(GuestFault::OutOfMemory { detail }) => {
                 Self::out_of_memory(detail.clone())
             }
+            KernelError::Guest(GuestFault::AddressSpaceExhausted { detail }) => {
+                Self::new(ErrorCategory::ResourceLimit, "address_space_exhausted", detail.clone())
+            }
             KernelError::Guest(other) => Self::image_or_boot(other.to_string()),
             KernelError::Bug(bug) => Self::host_fault(bug.to_string()),
         }

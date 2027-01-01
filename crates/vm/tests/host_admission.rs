@@ -13,7 +13,10 @@ use support::{
     Host, KernelError, OsConfig, OsState, Tenant, WasmProg, busybox, busybox_config, start_os,
     test_runtime, wasm_config,
 };
-use wasmos_vm::{Console, HostConfig, MemoryAdmission, OS_OVERHEAD, Oversubscribed, admission_cost, console_output};
+use wasmos_vm::{
+    AdmissionResource, Console, GuestFault, HostConfig, MemoryAdmission, OS_OVERHEAD,
+    Oversubscribed, admission_cost, console_output, reservation_va_cost,
+};
 
 const MEMORY_MAX: u64 = 64 << 20;
 
@@ -54,6 +57,7 @@ fn an_os_past_the_hosts_share_is_refused_until_another_has_ended() {
             Ok(_) => panic!("a fourth OS was admitted past the Host's share"),
         };
         let expected = Oversubscribed {
+            resource: AdmissionResource::Memory,
             requested: (1 << 20) + OS_OVERHEAD,
             admitted: 3 * cost,
             capacity: 3 * cost,
@@ -199,4 +203,63 @@ fn an_unlimited_host_admits_any_limit_and_a_share_must_be_something() {
         let config = HostConfig { memory_admission: nothing, ..HostConfig::default() };
         assert!(matches!(Host::new(config), Err(KernelError::InvalidConfig(_))), "{nothing:?}");
     }
+}
+
+#[test]
+fn create_os_refuses_oses_past_the_hosts_address_space_capacity() {
+    let host_va = wasmos_hostmem::host_address_space()
+        .unwrap_or_else(|| panic!("this host reports its address space"));
+    // Pick a power-of-two `task_size` where at least 1 and at most 4 reservations fit in 90%
+    // of the host process's virtual address space (e.g. 32 TiB on a 128 TiB host -> 3 OSes).
+    let task_size = (host_va / 4).next_power_of_two();
+    let host = Arc::new(
+        Host::new(HostConfig {
+            task_size,
+            memory_admission: MemoryAdmission::Unlimited,
+            ..HostConfig::default()
+        })
+        .unwrap_or_else(|e| panic!("Host::new: {e:?}")),
+    );
+    let max_oses = host
+        .limits()
+        .max_processes(task_size)
+        .unwrap_or_else(|| panic!("expected max_processes"));
+    assert!((1..=8).contains(&max_oses), "unexpected max_oses={max_oses} for host_va={host_va:#x}");
+
+    let wasm = WasmProg::new().finish();
+    let make = || OsConfig { memory_max: 8 << 20, ..wasm_config(&wasm, &[], &[], b"") };
+    let mut held = Vec::new();
+    for _ in 0..max_oses {
+        held.push(host.create_os(make()).unwrap_or_else(|e| panic!("create_os: {e:?}")));
+    }
+    assert_eq!(host.admitted_address_space(), max_oses * reservation_va_cost(task_size));
+
+    let refused = match host.create_os(make()) {
+        Err(KernelError::Oversubscribed(refused)) => refused,
+        Err(other) => panic!("expected Oversubscribed(AddressSpace), got {other:?}"),
+        Ok(_) => panic!("admitted OS past address-space capacity"),
+    };
+    assert_eq!(refused.resource, AdmissionResource::AddressSpace);
+    assert_eq!(refused.requested, reservation_va_cost(task_size));
+    assert_eq!(refused.admitted, max_oses * reservation_va_cost(task_size));
+    assert_eq!(Some(refused.capacity), host.limits().address_space_capacity);
+    let msg = KernelError::Oversubscribed(refused).to_string();
+    for part in ["virtual address space", "--task-size", "host process"] {
+        assert!(msg.contains(part), "{part:?} not in {msg:?}");
+    }
+    assert!(!msg.contains("OS memory budget"), "VA refusal must not blame OS budget: {msg:?}");
+
+    // Dropping one OS frees its address-space slot immediately.
+    drop(held.pop());
+    let next = host.create_os(make()).unwrap_or_else(|e| panic!("room again: {e:?}"));
+    drop(next);
+    drop(held);
+    assert_eq!(host.admitted_address_space(), 0);
+
+    // A failed host reservation reports address space, not OS memory budget, and maps to ENOMEM.
+    let fault = GuestFault::address_space_exhausted("failed to reserve 32 GiB");
+    assert_eq!(fault.errno(), wasmos_abi::Errno::Enomem);
+    let fault_text = fault.to_string();
+    assert!(fault_text.contains("host address space exhausted"), "{fault_text:?}");
+    assert!(!fault_text.contains("OS memory budget"), "{fault_text:?}");
 }

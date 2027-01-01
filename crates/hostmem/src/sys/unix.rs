@@ -171,6 +171,19 @@ pub(super) fn physical_memory() -> Option<u64> {
     pages.checked_mul(u64::try_from(page_size()).ok()?)
 }
 
+/// Finite `RLIMIT_AS` soft limit for this process, or `None` if unlimited or unavailable.
+pub(super) fn address_space_rlimit() -> Option<u64> {
+    // SAFETY: `libc::rlimit` is a plain C struct of integer fields; all-zero is valid.
+    let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `rl` is valid writable storage for `getrlimit(RLIMIT_AS)`.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_AS, ptr::from_mut(&mut rl)) };
+    if rc != 0 || rl.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    #[allow(clippy::useless_conversion)]
+    u64::try_from(rl.rlim_cur).ok().filter(|&limit| limit > 0)
+}
+
 pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
     // SAFETY: an anonymous mapping at a host-chosen address cannot affect existing memory.
     let ptr = unsafe { libc::mmap(ptr::null_mut(), len, libc::PROT_NONE, RESERVE_FLAGS, -1, 0) };

@@ -14,8 +14,9 @@ use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::state::KernelState;
 use wasmtime::{AsContextMut, Memory, MemoryType, MemoryTypeBuilder, Store};
 
+use crate::admission::format_bytes;
 use crate::error::{GuestFault, KernelBug};
-use crate::fault::{VmError, VmResult, classify_resource_error};
+use crate::fault::{VmError, VmResult, classify_resource_error, take_if_kernel_bug};
 use crate::guest_mem::ProcMem;
 use crate::os::Os;
 use crate::state::StoreData;
@@ -186,7 +187,8 @@ pub(crate) fn allocate_process_memory(
     mem_ty.memory64(true);
     mem_ty.min(task_pages);
     let built_ty = mem_ty.build().map_err(classify_resource_error)?;
-    let mem = kernel_memory_new(store, built_ty).map_err(classify_resource_error)?;
+    let mem = kernel_memory_new(store, built_ty)
+        .map_err(|err| classify_process_memory_error(err, task_size))?;
     // The engine must have taken the memory from `hostmem`, as one reservation of `TASK_SIZE`.
     let registry = store.data().os().host.address_spaces();
     let Some(reservation) = registry.lookup(mem.data_ptr(&*store)) else {
@@ -207,6 +209,25 @@ pub(crate) fn allocate_process_memory(
     }
     store.data_mut().set_address_space(reservation);
     Ok(mem)
+}
+
+/// Distinguishes a failed host virtual address-space reservation from an OS memory-budget error
+/// (`SUB-2945`). Both map to `ENOMEM` when a guest calls `fork` or `posix_spawn`, while an error
+/// surfacing from [`Os::start`] names the host process's address space instead of the OS limit.
+pub(crate) fn classify_process_memory_error(err: wasmtime::Error, task_size: u64) -> VmError {
+    let err = match take_if_kernel_bug(err) {
+        Err(bug) => return VmError::Bug(bug),
+        Ok(e) => e,
+    };
+    let msg = format!("{err:#}");
+    if msg.contains("host reserve failed") {
+        return VmError::Guest(GuestFault::address_space_exhausted(format!(
+            "failed to reserve {} of host virtual address space for a guest process ({msg}); \
+             lower `HostConfig::task_size` (`--task-size`) or run another host process",
+            format_bytes(task_size),
+        )));
+    }
+    VmError::Guest(GuestFault::oom(msg))
 }
 
 /// [`allocate_process_memory`] for a new image: every page of `[PAGE_SIZE, init_pages * PAGE_SIZE)`

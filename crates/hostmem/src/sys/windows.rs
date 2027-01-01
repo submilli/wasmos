@@ -58,6 +58,17 @@ pub(super) fn physical_memory() -> Option<u64> {
     (ok != 0 && status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
 }
 
+/// User-mode virtual address space of this process in bytes.
+pub(super) fn address_space_rlimit() -> Option<u64> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>()).ok()?,
+        ..MEMORYSTATUSEX::default()
+    };
+    // SAFETY: `status` is a valid, writable `MEMORYSTATUSEX` whose `dwLength` is its size.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0 && status.ullTotalVirtual > 0).then_some(status.ullTotalVirtual)
+}
+
 pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
     // SAFETY: reserving address space at a system-chosen address cannot affect existing memory.
     let ptr = unsafe { VirtualAlloc(ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };

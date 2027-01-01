@@ -20,7 +20,7 @@ fn parses_memory_limits_and_rejects_invalid_specs() {
     }
     assert_eq!(parse_task_size_bytes("16g"), Ok(16 << 30));
     assert_eq!(parse_task_size_bytes("64GB"), Ok(64 << 30));
-    for bad_ts in ["0", "4k", "100000", "abc"] {
+    for bad_ts in ["0", "4k", "100000", "192k", "3g", "abc"] {
         assert!(parse_task_size_bytes(bad_ts).is_err());
     }
     assert_eq!(parse_cpus("1"), Ok(1));
@@ -91,7 +91,7 @@ fn merges_env_and_resolves_image_aliases_and_cli_args() {
             assert!(r.interactive && r.tty && r.rm);
             assert_eq!(r.memory, "256m");
             assert_eq!(r.cpus, "1");
-            assert_eq!(r.task_size, "256g");
+            assert_eq!(r.task_size, "32g");
             assert_eq!(r.max_vmas, 16_384);
             assert_eq!((r.pids_limit, r.hostname.as_str(), r.arch.as_str()), (4096, "wasmos", "wasm64"));
             assert!(!r.init, "no built-in init unless asked for");

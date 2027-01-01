@@ -33,8 +33,8 @@ pub const TABLE_BASE: u64 = 2;
 /// a restartable `SA_RESTART` syscall (`docs/abi.md` §5.5, §10.5).
 pub const RESTART_SYSCALL: i64 = -512;
 
-/// Default address-space size per process (256 GiB; `docs/abi.md` §3).
-pub const DEFAULT_TASK_SIZE: u64 = 256 << 30;
+/// Default address-space size per process (32 GiB; `docs/abi.md` §3).
+pub const DEFAULT_TASK_SIZE: u64 = 32 << 30;
 
 /// Minimum per-thread `fork` unwind frame buffer size (512 KiB, `docs/abi.md` §8.1).
 pub const DEFAULT_FORK_FRAME_BUF_BYTES: u64 = 512 << 10;

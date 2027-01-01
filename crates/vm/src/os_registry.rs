@@ -18,12 +18,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wasmos_kernel::budget::MemoryBudget;
 
-use crate::admission::{Oversubscribed, admission_cost};
+use crate::admission::{AdmissionResource, Oversubscribed, admission_cost};
 use crate::os_handle::OsState;
 use crate::os_shutdown::ShutdownRequest;
 use crate::run_queue::OsRunQueue;
@@ -60,7 +60,8 @@ pub struct OsInfo {
     pub memory_used: u64,
 }
 
-/// What the registry and the [`crate::Os`] both read: the OS's lifecycle and its budget.
+/// What the registry and the [`crate::Os`] both read: the OS's lifecycle, live process count,
+/// and budget.
 pub(crate) struct OsLife {
     id: OsId,
     vcpus: usize,
@@ -68,6 +69,7 @@ pub(crate) struct OsLife {
     sched: Arc<OsRunQueue>,
     started: AtomicBool,
     ended: AtomicBool,
+    live_stores: AtomicUsize,
     /// The embedder's shutdown, once it asked for one (`crate::os_shutdown`).
     pub(crate) shutdown: ShutdownRequest,
 }
@@ -98,6 +100,20 @@ impl OsLife {
         self.ended.store(true, Ordering::Release);
     }
 
+    pub(crate) fn note_store_created(&self) {
+        self.live_stores.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn note_store_dropped(&self) {
+        self.live_stores.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Virtual address-space reservation slots held by this OS: at least 1 (PID 1, reserved
+    /// from `create_os` until drop), or the number of live process stores once forked.
+    fn va_slots(&self) -> u64 {
+        u64::try_from(self.live_stores.load(Ordering::Acquire).max(1)).unwrap_or(u64::MAX)
+    }
+
     fn info(&self) -> OsInfo {
         OsInfo {
             id: self.id,
@@ -115,6 +131,8 @@ struct Entries {
     oses: BTreeMap<OsId, Arc<OsLife>>,
     /// The admission cost of every OS listed and of every [`Admission`] not yet registered.
     admitted: u64,
+    /// Number of [`Admission`] guards not yet registered (each holds 1 VA slot for PID 1).
+    pending_oses: u64,
 }
 
 /// The OSes of one Host, by id.
@@ -122,15 +140,25 @@ struct Entries {
 pub(crate) struct OsRegistry {
     /// The id of the last OS registered; `0` before the first.
     last_id: AtomicU64,
-    /// What the Host admits in all; `None` for no limit (`HostConfig::memory_admission`).
+    /// What the Host admits in memory; `None` for no limit (`HostConfig::memory_admission`).
     capacity: Option<u64>,
+    /// What the Host admits in virtual address space; `None` when unknown.
+    va_capacity: Option<u64>,
+    /// Virtual address space reserved by one guest process (`reservation_va_cost(task_size)`).
+    va_slot_bytes: u64,
     entries: Mutex<Entries>,
 }
 
 impl OsRegistry {
-    /// An empty registry that admits OSes up to `capacity` bytes in all (`None`: no limit).
-    pub(crate) fn new(capacity: Option<u64>) -> Self {
-        Self { capacity, ..Self::default() }
+    /// An empty registry that admits OSes up to `capacity` memory bytes (`None`: no limit) and
+    /// `va_capacity` host virtual address-space bytes (`None`: no VA limit), where each guest
+    /// process takes `va_slot_bytes` of host VA.
+    pub(crate) fn new(
+        capacity: Option<u64>,
+        va_capacity: Option<u64>,
+        va_slot_bytes: u64,
+    ) -> Self {
+        Self { capacity, va_capacity, va_slot_bytes, ..Self::default() }
     }
 
     fn lock(&self) -> MutexGuard<'_, Entries> {
@@ -139,29 +167,62 @@ impl OsRegistry {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the share of an OS of memory limit `memory_max` (`docs/arch.md` §13.4), or refuses
-    /// it if the OSes would then hold more than the Host admits. The share is given back when
-    /// the returned [`Admission`] is dropped, or else when the registration made of it is.
+    fn held_va_bytes(&self, entries: &Entries) -> u64 {
+        let slots = entries
+            .oses
+            .values()
+            .fold(entries.pending_oses, |acc, life| acc.saturating_add(life.va_slots()));
+        slots.saturating_mul(self.va_slot_bytes)
+    }
+
+    /// Takes the memory and address-space share of an OS of memory limit `memory_max`
+    /// (`docs/arch.md` §13.4), or refuses it if the OSes would then hold more than the Host
+    /// admits. The share is given back when the returned [`Admission`] is dropped, or else
+    /// when the registration made of it is.
     pub(crate) fn admit(self: &Arc<Self>, memory_max: u64) -> Result<Admission, Oversubscribed> {
         let cost = admission_cost(memory_max);
         let mut entries = self.lock();
         let admitted = entries.admitted;
         let total = admitted.saturating_add(cost);
         if let Some(capacity) = self.capacity.filter(|&capacity| total > capacity) {
-            return Err(Oversubscribed { requested: cost, admitted, capacity });
+            return Err(Oversubscribed {
+                resource: AdmissionResource::Memory,
+                requested: cost,
+                admitted,
+                capacity,
+            });
+        }
+        let admitted_va = self.held_va_bytes(&entries);
+        let total_va = admitted_va.saturating_add(self.va_slot_bytes);
+        if let Some(capacity) = self.va_capacity.filter(|&capacity| total_va > capacity) {
+            return Err(Oversubscribed {
+                resource: AdmissionResource::AddressSpace,
+                requested: self.va_slot_bytes,
+                admitted: admitted_va,
+                capacity,
+            });
         }
         entries.admitted = total;
-        Ok(Admission { registry: Arc::clone(self), cost })
+        entries.pending_oses = entries.pending_oses.saturating_add(1);
+        Ok(Admission { registry: Arc::clone(self), cost, pending: true })
     }
 
-    /// What the Host's OSes hold for admission, the ones being made included.
+    /// What the Host's OSes hold for memory admission, the ones being made included.
     pub(crate) fn admitted(&self) -> u64 {
         self.lock().admitted
     }
 
-    fn release(&self, cost: u64) {
+    /// What the Host's OSes hold in host virtual address space, including pending creations and
+    /// live forked processes.
+    pub(crate) fn admitted_va(&self) -> u64 {
+        let entries = self.lock();
+        self.held_va_bytes(&entries)
+    }
+
+    fn release_pending(&self, cost: u64) {
         let mut entries = self.lock();
         entries.admitted = entries.admitted.saturating_sub(cost);
+        entries.pending_oses = entries.pending_oses.saturating_sub(1);
     }
 
     /// Gives a new OS, admitted by `admission`, its id and its entry, which leaves the registry
@@ -182,11 +243,17 @@ impl OsRegistry {
             sched,
             started: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            live_stores: AtomicUsize::new(0),
             shutdown: ShutdownRequest::default(),
         });
         // The share moves to the registration, which gives it back.
         let cost = std::mem::take(&mut admission.cost);
-        self.lock().oses.insert(id, Arc::clone(&life));
+        let was_pending = std::mem::replace(&mut admission.pending, false);
+        let mut entries = self.lock();
+        if was_pending {
+            entries.pending_oses = entries.pending_oses.saturating_sub(1);
+        }
+        entries.oses.insert(id, Arc::clone(&life));
         Registration { registry: Arc::clone(self), life, cost }
     }
 
@@ -208,12 +275,13 @@ impl OsRegistry {
 pub(crate) struct Admission {
     registry: Arc<OsRegistry>,
     cost: u64,
+    pending: bool,
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        if self.cost > 0 {
-            self.registry.release(self.cost);
+        if self.pending {
+            self.registry.release_pending(self.cost);
         }
     }
 }
@@ -260,7 +328,7 @@ mod tests {
 
     #[test]
     fn ids_increase_and_are_not_reused_after_an_os_is_gone() {
-        let registry = Arc::new(OsRegistry::new(None));
+        let registry = Arc::new(OsRegistry::new(None, None, 0));
         let a = register(&registry, 1 << 20);
         let b = register(&registry, 2 << 20);
         assert_eq!((a.id().get(), b.id().get()), (1, 2));
@@ -273,7 +341,7 @@ mod tests {
 
     #[test]
     fn an_entry_reports_the_lifecycle_and_leaves_with_its_registration() {
-        let registry = Arc::new(OsRegistry::new(None));
+        let registry = Arc::new(OsRegistry::new(None, None, 0));
         let os = register(&registry, 4 << 20);
         let id = os.id();
         let created = OsInfo {
@@ -298,14 +366,19 @@ mod tests {
     fn an_os_past_the_capacity_is_refused_and_takes_no_id() {
         let cost = 8 << 20;
         let limit = cost - OS_OVERHEAD;
-        let registry = Arc::new(OsRegistry::new(Some(2 * cost)));
+        let registry = Arc::new(OsRegistry::new(Some(2 * cost), None, 0));
         let a = register(&registry, limit);
         let b = register(&registry, limit);
         assert_eq!(registry.admitted(), 2 * cost);
         let refused = registry.admit(1).err();
         assert_eq!(
             refused,
-            Some(Oversubscribed { requested: 1 + OS_OVERHEAD, admitted: 2 * cost, capacity: 2 * cost })
+            Some(Oversubscribed {
+                resource: AdmissionResource::Memory,
+                requested: 1 + OS_OVERHEAD,
+                admitted: 2 * cost,
+                capacity: 2 * cost,
+            })
         );
         assert_eq!(registry.admitted(), 2 * cost, "a refusal holds nothing");
         drop(a);
@@ -318,7 +391,7 @@ mod tests {
 
     #[test]
     fn an_admission_holds_its_share_until_it_is_registered_or_dropped() {
-        let registry = Arc::new(OsRegistry::new(Some(OS_OVERHEAD)));
+        let registry = Arc::new(OsRegistry::new(Some(OS_OVERHEAD), None, 0));
         let pending = registry.admit(0).unwrap_or_else(|e| panic!("admit: {e}"));
         assert_eq!(registry.len(), 0, "an admitted OS is not listed before it is made");
         assert!(registry.admit(0).is_err(), "the room is taken while the first OS is made");
@@ -333,7 +406,7 @@ mod tests {
     #[test]
     fn oses_admitted_at_once_from_many_threads_never_pass_the_capacity() {
         let cost = 4 << 20;
-        let registry = Arc::new(OsRegistry::new(Some(10 * cost)));
+        let registry = Arc::new(OsRegistry::new(Some(10 * cost), None, 0));
         let held: Vec<_> = std::thread::scope(|scope| {
             let tries: Vec<_> = (0..32)
                 .map(|_| scope.spawn(|| registry.admit(cost - OS_OVERHEAD).ok()))
@@ -344,5 +417,41 @@ mod tests {
         assert_eq!(registry.admitted(), 10 * cost);
         drop(held);
         assert_eq!(registry.admitted(), 0);
+    }
+
+    #[test]
+    fn address_space_admission_counts_pending_oses_and_forked_stores_without_double_counting_pid1() {
+        let slot = 32 << 30;
+        let registry = Arc::new(OsRegistry::new(None, Some(3 * slot), slot));
+        let a = register(&registry, 1 << 20);
+        assert_eq!(registry.admitted_va(), slot);
+        // PID 1 starting does not double-count the OS's initial slot.
+        a.note_store_created();
+        assert_eq!(registry.admitted_va(), slot);
+        // Two forked children take the remaining two slots.
+        a.note_store_created();
+        a.note_store_created();
+        assert_eq!(registry.admitted_va(), 3 * slot);
+        let refused = registry.admit(1 << 20).err();
+        assert_eq!(
+            refused,
+            Some(Oversubscribed {
+                resource: AdmissionResource::AddressSpace,
+                requested: slot,
+                admitted: 3 * slot,
+                capacity: 3 * slot,
+            })
+        );
+        assert_eq!(registry.admitted(), admission_cost(1 << 20));
+        // Once one child exits, room opens for a second OS.
+        a.note_store_dropped();
+        assert_eq!(registry.admitted_va(), 2 * slot);
+        let pending = registry.admit(1 << 20).unwrap_or_else(|e| panic!("admit: {e}"));
+        assert_eq!(registry.admitted_va(), 3 * slot);
+        assert!(registry.admit(1 << 20).is_err());
+        drop(pending);
+        assert_eq!(registry.admitted_va(), 2 * slot);
+        drop(a);
+        assert_eq!(registry.admitted_va(), 0);
     }
 }

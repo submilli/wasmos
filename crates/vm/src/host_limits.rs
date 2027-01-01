@@ -14,7 +14,7 @@ use std::fmt;
 
 use wasmos_abi::PAGE_SIZE;
 
-use crate::admission::capacity;
+use crate::admission::{address_space_capacity, capacity, reservation_va_cost};
 use crate::error::KernelError;
 use crate::host_config::MemoryAdmission;
 
@@ -33,6 +33,11 @@ pub struct HostLimits {
     /// What the memory limits of the Host's OSes, each with [`crate::OS_OVERHEAD`], may add up
     /// to (`HostConfig::memory_admission`); `None` for no limit.
     pub admission_capacity: Option<u64>,
+    /// User virtual address space of this host process ([`wasmos_hostmem::host_address_space`]).
+    pub address_space: Option<u64>,
+    /// Virtual address space this Host admits for its OSes' `TASK_SIZE` reservations
+    /// ([`crate::DEFAULT_HOST_VA_SHARE`]% of [`Self::address_space`]); `None` when unknown.
+    pub address_space_capacity: Option<u64>,
     /// Mappings the host allows this process (`vm.max_map_count` on Linux).
     pub mappings: Option<u64>,
     /// Files this process may hold open: the soft limit (`RLIMIT_NOFILE` on Unix).
@@ -57,12 +62,25 @@ impl HostLimits {
     /// Reads the host's limits, and what `admission` lets a Host's OSes hold on it.
     pub(crate) fn probe(admission: MemoryAdmission) -> Result<Self, KernelError> {
         let memory = wasmos_hostmem::host_memory();
+        let address_space = wasmos_hostmem::host_address_space();
         Ok(Self {
             memory,
             admission_capacity: capacity(admission, memory)?,
+            address_space,
+            address_space_capacity: address_space_capacity(address_space),
             mappings: wasmos_hostmem::host_mapping_limit(),
             open_files: open_file_limit(),
         })
+    }
+
+    /// How many guest process address spaces of `task_size` bytes fit in
+    /// [`Self::address_space_capacity`], or `None` if the host address space is unknown.
+    #[must_use]
+    pub const fn max_processes(&self, task_size: u64) -> Option<u64> {
+        match self.address_space_capacity {
+            Some(cap) => cap.checked_div(reservation_va_cost(task_size)),
+            None => None,
+        }
     }
 
     /// The limits that fall short of what the Host admits, for the embedder to report.
@@ -182,6 +200,8 @@ mod tests {
         let roomy = HostLimits {
             memory: Some(16 * gib),
             admission_capacity: Some(4 * gib),
+            address_space: Some(128 << 40),
+            address_space_capacity: address_space_capacity(Some(128 << 40)),
             mappings: Some(262_144),
             open_files: Some(OPEN_FILES_WANTED),
         };
@@ -206,6 +226,8 @@ mod tests {
         let unknown = HostLimits {
             memory: None,
             admission_capacity: None,
+            address_space: None,
+            address_space_capacity: None,
             mappings: None,
             open_files: None,
         };

@@ -6,6 +6,71 @@
 //! sees as [`crate::HostMemError::Host`]. This module only reports the cap, so an embedder can
 //! compare it with what it is about to allow its guests.
 
+/// How much user virtual address space this host process has, in bytes (`docs/arch.md` §6.1,
+/// §13.4): the smaller of the platform's unhinted user `mmap` window and any finite process
+/// limit (`RLIMIT_AS` on Unix, `MEMORYSTATUSEX::ullTotalVirtual` on Windows).
+///
+/// - macOS 64-bit, Windows 64-bit, and Linux x86-64: 47 bits (`128 TiB`; even on 5-level-paging
+///   Linux x86-64, `mmap(NULL, ...)` stays within the 47-bit `DEFAULT_MAP_WINDOW`).
+/// - Linux aarch64: inferred from `[stack]` in `/proc/self/maps` when available (covering 39-,
+///   42-, 47-, 48-, and 52-bit kernels), falling back to 48 bits (`256 TiB`).
+#[must_use]
+pub fn host_address_space() -> Option<u64> {
+    let platform = platform_address_space();
+    let rlimit = crate::sys::address_space_rlimit();
+    match (platform, rlimit) {
+        (Some(p), Some(r)) => Some(p.min(r)),
+        (p, r) => p.or(r),
+    }
+}
+
+fn platform_address_space() -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        // Windows reports the exact user VA span directly via `ullTotalVirtual`.
+        None
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let from_maps = std::fs::read_to_string("/proc/self/maps")
+            .ok()
+            .and_then(|text| parse_linux_stack_va_ceiling(&text));
+        Some(from_maps.unwrap_or(1_u64 << 48))
+    }
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(all(target_os = "linux", target_arch = "aarch64")),
+        target_pointer_width = "64"
+    ))]
+    {
+        Some(1_u64 << 47)
+    }
+    #[cfg(all(not(target_os = "windows"), target_pointer_width = "32"))]
+    {
+        Some(1_u64 << 32)
+    }
+}
+
+/// Infers the kernel's user virtual address-space ceiling on Linux aarch64 from the end address
+/// of `[stack]` in `/proc/self/maps`, rounded up to the next power of two (e.g. `0xffff...` ->
+/// `2^48`, `0x7f...` -> `2^39`).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn parse_linux_stack_va_ceiling(maps: &str) -> Option<u64> {
+    for line in maps.lines() {
+        if !line.trim_end().ends_with("[stack]") {
+            continue;
+        }
+        let range = line.split_whitespace().next()?;
+        let (_, end_hex) = range.split_once('-')?;
+        let end = u64::from_str_radix(end_hex, 16).ok()?;
+        let ceiling = end.checked_next_power_of_two()?;
+        if ceiling >= (1_u64 << 32) {
+            return Some(ceiling);
+        }
+    }
+    None
+}
+
 /// How much memory the host has for this process, in bytes: its physical memory, or less where
 /// the process runs in a control group with a lower memory limit (cgroup v2 `memory.max` on
 /// Linux, of its own group or any group above it). `None` where the host does not report it.
@@ -131,6 +196,20 @@ mod tests {
         let memory = host_memory();
         assert!(memory.is_some_and(|bytes| bytes >= 64 << 20), "{memory:?}");
         assert!(memory <= crate::sys::physical_memory(), "never more than the machine has");
+    }
+
+    #[test]
+    fn the_host_reports_its_address_space() {
+        let va = host_address_space();
+        assert!(va.is_some_and(|bytes| bytes >= (1_u64 << 32)), "{va:?}");
+        if cfg!(target_pointer_width = "64") && !cfg!(target_os = "windows") {
+            assert!(va.is_some_and(|bytes| bytes <= (1_u64 << 52)), "{va:?}");
+        }
+        let maps_48 = "ffff80000000-ffff80021000 rw-p 00000000 00:00 0 [stack]\n";
+        assert_eq!(parse_linux_stack_va_ceiling(maps_48), Some(1_u64 << 48));
+        let maps_39 = "7fc0000000-7fc0021000 rw-p 00000000 00:00 0 [stack]\n";
+        assert_eq!(parse_linux_stack_va_ceiling(maps_39), Some(1_u64 << 39));
+        assert_eq!(parse_linux_stack_va_ceiling("1000-2000 r-xp 0 0:0 0 /bin/sh\n"), None);
     }
 
     #[test]

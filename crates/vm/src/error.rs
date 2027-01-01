@@ -138,6 +138,12 @@ pub enum GuestFault {
     OutOfMemory {
         detail: String,
     },
+    /// Host process virtual address space exhausted while reserving a guest process's
+    /// `TASK_SIZE` address space (`ENOMEM`). Distinct from [`Self::OutOfMemory`], which
+    /// reports the OS's own memory limit.
+    AddressSpaceExhausted {
+        detail: String,
+    },
 }
 
 impl GuestFault {
@@ -177,13 +183,21 @@ impl GuestFault {
         }
     }
 
+    #[must_use]
+    pub fn address_space_exhausted(detail: impl Into<String>) -> Self {
+        Self::AddressSpaceExhausted {
+            detail: detail.into(),
+        }
+    }
+
     /// Human-readable diagnostic message (also used for `dlerror()` buffers).
     #[must_use]
     pub fn message(&self) -> &str {
         match self {
             Self::TrapSignal { detail, .. }
             | Self::InvalidBinary { detail, .. }
-            | Self::OutOfMemory { detail } => detail,
+            | Self::OutOfMemory { detail }
+            | Self::AddressSpaceExhausted { detail } => detail,
         }
     }
 
@@ -193,7 +207,7 @@ impl GuestFault {
     pub const fn errno(&self) -> Errno {
         match self {
             Self::InvalidBinary { errno, .. } => *errno,
-            Self::OutOfMemory { .. } => Errno::Enomem,
+            Self::OutOfMemory { .. } | Self::AddressSpaceExhausted { .. } => Errno::Enomem,
             Self::TrapSignal { .. } => Errno::Enoexec,
         }
     }
@@ -204,7 +218,9 @@ impl GuestFault {
     pub const fn termination_signal(&self) -> u8 {
         match self {
             Self::TrapSignal { signal, .. } => *signal,
-            Self::InvalidBinary { .. } | Self::OutOfMemory { .. } => SIGSEGV,
+            Self::InvalidBinary { .. }
+            | Self::OutOfMemory { .. }
+            | Self::AddressSpaceExhausted { .. } => SIGSEGV,
         }
     }
 }
@@ -219,6 +235,9 @@ impl fmt::Display for GuestFault {
                 write!(f, "invalid guest binary ({errno:?}): {detail}")
             }
             Self::OutOfMemory { detail } => write!(f, "OS memory budget exhausted: {detail}"),
+            Self::AddressSpaceExhausted { detail } => {
+                write!(f, "host address space exhausted: {detail}")
+            }
         }
     }
 }

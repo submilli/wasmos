@@ -135,9 +135,9 @@ pub(crate) fn validate_host_config(config: &HostConfig<'_>) -> Result<(), Kernel
     if config.epoch_tick_interval.is_zero() {
         return Err(KernelError::invalid_config("Host epoch tick interval must be non-zero"));
     }
-    if config.task_size < PAGE_SIZE || (config.task_size & PAGE_SIZE.saturating_sub(1)) != 0 {
+    if config.task_size < PAGE_SIZE || !config.task_size.is_power_of_two() {
         return Err(KernelError::invalid_config(format!(
-            "task_size ({} bytes) must be a non-zero multiple of {PAGE_SIZE}",
+            "task_size ({} bytes) must be a power of two of at least {PAGE_SIZE} bytes",
             config.task_size
         )));
     }

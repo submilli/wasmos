@@ -474,6 +474,7 @@ impl Os {
 
     pub(crate) fn note_store_created(&self, store_id: u64) {
         self.live_stores.fetch_add(1, Ordering::AcqRel);
+        self.life.note_store_created();
         let mut h = self
             .vm_handles
             .lock()
@@ -489,6 +490,7 @@ impl Os {
         h.store_instances.remove(&store_id);
         drop(h);
         self.live_stores.fetch_sub(1, Ordering::AcqRel);
+        self.life.note_store_dropped();
     }
 
     pub(crate) fn note_instance_created(&self, store_id: u64) {

@@ -63,6 +63,12 @@ pub(crate) fn physical_memory() -> Option<u64> {
     imp::physical_memory()
 }
 
+/// The process's virtual address-space limit (`RLIMIT_AS` on Unix when finite, or
+/// `MEMORYSTATUSEX::ullTotalVirtual` on Windows).
+pub(crate) fn address_space_rlimit() -> Option<u64> {
+    imp::address_space_rlimit()
+}
+
 /// One reserved region of host address space, released on drop.
 #[derive(Debug)]
 pub(crate) struct Mapping {

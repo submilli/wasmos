@@ -96,7 +96,10 @@ pub use error::{
     OOM_KILLED_EXIT_CODE, OsOutcome, RunOutput, SHUTDOWN_EXIT_CODE, VmInputEvent,
 };
 pub use fault::trap_to_signal;
-pub use admission::{OS_OVERHEAD, Oversubscribed, admission_cost};
+pub use admission::{
+    AdmissionResource, DEFAULT_HOST_VA_SHARE, OS_OVERHEAD, Oversubscribed,
+    PROCESS_MEMORY_GUARD_BYTES, admission_cost, reservation_va_cost,
+};
 pub use host::{
     DEFAULT_FIBER_STACK_SIZE, DEFAULT_HOST_MEMORY_SHARE, Host, HostConfig, MIN_FIBER_STACK_SIZE,
     MemoryAdmission, default_worker_count,
@@ -133,8 +136,8 @@ pub use thread_ctx::ThreadLinkMode;
 pub use wasmos_abi::image::ImageFormat;
 pub use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};
 pub use wasmos_hostmem::{
-    HostCpuTime, HostMemoryStats, host_cpu_time, host_mapping_limit, host_memory,
-    host_memory_stats, host_rss_bytes,
+    HostCpuTime, HostMemoryStats, host_address_space, host_cpu_time, host_mapping_limit,
+    host_memory, host_memory_stats, host_rss_bytes,
 };
 pub use wasmos_kernel::budget::{ChargeError, DEFAULT_MAX_VMAS_PER_OS, VMA_METADATA_BYTES};
 pub use wasmos_kernel::clock::{Clock, FakeClock};

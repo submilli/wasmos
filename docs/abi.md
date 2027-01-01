@@ -139,7 +139,7 @@ An import from `submilli` or `linux` that this document does not define makes ex
 
 ## 3. Address space
 
-Each process has one address space of `TASK_SIZE` bytes. `TASK_SIZE` is a host setting, 256 GiB by default: what Linux gives a process on riscv64 with Sv39 paging, and room for V8, which reserves about 8 GiB for each WebAssembly memory.
+Each process has one address space of `TASK_SIZE` bytes. `TASK_SIZE` is a power-of-two host setting, 32 GiB by default: large enough for every measured workload — BusyBox (1.25 MiB), Python 3.13 (17 MiB), Go (1.2 GiB), OpenJDK (1.8 GiB), plain Node.js (756 MiB), and Node.js with up to three simultaneous 8 GiB V8 WebAssembly memory cages (~25 GiB) — while fitting about 3,600 concurrent guest processes per host process on 47-bit hosts (macOS arm64, Linux x86-64, Windows; 128 TiB user address space) and about 7,300 on 48-bit Linux arm64 (256 TiB). Workloads needing more virtual space (such as Node with many WebAssembly instances) can raise `--task-size` (e.g. `64g` or `256g`); dense shell-only hosts can lower it (e.g. `4g` or `8g`).
 
 - **The page size is 64 KiB.** `AT_PAGESZ` and `sysconf(_SC_PAGESIZE)` report 65536. `mmap`, `munmap`, `mprotect`, `mremap` and `brk` work in 64 KiB units, and an address or offset that is not a multiple of 64 KiB is rejected where Linux would reject a non-page-aligned one.
 - **Only the kernel changes the address space**, through those calls.
