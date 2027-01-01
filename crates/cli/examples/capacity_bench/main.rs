@@ -204,6 +204,7 @@ fn run_cli() -> Result<(), String> {
     let store = ImageStore::new(&args.store_dir);
     let load_t0 = Instant::now();
     let (base_image, _oci_cfg, _doc, load_rep) = store.load_with_report(&args.image)?;
+    let base_image = Arc::new(base_image);
     let load_ms = ns_to_ms(load_t0.elapsed().as_nanos());
     let load_source = match load_rep.source {
         LoadSource::Unpacked => "unpacked_layers",

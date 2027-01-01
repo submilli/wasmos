@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Handle, Runtime};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wasmos_abi::TargetHeader;
 use wasmos_hostmem::{HostMemoryCreator, ReservationRegistry};
 use wasmtime::{
@@ -50,38 +51,6 @@ use crate::state::StoreData;
 
 const ENGINE_GC_HEAP_RESERVATION: u64 = 512 << 20;
 
-thread_local! {
-    static HOST_WORKER_POLL_DEPTH: AtomicUsize = const { AtomicUsize::new(0) };
-}
-
-/// RAII scope marking the current thread as actively polling a `vcpu_loop` task on a [`Host`]
-/// worker thread, so synchronous `Drop` guards never self-deadlock on the worker pool.
-pub(crate) struct HostWorkerScope;
-
-impl HostWorkerScope {
-    #[must_use]
-    pub(crate) fn enter() -> Self {
-        HOST_WORKER_POLL_DEPTH.with(|d| {
-            d.store(d.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
-        });
-        Self
-    }
-}
-
-impl Drop for HostWorkerScope {
-    fn drop(&mut self) {
-        HOST_WORKER_POLL_DEPTH.with(|d| {
-            d.store(d.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
-        });
-    }
-}
-
-/// Returns `true` when called from inside an active `vcpu_loop` poll on a [`Host`] worker thread.
-#[must_use]
-pub(crate) fn is_in_host_worker() -> bool {
-    HOST_WORKER_POLL_DEPTH.with(|d| d.load(Ordering::Relaxed) > 0)
-}
-
 /// Process-wide host runtime shared across every [`crate::Os`] (`docs/arch.md` §1, §3.2, §3.4,
 /// §4.2, §13.1).
 ///
@@ -96,6 +65,10 @@ pub struct Host {
     workers: usize,
     worker_handle: Handle,
     worker_pool: Option<Runtime>,
+    /// Bounds concurrent [`crate::Os::start`] / [`crate::Os::inspect`] boot tasks on
+    /// `worker_pool` to `workers` so bursts of starts neither flood the pool ahead of runnable
+    /// vCPUs nor spike live `Store` memory.
+    boot_slots: Arc<Semaphore>,
     engine_config_hash: [u8; 32],
     linker: Linker<StoreData>,
     module_cache: ModuleCache,
@@ -289,6 +262,7 @@ impl Host {
             workers,
             worker_handle,
             worker_pool: Some(worker_pool),
+            boot_slots: Arc::new(Semaphore::new(workers.max(1))),
             engine_config_hash,
             linker,
             module_cache,
@@ -355,6 +329,16 @@ impl Host {
     #[must_use]
     pub(crate) fn worker_pool(&self) -> &Handle {
         &self.worker_handle
+    }
+
+    /// Acquires one boot slot on this [`Host`]'s worker pool (at most `workers` concurrent
+    /// boots) so large bursts of [`crate::Os::start`] calls stream through the pool without
+    /// starving runnable vCPUs or overflowing the reservation reuse pool.
+    pub(crate) async fn acquire_boot_slot(&self) -> Result<OwnedSemaphorePermit, KernelBug> {
+        Arc::clone(&self.boot_slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| KernelBug::Invariant("Host boot slot semaphore closed"))
     }
 
     pub(crate) const fn region_modules(&self) -> &RegionModules {

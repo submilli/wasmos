@@ -9,7 +9,7 @@ Reproducible capacity, startup latency, CPU, shared-vs-incremental memory, admis
 | CPU | `Apple M4 Pro` (14 logical cores) |
 | Host RAM | 49152.00 MiB |
 | Host OS / Arch | `Darwin 25.4.0 (arm64)` |
-| Git Revision | `8fd35e812ff8` (dirty: `True`) |
+| Git Revision | `ee08395c8561` (dirty: `True`) |
 | Rust / Wasmtime | `rustc 1.98.1 (48a229cea 2026-09-01)` / Wasmtime `49.0.6` |
 | Host Worker Threads | `14` |
 | Caller Runtime Threads | `14` |
@@ -30,7 +30,7 @@ Reproducible capacity, startup latency, CPU, shared-vs-incremental memory, admis
 |---|---|---|---|
 | `idle_shell` | `ghcr.io/wasmos-pkgs/wasmos:v2` | `sha256:ebf99314a4d7a3f46a086c2d4c6f1a6808467499ff8337b6e6575e35d15f2a77` | `32 MiB` |
 | `shell_pipeline` | `ghcr.io/wasmos-pkgs/wasmos:v2` | `sha256:ebf99314a4d7a3f46a086c2d4c6f1a6808467499ff8337b6e6575e35d15f2a77` | `32 MiB` |
-| `python_json` | `ghcr.io/wasmos-pkgs/wasmos-python:v2-3.13` | `sha256:e30ee0de514be7010ef1a680b624631c11bee4f085dffdea061025efa5fa5344` | `64 MiB` |
+| `python_json` | `ghcr.io/wasmos-pkgs/wasmos-python:v2-3.13` | `sha256:d8aa7dfca8079906fff893e11ea91ca1dda6221728aefa601a3461c9e03102fc` | `64 MiB` |
 | `node_version` | `ghcr.io/wasmos-pkgs/wasmos-node:v2-26` | `sha256:17d062e2a38ce814d0872505cc8c0b01fbc61323a1093c6c178d924d99407eb7` | `256 MiB` |
 | `node_script` | `ghcr.io/wasmos-pkgs/wasmos-node:v2-26` | `sha256:17d062e2a38ce814d0872505cc8c0b01fbc61323a1093c6c178d924d99407eb7` | `256 MiB` |
 
@@ -44,46 +44,46 @@ Separates **empty compilation cache** (cold compile from Wasm/ELF), **populated 
 
 | Workload | Cache Mode | Image Load (ms) | Create p50 (ms) | Start p50 (ms) | First Output p50 (ms) | Exit p50 (ms) | Teardown p50 (ms) | Total p50 (ms) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `idle_shell` | `empty_cache` | 6.01 | 0.19 | 130.17 | 130.72 | 0.34 | 0.13 | 381.46 |
-| `idle_shell` | `populated_disk_cache` | 5.01 | 0.20 | 3.14 | 3.68 | 0.42 | 0.15 | 254.45 |
-| `idle_shell` | `prepared_in_memory` | 5.12 | 0.14 | 0.25 | 0.53 | 0.34 | 0.14 | 2002.02 |
-| `shell_pipeline` | `empty_cache` | 5.68 | 0.19 | 120.66 | 123.64 | 123.85 | 0.25 | 124.10 |
-| `shell_pipeline` | `populated_disk_cache` | 5.05 | 0.18 | 2.62 | 5.58 | 5.82 | 0.17 | 6.00 |
-| `shell_pipeline` | `prepared_in_memory` | 5.21 | 0.12 | 0.17 | 2.32 | 2.45 | 0.15 | 2.60 |
-| `python_json` | `empty_cache` | 12.85 | 1.84 | 886.12 | 1038.70 | 1044.02 | 0.37 | 1044.39 |
-| `python_json` | `populated_disk_cache` | 11.65 | 1.66 | 33.86 | 175.51 | 180.84 | 0.49 | 181.34 |
-| `python_json` | `prepared_in_memory` | 11.15 | 1.30 | 4.90 | 141.78 | 146.93 | 0.27 | 147.17 |
-| `node_version` | `empty_cache` | 148.43 | 9.17 | 17320.73 | 17332.17 | 17335.20 | 1.00 | 17336.20 |
-| `node_version` | `populated_disk_cache` | 146.19 | 8.69 | 425.79 | 436.93 | 440.16 | 9.71 | 449.87 |
-| `node_version` | `prepared_in_memory` | 125.21 | 7.72 | 35.02 | 43.49 | 46.03 | 0.88 | 46.91 |
-| `node_script` | `empty_cache` | 131.23 | 9.93 | 16167.90 | 16507.74 | 16516.64 | 1.21 | 16517.85 |
-| `node_script` | `populated_disk_cache` | 124.65 | 11.24 | 428.06 | 908.82 | 922.95 | 9.10 | 932.04 |
-| `node_script` | `prepared_in_memory` | 156.34 | 12.38 | 45.50 | 440.90 | 448.54 | 1.02 | 450.20 |
+| `idle_shell` | `empty_cache` | 7.86 | 3.60 | 100.71 | 106.34 | 1.69 | 0.14 | 359.96 |
+| `idle_shell` | `populated_disk_cache` | 4.22 | 0.17 | 2.81 | 3.26 | 0.33 | 0.11 | 255.03 |
+| `idle_shell` | `prepared_in_memory` | 4.56 | 0.13 | 0.19 | 0.41 | 0.30 | 0.11 | 2001.86 |
+| `shell_pipeline` | `empty_cache` | 4.42 | 0.17 | 89.45 | 93.39 | 93.56 | 0.15 | 93.72 |
+| `shell_pipeline` | `populated_disk_cache` | 4.17 | 0.18 | 2.50 | 4.93 | 5.05 | 0.12 | 5.17 |
+| `shell_pipeline` | `prepared_in_memory` | 4.32 | 0.08 | 0.12 | 1.99 | 2.10 | 0.11 | 2.20 |
+| `python_json` | `empty_cache` | 11.48 | 1.54 | 1809.28 | 2003.81 | 2009.08 | 0.61 | 2009.69 |
+| `python_json` | `populated_disk_cache` | 11.60 | 1.41 | 45.72 | 209.31 | 214.40 | 0.28 | 214.67 |
+| `python_json` | `prepared_in_memory` | 11.11 | 2.13 | 8.66 | 173.86 | 179.16 | 0.52 | 179.53 |
+| `node_version` | `empty_cache` | 149.84 | 9.59 | 19141.43 | 19153.38 | 19155.83 | 0.81 | 19156.65 |
+| `node_version` | `populated_disk_cache` | 128.54 | 7.97 | 399.92 | 409.83 | 412.02 | 4.74 | 416.76 |
+| `node_version` | `prepared_in_memory` | 101.49 | 7.43 | 33.74 | 42.02 | 44.09 | 0.80 | 44.95 |
+| `node_script` | `empty_cache` | 108.35 | 8.16 | 14795.41 | 15086.04 | 15093.45 | 0.83 | 15094.28 |
+| `node_script` | `populated_disk_cache` | 101.37 | 7.97 | 407.58 | 683.14 | 690.50 | 6.41 | 696.91 |
+| `node_script` | `prepared_in_memory` | 111.54 | 7.50 | 34.63 | 304.00 | 310.39 | 0.83 | 311.20 |
 
 ## 4. Concurrency Scaling: Admitted vs. Idle vs. Concurrent Work (Prepared In-Memory Host)
 
 | Workload | Target N | Admitted | Refused | Idle Live | Succeeded | Failed | Throughput (OS/s) | First Out p50/p95/p99 (ms) | Total p50/p95/p99 (ms) | Busy CPU (cores) | Idle CPU (cores) | Ceiling |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `idle_shell` | 1 | 1 | 0 | 1 | 1 | 0 | 1860.75 | 0.53 / 0.53 / 0.53 | 2002.02 / 2002.02 / 2002.02 | 1.12 | 0.010 | none |
-| `idle_shell` | 10 | 10 | 0 | 10 | 10 | 0 | 4813.67 | 1.38 / 1.73 / 1.73 | 2002.99 / 2003.41 / 2003.41 | 3.85 | 0.009 | none |
-| `idle_shell` | 100 | 100 | 0 | 100 | 100 | 0 | 6006.76 | 10.89 / 13.80 / 14.48 | 2020.18 / 2030.36 / 2031.90 | 6.03 | 0.006 | none |
-| `idle_shell` | 1000 | 1000 | 0 | 1000 | 1000 | 0 | 6620.20 | 93.93 / 120.21 / 130.43 | 2257.83 / 2311.23 / 2332.45 | 6.01 | 0.013 | none |
-| `shell_pipeline` | 1 | 5 | 0 | - | 5 | 0 | 364.30 | 2.32 / 2.67 / 2.67 | 2.60 / 2.99 / 2.99 | 1.04 | - | none |
-| `shell_pipeline` | 10 | 10 | 0 | - | 10 | 0 | 980.69 | 7.27 / 8.08 / 8.08 | 7.63 / 8.42 / 8.42 | 6.11 | - | none |
-| `shell_pipeline` | 100 | 100 | 0 | - | 100 | 0 | 804.27 | 88.91 / 114.40 / 115.17 | 98.60 / 116.93 / 118.83 | 7.66 | - | none |
-| `shell_pipeline` | 1000 | 1000 | 0 | - | 1000 | 0 | 680.57 | 1076.88 / 1370.50 / 1405.23 | 1165.53 / 1395.59 / 1423.60 | 9.47 | - | none |
-| `python_json` | 1 | 5 | 0 | - | 5 | 0 | 6.78 | 141.78 / 143.20 / 143.20 | 147.17 / 148.49 / 148.49 | 1.01 | - | none |
-| `python_json` | 10 | 10 | 0 | - | 10 | 0 | 44.24 | 182.91 / 209.63 / 209.63 | 188.09 / 215.53 / 215.53 | 8.21 | - | none |
-| `python_json` | 100 | 100 | 0 | - | 100 | 0 | 55.23 | 1639.41 / 1744.36 / 1751.28 | 1668.44 / 1756.35 / 1764.08 | 11.36 | - | none |
-| `python_json` | 1000 | 595 | 405 | - | 595 | 0 | 47.60 | 11329.99 / 12103.24 / 12297.83 | 11576.07 / 12184.10 / 12334.62 | 10.31 | - | admission |
-| `node_version` | 1 | 5 | 0 | - | 5 | 0 | 21.11 | 43.49 / 44.62 / 44.62 | 46.91 / 48.06 / 48.06 | 1.01 | - | none |
-| `node_version` | 10 | 10 | 0 | - | 10 | 0 | 71.26 | 85.18 / 117.03 / 117.03 | 95.66 / 124.48 / 124.48 | 4.30 | - | none |
-| `node_version` | 100 | 100 | 0 | - | 100 | 0 | 80.98 | 767.82 / 1092.60 / 1137.08 | 768.92 / 1093.43 / 1138.05 | 4.97 | - | none |
-| `node_version` | 1000 | 152 | 848 | - | 152 | 0 | 63.24 | 1594.76 / 2079.96 / 2119.36 | 1595.69 / 2080.84 / 2120.03 | 4.08 | - | admission |
-| `node_script` | 1 | 5 | 0 | - | 5 | 0 | 2.13 | 440.90 / 472.87 / 472.87 | 450.20 / 484.92 / 484.92 | 0.95 | - | none |
-| `node_script` | 10 | 10 | 0 | - | 10 | 0 | 10.11 | 864.50 / 912.51 / 912.51 | 874.39 / 922.97 / 922.97 | 4.93 | - | none |
-| `node_script` | 100 | 100 | 0 | - | 100 | 0 | 11.32 | 7582.26 / 8361.54 / 8619.99 | 7714.42 / 8466.99 / 8636.23 | 5.95 | - | none |
-| `node_script` | 1000 | 152 | 848 | - | 152 | 0 | 10.88 | 12163.63 / 13358.34 / 13599.59 | 12378.53 / 13426.67 / 13740.36 | 5.86 | - | admission |
+| `idle_shell` | 1 | 1 | 0 | 1 | 1 | 0 | 2396.89 | 0.41 / 0.41 / 0.41 | 2001.86 / 2001.86 / 2001.86 | 1.13 | 0.006 | none |
+| `idle_shell` | 10 | 10 | 0 | 10 | 10 | 0 | 5277.39 | 1.66 / 1.76 / 1.76 | 2002.51 / 2002.63 / 2002.63 | 5.20 | 0.005 | none |
+| `idle_shell` | 100 | 100 | 0 | 100 | 100 | 0 | 9240.33 | 6.41 / 8.63 / 8.82 | 2017.12 / 2027.69 / 2028.84 | 9.63 | 0.006 | none |
+| `idle_shell` | 1000 | 1000 | 0 | 1000 | 1000 | 0 | 10181.90 | 52.78 / 83.54 / 85.97 | 2244.63 / 2306.09 / 2314.57 | 10.83 | 0.009 | none |
+| `shell_pipeline` | 1 | 5 | 0 | - | 5 | 0 | 451.77 | 1.99 / 2.07 / 2.07 | 2.20 / 2.28 / 2.28 | 1.04 | - | none |
+| `shell_pipeline` | 10 | 10 | 0 | - | 10 | 0 | 1122.74 | 7.00 / 7.22 / 7.22 | 7.30 / 7.64 / 7.64 | 7.37 | - | none |
+| `shell_pipeline` | 100 | 100 | 0 | - | 100 | 0 | 838.12 | 78.06 / 112.44 / 114.82 | 90.76 / 114.48 / 117.23 | 10.14 | - | none |
+| `shell_pipeline` | 1000 | 1000 | 0 | - | 1000 | 0 | 602.20 | 1270.21 / 1604.45 / 1633.64 | 1377.85 / 1623.72 / 1648.75 | 9.17 | - | none |
+| `python_json` | 1 | 5 | 0 | - | 5 | 0 | 5.64 | 173.86 / 173.96 / 173.96 | 179.53 / 179.64 / 179.64 | 1.00 | - | none |
+| `python_json` | 10 | 10 | 0 | - | 10 | 0 | 26.59 | 209.46 / 349.52 / 349.52 | 216.04 / 357.05 / 357.05 | 5.35 | - | none |
+| `python_json` | 100 | 100 | 0 | - | 100 | 0 | 28.69 | 3274.11 / 3448.54 / 3472.74 | 3333.07 / 3468.07 / 3480.59 | 5.86 | - | none |
+| `python_json` | 1000 | 595 | 405 | - | 595 | 0 | 30.84 | 17795.65 / 18973.75 / 19212.18 | 18293.93 / 19070.21 / 19218.38 | 6.61 | - | admission |
+| `node_version` | 1 | 5 | 0 | - | 5 | 0 | 22.27 | 42.02 / 42.37 / 42.37 | 44.95 / 45.09 / 45.09 | 1.01 | - | none |
+| `node_version` | 10 | 10 | 0 | - | 10 | 0 | 151.30 | 56.93 / 57.30 / 57.30 | 65.09 / 65.32 / 65.32 | 8.96 | - | none |
+| `node_version` | 100 | 100 | 0 | - | 100 | 0 | 168.81 | 295.46 / 478.98 / 485.67 | 317.86 / 482.67 / 509.13 | 10.26 | - | none |
+| `node_version` | 1000 | 152 | 848 | - | 152 | 0 | 153.37 | 540.73 / 800.22 / 853.24 | 545.47 / 804.33 / 857.84 | 10.57 | - | admission |
+| `node_script` | 1 | 5 | 0 | - | 5 | 0 | 3.21 | 304.00 / 306.15 / 306.15 | 311.20 / 313.10 / 313.10 | 1.01 | - | none |
+| `node_script` | 10 | 10 | 0 | - | 10 | 0 | 20.46 | 456.57 / 479.90 / 479.90 | 465.00 / 487.70 / 487.70 | 9.16 | - | none |
+| `node_script` | 100 | 100 | 0 | - | 100 | 0 | 16.50 | 5388.31 / 5898.82 / 5936.60 | 5509.70 / 5933.63 / 5967.89 | 8.14 | - | none |
+| `node_script` | 1000 | 152 | 848 | - | 152 | 0 | 16.74 | 8504.08 / 8947.15 / 8994.67 | 8636.37 / 8980.56 / 9007.59 | 8.25 | - | admission |
 
 ### Observed Ceilings & Failure Breakdown
 
@@ -99,36 +99,36 @@ Distinguishes fixed **shared host baseline** (Engine, Linker, compiled `ModuleCa
 
 | Workload | Target N | Live/Admitted | Shared Base RSS | Peak RSS | Incremental RSS | Incr. RSS / OS | Incr. Private / OS | Committed / OS | Guest Budget Peak / OS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `idle_shell` | 1 | 1 | 56.77 MiB | 57.23 MiB | 0.47 MiB | 480.0 KiB | 512.1 KiB | 1.38 MiB | 5.51 MiB |
-| `idle_shell` | 10 | 10 | 56.77 MiB | 63.17 MiB | 6.41 MiB | 656.0 KiB | 708.9 KiB | 1.38 MiB | 5.51 MiB |
-| `idle_shell` | 100 | 100 | 56.77 MiB | 113.19 MiB | 56.42 MiB | 577.8 KiB | 636.2 KiB | 1.38 MiB | 5.51 MiB |
-| `idle_shell` | 1000 | 1000 | 56.77 MiB | 615.17 MiB | 558.41 MiB | 571.8 KiB | 629.2 KiB | 1.38 MiB | 5.51 MiB |
-| `shell_pipeline` | 1 | 1 | 57.77 MiB | 61.94 MiB | 4.17 MiB | 4.17 MiB | 4.36 MiB | 5.00 MiB | 17.42 MiB |
-| `shell_pipeline` | 10 | 10 | 57.77 MiB | 95.72 MiB | 37.95 MiB | 3.80 MiB | 3.92 MiB | 4.51 MiB | 19.05 MiB |
-| `shell_pipeline` | 100 | 100 | 57.77 MiB | 422.98 MiB | 365.22 MiB | 3.65 MiB | 3.81 MiB | 4.06 MiB | 19.07 MiB |
-| `shell_pipeline` | 1000 | 1000 | 57.77 MiB | 3938.39 MiB | 3880.62 MiB | 3.88 MiB | 4.02 MiB | 4.40 MiB | 19.08 MiB |
-| `python_json` | 1 | 1 | 137.12 MiB | 148.70 MiB | 11.58 MiB | 11.58 MiB | 11.63 MiB | 20.81 MiB | 25.38 MiB |
-| `python_json` | 10 | 10 | 137.12 MiB | 259.22 MiB | 122.09 MiB | 12.21 MiB | 12.27 MiB | 19.59 MiB | 25.38 MiB |
-| `python_json` | 100 | 100 | 137.12 MiB | 1290.28 MiB | 1153.16 MiB | 11.53 MiB | 11.36 MiB | 19.20 MiB | 25.38 MiB |
-| `python_json` | 1000 | 595 | 137.12 MiB | 7050.80 MiB | 6913.67 MiB | 11.62 MiB | 11.44 MiB | 19.07 MiB | 25.38 MiB |
-| `node_version` | 1 | 1 | 1020.62 MiB | 1070.94 MiB | 50.31 MiB | 50.31 MiB | 50.38 MiB | 58.06 MiB | 62.38 MiB |
-| `node_version` | 10 | 10 | 1020.62 MiB | 1714.59 MiB | 693.97 MiB | 69.40 MiB | 69.48 MiB | 57.64 MiB | 62.38 MiB |
-| `node_version` | 100 | 100 | 1020.62 MiB | 2281.30 MiB | 1260.67 MiB | 12.61 MiB | 7.76 MiB | 6.33 MiB | 62.38 MiB |
-| `node_version` | 1000 | 152 | 1020.62 MiB | 2761.84 MiB | 1741.22 MiB | 11.46 MiB | 8.14 MiB | 5.68 MiB | 62.38 MiB |
-| `node_script` | 1 | 1 | 1027.48 MiB | 1092.28 MiB | 64.80 MiB | 64.80 MiB | 65.05 MiB | 116.81 MiB | 145.92 MiB |
-| `node_script` | 10 | 10 | 1027.48 MiB | 1846.12 MiB | 818.64 MiB | 81.86 MiB | 78.78 MiB | 115.42 MiB | 145.92 MiB |
-| `node_script` | 100 | 100 | 1027.48 MiB | 8092.86 MiB | 7065.38 MiB | 70.65 MiB | 77.95 MiB | 114.09 MiB | 145.91 MiB |
-| `node_script` | 1000 | 152 | 1027.48 MiB | 6035.84 MiB | 5008.36 MiB | 32.95 MiB | 73.12 MiB | 112.92 MiB | 145.88 MiB |
+| `idle_shell` | 1 | 1 | 56.94 MiB | 57.45 MiB | 0.52 MiB | 528.0 KiB | 560.1 KiB | 1.38 MiB | 5.51 MiB |
+| `idle_shell` | 10 | 10 | 56.94 MiB | 64.61 MiB | 7.67 MiB | 785.6 KiB | 840.1 KiB | 1.38 MiB | 5.51 MiB |
+| `idle_shell` | 100 | 100 | 56.94 MiB | 114.23 MiB | 57.30 MiB | 586.7 KiB | 645.4 KiB | 1.38 MiB | 5.51 MiB |
+| `idle_shell` | 1000 | 1000 | 56.94 MiB | 608.11 MiB | 551.17 MiB | 564.4 KiB | 623.8 KiB | 1.38 MiB | 5.51 MiB |
+| `shell_pipeline` | 1 | 1 | 57.91 MiB | 61.66 MiB | 3.75 MiB | 3.75 MiB | 3.91 MiB | 5.12 MiB | 17.42 MiB |
+| `shell_pipeline` | 10 | 10 | 57.91 MiB | 96.50 MiB | 38.59 MiB | 3.86 MiB | 4.06 MiB | 4.70 MiB | 17.94 MiB |
+| `shell_pipeline` | 100 | 100 | 57.91 MiB | 414.09 MiB | 356.19 MiB | 3.56 MiB | 3.72 MiB | 4.10 MiB | 19.47 MiB |
+| `shell_pipeline` | 1000 | 1000 | 57.91 MiB | 3909.56 MiB | 3851.66 MiB | 3.85 MiB | 3.99 MiB | 4.34 MiB | 19.21 MiB |
+| `python_json` | 1 | 1 | 137.17 MiB | 148.47 MiB | 11.30 MiB | 11.30 MiB | 11.33 MiB | 20.88 MiB | 25.38 MiB |
+| `python_json` | 10 | 10 | 137.17 MiB | 260.78 MiB | 123.61 MiB | 12.36 MiB | 12.42 MiB | 19.12 MiB | 25.38 MiB |
+| `python_json` | 100 | 100 | 137.17 MiB | 1282.28 MiB | 1145.11 MiB | 11.45 MiB | 11.28 MiB | 19.09 MiB | 25.38 MiB |
+| `python_json` | 1000 | 595 | 137.17 MiB | 6164.81 MiB | 6027.64 MiB | 10.13 MiB | 11.66 MiB | 19.03 MiB | 25.38 MiB |
+| `node_version` | 1 | 1 | 1021.00 MiB | 1072.83 MiB | 51.83 MiB | 51.83 MiB | 51.86 MiB | 58.06 MiB | 62.38 MiB |
+| `node_version` | 10 | 10 | 1021.00 MiB | 1734.42 MiB | 713.42 MiB | 71.34 MiB | 71.42 MiB | 57.64 MiB | 62.38 MiB |
+| `node_version` | 100 | 100 | 1021.00 MiB | 2573.59 MiB | 1552.59 MiB | 15.53 MiB | 14.04 MiB | 9.22 MiB | 62.38 MiB |
+| `node_version` | 1000 | 152 | 1021.00 MiB | 2890.55 MiB | 1869.55 MiB | 12.30 MiB | 6.87 MiB | 6.82 MiB | 62.38 MiB |
+| `node_script` | 1 | 1 | 1025.98 MiB | 1089.84 MiB | 63.86 MiB | 63.86 MiB | 64.11 MiB | 116.75 MiB | 145.92 MiB |
+| `node_script` | 10 | 10 | 1025.98 MiB | 1867.77 MiB | 841.78 MiB | 84.18 MiB | 80.79 MiB | 115.96 MiB | 145.92 MiB |
+| `node_script` | 100 | 100 | 1025.98 MiB | 6317.36 MiB | 5291.38 MiB | 52.91 MiB | 79.04 MiB | 114.26 MiB | 145.91 MiB |
+| `node_script` | 1000 | 152 | 1025.98 MiB | 9386.39 MiB | 8360.41 MiB | 55.00 MiB | 70.24 MiB | 113.60 MiB | 145.90 MiB |
 
 ## 6. Resources Retained After Repeated Teardown
 
 | Workload | Rounds x Batch | Retained RSS Delta | Retained Private Delta | Live Addr Spaces | Committed Bytes | Live OSes | Admitted Memory | Open FDs Delta |
 |---|---|---|---|---:|---:|---:|---:|---:|
-| `idle_shell` | 5 x 20 | 176.0 KiB | 176.0 KiB | 0 | 0 | 0 | 0 | 0 |
-| `shell_pipeline` | 5 x 20 | 640.0 KiB | 640.0 KiB | 0 | 0 | 0 | 0 | 0 |
-| `python_json` | 5 x 20 | 800.0 KiB | 800.0 KiB | 0 | 0 | 0 | 0 | 0 |
-| `node_version` | 5 x 20 | 7.38 MiB | 7.38 MiB | 0 | 0 | 0 | 0 | 0 |
-| `node_script` | 5 x 20 | 10.19 MiB | -1125.39 MiB | 0 | 0 | 0 | 0 | 0 |
+| `idle_shell` | 5 x 20 | 32.0 KiB | 32.0 KiB | 0 | 0 | 0 | 0 | 0 |
+| `shell_pipeline` | 5 x 20 | 400.0 KiB | 400.0 KiB | 0 | 0 | 0 | 0 | 0 |
+| `python_json` | 5 x 20 | 7.20 MiB | 5.86 MiB | 0 | 0 | 0 | 0 | 0 |
+| `node_version` | 5 x 20 | 1.81 MiB | 1.81 MiB | 0 | 0 | 0 | 0 | 0 |
+| `node_script` | 5 x 20 | 21.94 MiB | -837.06 MiB | 0 | 0 | 0 | 0 | 0 |
 
 ## 7. Baselines: Native Processes, Containers & MicroVMs
 
@@ -136,26 +136,26 @@ Distinguishes fixed **shared host baseline** (Engine, Linker, compiled `ModuleCa
 
 | Workload | Target N | Admitted | Refused | Succeeded | Throughput (proc/s) | First Out p50/p95/p99 (ms) | Total p50/p95/p99 (ms) | Ceiling |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `idle_shell` | 1 | 1 | 0 | 1 | 212.34 | 4.67 / 4.67 / 4.67 | 2012.38 / 2012.38 / 2012.38 | none |
-| `idle_shell` | 10 | 10 | 0 | 10 | 651.50 | 6.71 / 12.25 / 12.25 | 2105.92 / 2111.43 / 2111.43 | none |
-| `idle_shell` | 100 | 100 | 0 | 100 | 695.37 | 72.76 / 135.56 / 141.59 | 2182.73 / 2245.51 / 2251.54 | none |
-| `idle_shell` | 1000 | 832 | 168 | 832 | 494.64 | 977.58 / 1618.84 / 1666.77 | 6719.82 / 7360.94 / 7408.85 | Host RLIMIT_NOFILE=2560 caps concurrent piped processes at 832 (3 FDs/process with 64-FD reserve) |
-| `shell_pipeline` | 1 | 5 | 0 | 5 | 140.08 | 6.16 / 6.49 / 6.49 | 6.62 / 7.02 / 7.02 | none |
-| `shell_pipeline` | 10 | 10 | 0 | 10 | 500.93 | 8.80 / 14.56 / 14.56 | 9.03 / 14.79 / 14.79 | none |
-| `shell_pipeline` | 100 | 100 | 0 | 100 | 594.22 | 88.22 / 158.98 / 164.69 | 89.63 / 160.42 / 166.12 | none |
-| `shell_pipeline` | 1000 | 1000 | 0 | 1000 | 507.48 | 1069.11 / 1855.56 / 1923.30 | 1084.70 / 1872.33 / 1940.08 | none |
-| `python_json` | 1 | 5 | 0 | 5 | 49.97 | 17.10 / 17.44 / 17.44 | 18.71 / 18.98 / 18.98 | none |
-| `python_json` | 10 | 10 | 0 | 10 | 294.45 | 18.59 / 19.53 / 19.53 | 20.20 / 21.18 / 21.18 | none |
-| `python_json` | 100 | 100 | 0 | 100 | 415.74 | 122.99 / 223.89 / 229.71 | 124.80 / 225.72 / 231.56 | none |
-| `python_json` | 1000 | 1000 | 0 | 1000 | 398.45 | 1318.21 / 2368.93 / 2467.68 | 1334.65 / 2386.51 / 2485.26 | none |
-| `node_version` | 1 | 5 | 0 | 5 | 53.38 | 17.26 / 17.58 / 17.58 | 18.01 / 18.29 / 18.29 | none |
-| `node_version` | 10 | 10 | 0 | 10 | 188.67 | 26.36 / 36.28 / 36.28 | 27.09 / 37.08 / 37.08 | none |
-| `node_version` | 100 | 100 | 0 | 100 | 244.15 | 156.33 / 240.47 / 248.38 | 156.99 / 241.27 / 249.05 | none |
-| `node_version` | 1000 | 1000 | 0 | 1000 | 245.29 | 1770.05 / 2727.23 / 2787.03 | 1781.15 / 2740.61 / 2800.45 | none |
-| `node_script` | 1 | 5 | 0 | 5 | 32.99 | 28.28 / 28.76 / 28.76 | 30.09 / 30.56 / 30.56 | none |
-| `node_script` | 10 | 10 | 0 | 10 | 154.11 | 38.52 / 47.35 / 47.35 | 40.28 / 49.10 / 49.10 | none |
-| `node_script` | 100 | 100 | 0 | 100 | 229.43 | 165.89 / 256.31 / 263.67 | 167.22 / 258.02 / 265.37 | none |
-| `node_script` | 1000 | 1000 | 0 | 1000 | 234.71 | 1921.77 / 2973.07 / 3041.43 | 1935.41 / 2989.48 / 3057.85 | none |
+| `idle_shell` | 1 | 1 | 0 | 1 | 149.77 | 6.57 / 6.57 / 6.57 | 2023.22 / 2023.22 / 2023.22 | none |
+| `idle_shell` | 10 | 10 | 0 | 10 | 244.38 | 14.23 / 31.92 / 31.92 | 2146.11 / 2163.88 / 2163.88 | none |
+| `idle_shell` | 100 | 100 | 0 | 100 | 528.51 | 96.78 / 180.77 / 186.99 | 2223.41 / 2307.39 / 2313.60 | none |
+| `idle_shell` | 1000 | 832 | 168 | 832 | 409.03 | 1218.51 / 1953.43 / 2014.24 | 7190.25 / 7925.75 / 7986.47 | Host RLIMIT_NOFILE=2560 caps concurrent piped processes at 832 (3 FDs/process with 64-FD reserve) |
+| `shell_pipeline` | 1 | 5 | 0 | 5 | 124.37 | 7.16 / 7.33 / 7.33 | 7.70 / 7.81 / 7.81 | none |
+| `shell_pipeline` | 10 | 10 | 0 | 10 | 406.24 | 11.32 / 18.15 / 18.15 | 11.71 / 18.54 / 18.54 | none |
+| `shell_pipeline` | 100 | 100 | 0 | 100 | 500.91 | 98.93 / 187.59 / 195.34 | 100.38 / 189.10 / 196.84 | none |
+| `shell_pipeline` | 1000 | 1000 | 0 | 1000 | 477.52 | 1092.95 / 1966.93 / 2042.23 | 1118.73 / 1994.22 / 2069.55 | none |
+| `python_json` | 1 | 5 | 0 | 5 | 49.65 | 17.70 / 18.41 / 18.41 | 19.27 / 19.95 / 19.95 | none |
+| `python_json` | 10 | 10 | 0 | 10 | 221.99 | 25.54 / 27.23 / 27.23 | 25.99 / 27.76 / 27.76 | none |
+| `python_json` | 100 | 100 | 0 | 100 | 351.08 | 147.84 / 265.55 / 271.99 | 150.33 / 268.63 / 275.16 | none |
+| `python_json` | 1000 | 1000 | 0 | 1000 | 333.99 | 1557.26 / 2834.35 / 2945.01 | 1575.44 / 2853.87 / 2964.55 | none |
+| `node_version` | 1 | 5 | 0 | 5 | 56.78 | 16.71 / 16.89 / 16.89 | 17.61 / 17.72 / 17.72 | none |
+| `node_version` | 10 | 10 | 0 | 10 | 187.15 | 25.55 / 35.41 / 35.41 | 26.41 / 36.11 / 36.11 | none |
+| `node_version` | 100 | 100 | 0 | 100 | 222.86 | 174.73 / 259.51 / 266.98 | 175.72 / 260.34 / 267.85 | none |
+| `node_version` | 1000 | 1000 | 0 | 1000 | 237.12 | 1911.60 / 2893.59 / 2957.44 | 1926.77 / 2910.63 / 2974.55 | none |
+| `node_script` | 1 | 5 | 0 | 5 | 33.55 | 27.70 / 28.59 / 28.59 | 29.41 / 30.38 / 30.38 | none |
+| `node_script` | 10 | 10 | 0 | 10 | 151.52 | 37.95 / 48.15 / 48.15 | 39.70 / 49.96 / 49.96 | none |
+| `node_script` | 100 | 100 | 0 | 100 | 216.53 | 192.71 / 243.87 / 248.91 | 193.97 / 245.97 / 250.74 | none |
+| `node_script` | 1000 | 1000 | 0 | 1000 | 188.88 | 3873.44 / 5132.54 / 5217.48 | 3912.07 / 5178.40 / 5263.42 | none |
 
 ### Container Baseline (Docker)
 
@@ -164,12 +164,12 @@ Docker `29.7.2` (`linux/aarch64`). Docker on macOS runs containers inside a Linu
 | Workload | Image | Target N | Succeeded | Throughput (c/s) | First Out p50/p95/p99 (ms) | Total p50/p95/p99 (ms) | Status |
 |---|---|---:|---:|---:|---:|---:|---|
 | `idle_shell` | - | - | - | - | - | - | unavailable: Interactive stdin/stdout idle-hold benchmark is measured on WasmOS and native host processes; Docker container baseline covers short-lived execution steps. |
-| `shell_pipeline` | `busybox:1.38-musl` | 1 | 5/5 | 9.98 | 73.64 / 74.44 / 74.44 | 97.95 / 99.70 / 99.70 | ok |
-| `shell_pipeline` | `busybox:1.38-musl` | 10 | 10/10 | 23.60 | 282.88 / 353.96 / 353.96 | 360.08 / 409.62 / 409.62 | ok |
+| `shell_pipeline` | `busybox:1.38-musl` | 1 | 5/5 | 2.75 | 83.34 / 87.03 / 87.03 | 110.19 / 113.83 / 113.83 | ok |
+| `shell_pipeline` | `busybox:1.38-musl` | 10 | 10/10 | 22.33 | 315.12 / 358.99 / 358.99 | 392.11 / 434.18 / 434.18 | ok |
 | `shell_pipeline` | `busybox:1.38-musl` | 100 | - | - | - | - | capped: Skipped above container safety cap (10) |
 | `shell_pipeline` | `busybox:1.38-musl` | 1000 | - | - | - | - | capped: Skipped above container safety cap (10) |
-| `python_json` | `python:3-alpine` | 1 | 5/5 | 6.46 | 126.15 / 128.33 / 128.33 | 152.40 / 157.33 / 157.33 | ok |
-| `python_json` | `python:3-alpine` | 10 | 10/10 | 13.15 | 622.45 / 692.93 / 692.93 | 657.81 / 741.00 / 741.00 | ok |
+| `python_json` | `python:3-alpine` | 1 | 5/5 | 5.84 | 142.60 / 148.54 / 148.54 | 172.25 / 178.43 / 178.43 | ok |
+| `python_json` | `python:3-alpine` | 10 | 10/10 | 13.28 | 577.18 / 680.30 / 680.30 | 620.14 / 738.36 / 738.36 | ok |
 | `python_json` | `python:3-alpine` | 100 | - | - | - | - | capped: Skipped above container safety cap (10) |
 | `python_json` | `python:3-alpine` | 1000 | - | - | - | - | capped: Skipped above container safety cap (10) |
 | `node_version` | - | - | - | - | - | - | unavailable: No local Docker image found among ['node:22-alpine', 'node:24-alpine', 'node:alpine']; run separate provisioning (`docker pull`) to include. |

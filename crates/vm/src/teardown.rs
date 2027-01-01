@@ -20,7 +20,7 @@ use wasmos_kernel::vfs::OpDoneSignal;
 
 use crate::error::KernelBug;
 use crate::guest_mem::GuestView;
-use crate::host::is_in_host_worker;
+use crate::os_task::is_in_host_worker;
 use crate::lifecycle::finish_kernel_process;
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm};

@@ -11,13 +11,46 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use tokio::task::JoinError;
 use wasmos_kernel::fault::{BoxedTask, FaultLatch, panic_reason};
 
 use crate::error::KernelBug;
-use crate::host::HostWorkerScope;
+
+thread_local! {
+    static HOST_WORKER_POLL_DEPTH: AtomicUsize = const { AtomicUsize::new(0) };
+}
+
+/// RAII scope marking the current thread as actively polling an [`OsTask`] on a [`crate::Host`]
+/// worker thread, so synchronous `Drop` guards never self-deadlock on the worker pool.
+pub(crate) struct HostWorkerScope;
+
+impl HostWorkerScope {
+    #[must_use]
+    pub(crate) fn enter() -> Self {
+        HOST_WORKER_POLL_DEPTH.with(|d| {
+            d.store(d.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
+        });
+        Self
+    }
+}
+
+impl Drop for HostWorkerScope {
+    fn drop(&mut self) {
+        HOST_WORKER_POLL_DEPTH.with(|d| {
+            d.store(d.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
+        });
+    }
+}
+
+/// Returns `true` when called from inside an active [`OsTask`] poll on a [`crate::Host`] worker
+/// thread.
+#[must_use]
+pub(crate) fn is_in_host_worker() -> bool {
+    HOST_WORKER_POLL_DEPTH.with(|d| d.load(Ordering::Relaxed) > 0)
+}
 
 /// A future of an OS behind the OS's [`FaultLatch`]. Its output is `None` when it panicked.
 pub(crate) struct OsTask<T, G> {

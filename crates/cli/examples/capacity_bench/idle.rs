@@ -35,7 +35,7 @@ struct LiveIdleOs {
 /// steady-state idle CPU and memory, concurrent wake/exit, and teardown.
 pub async fn run_idle_step(
     host: &Arc<Host>,
-    base_image: &BaseImage,
+    base_image: &Arc<BaseImage>,
     params: RunParams,
     concurrency: usize,
     shared_baseline: &ResourceSnapshot,
@@ -55,41 +55,7 @@ pub async fn run_idle_step(
     let boot_cpu_before = host_cpu_time();
     let step_start = Instant::now();
 
-    let mut created: Vec<(Os, ConsoleWriter, ConsoleReader, Instant, u128)> =
-        Vec::with_capacity(concurrency);
-    for _ in 0..concurrency {
-        let t0 = Instant::now();
-        let (in_tx, in_rx) = console_input();
-        let (out_tx, out_rx) = console_output();
-        let cfg = build_os_config(
-            params.workload,
-            base_image,
-            params.vcpus,
-            params.memory_max,
-            Some(in_rx),
-            out_tx,
-        );
-        match host.create_os(cfg) {
-            Ok(os) => {
-                let c_ns = t0.elapsed().as_nanos();
-                outcomes.admitted = outcomes.admitted.saturating_add(1);
-                created.push((os, in_tx, out_rx, t0, c_ns));
-            }
-            Err(KernelError::Oversubscribed(refusal)) => {
-                outcomes.admission_refused = outcomes.admission_refused.saturating_add(1);
-                outcomes.ceiling_hit = true;
-                if outcomes.ceiling_reason.is_none() {
-                    outcomes.ceiling_reason = Some(refusal.to_string());
-                }
-                push_err(&mut outcomes.sample_errors, format!("Oversubscribed: {refusal}"));
-            }
-            Err(err) => {
-                outcomes.create_failed = outcomes.create_failed.saturating_add(1);
-                outcomes.ceiling_hit = true;
-                push_err(&mut outcomes.sample_errors, format!("create_os: {err}"));
-            }
-        }
-    }
+    let created = create_idle_wave(host, base_image, params, concurrency, &mut outcomes).await;
 
     let mut boot_set = JoinSet::new();
     for (os, writer, reader, t0, c_ns) in created {
@@ -202,6 +168,91 @@ pub async fn run_idle_step(
         build_memory_breakdown(shared_baseline, peak, idle_live_count, guest_budget_peak_sum),
         post_teardown,
     )
+}
+
+fn record_idle_create<T>(
+    outcomes: &mut OutcomeCounts,
+    created: &mut Vec<T>,
+    res: Result<T, KernelError>,
+) {
+    match res {
+        Ok(item) => {
+            outcomes.admitted = outcomes.admitted.saturating_add(1);
+            created.push(item);
+        }
+        Err(KernelError::Oversubscribed(refusal)) => {
+            outcomes.admission_refused = outcomes.admission_refused.saturating_add(1);
+            outcomes.ceiling_hit = true;
+            if outcomes.ceiling_reason.is_none() {
+                outcomes.ceiling_reason = Some(refusal.to_string());
+            }
+            push_err(&mut outcomes.sample_errors, format!("Oversubscribed: {refusal}"));
+        }
+        Err(err) => {
+            outcomes.create_failed = outcomes.create_failed.saturating_add(1);
+            outcomes.ceiling_hit = true;
+            push_err(&mut outcomes.sample_errors, format!("create_os: {err}"));
+        }
+    }
+}
+
+async fn create_idle_wave(
+    host: &Arc<Host>,
+    base_image: &Arc<BaseImage>,
+    params: RunParams,
+    concurrency: usize,
+    outcomes: &mut OutcomeCounts,
+) -> Vec<(Os, ConsoleWriter, ConsoleReader, Instant, u128)> {
+    let mut created = Vec::with_capacity(concurrency);
+    if concurrency <= 1 {
+        let t0 = Instant::now();
+        let (in_tx, in_rx) = console_input();
+        let (out_tx, out_rx) = console_output();
+        let cfg = build_os_config(
+            params.workload,
+            base_image,
+            params.vcpus,
+            params.memory_max,
+            Some(in_rx),
+            out_tx,
+        );
+        let res = host
+            .create_os(cfg)
+            .map(|os| (os, in_tx, out_rx, t0, t0.elapsed().as_nanos()));
+        record_idle_create(outcomes, &mut created, res);
+        return created;
+    }
+    let mut create_set = JoinSet::new();
+    for _ in 0..concurrency {
+        let host = Arc::clone(host);
+        let base_image = Arc::clone(base_image);
+        create_set.spawn(async move {
+            let t0 = Instant::now();
+            let (in_tx, in_rx) = console_input();
+            let (out_tx, out_rx) = console_output();
+            let cfg = build_os_config(
+                params.workload,
+                &base_image,
+                params.vcpus,
+                params.memory_max,
+                Some(in_rx),
+                out_tx,
+            );
+            host.create_os(cfg)
+                .map(|os| (os, in_tx, out_rx, t0, t0.elapsed().as_nanos()))
+        });
+    }
+    while let Some(joined) = create_set.join_next().await {
+        match joined {
+            Ok(res) => record_idle_create(outcomes, &mut created, res),
+            Err(e) => {
+                outcomes.create_failed = outcomes.create_failed.saturating_add(1);
+                outcomes.ceiling_hit = true;
+                push_err(&mut outcomes.sample_errors, format!("idle create join error: {e}"));
+            }
+        }
+    }
+    created
 }
 
 async fn boot_idle_os(

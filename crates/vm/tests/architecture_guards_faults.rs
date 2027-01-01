@@ -35,7 +35,7 @@ const BOUNDARIES: [(&str, &str); 11] = [
     ("vm/src/events.rs", "the event tasks, each an `OsTask`"),
     ("vm/src/os_handle.rs", "the supervisor, an `OsTask`"),
     ("vm/src/teardown.rs", "process and exec teardown, behind `FaultLatch::run`"),
-    ("vm/src/os.rs", "opening the mounts at boot: awaited, and `join_bug` names the panic"),
+    ("vm/src/os.rs", "booting and inspecting an OS (`OsTask`) and opening host mounts on the blocking pool: awaited, and `join_bug` names a panic"),
     ("vm/src/dylink/topo.rs", "reading a library: awaited, and `join_bug` names the panic"),
     (
         "vm/src/vnet/ingress.rs",
@@ -147,6 +147,7 @@ fn every_task_of_an_os_starts_behind_a_panic_boundary() {
         ("vm/src/events.rs", "OsTask::new("),
         ("vm/src/os_handle.rs", "OsTask::new("),
         ("vm/src/teardown.rs", "fault.run("),
+        ("vm/src/os.rs", "OsTask::new("),
         ("vm/src/os.rs", "join_bug("),
         ("vm/src/dylink/topo.rs", "join_bug("),
         ("vm/src/os_task.rs", "me.fault.poll("),

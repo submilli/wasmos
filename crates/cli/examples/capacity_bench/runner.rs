@@ -30,7 +30,7 @@ pub struct RunParams {
 /// Executes a concurrency step (either interactive idle-shell or concurrent busy batch).
 pub async fn run_step(
     host: &Arc<Host>,
-    base_image: &BaseImage,
+    base_image: &Arc<BaseImage>,
     params: RunParams,
     concurrency: usize,
     waves: usize,
@@ -45,7 +45,7 @@ pub async fn run_step(
 
 async fn run_busy_step(
     host: &Arc<Host>,
-    base_image: &BaseImage,
+    base_image: &Arc<BaseImage>,
     params: RunParams,
     concurrency: usize,
     waves: usize,
@@ -70,39 +70,7 @@ async fn run_busy_step(
     let step_start = Instant::now();
 
     for _ in 0..waves {
-        let mut created: Vec<(Os, ConsoleReader, Instant, u128)> = Vec::with_capacity(concurrency);
-        for _ in 0..concurrency {
-            let t0 = Instant::now();
-            let (out_tx, out_rx) = console_output();
-            let cfg = build_os_config(
-                params.workload,
-                base_image,
-                params.vcpus,
-                params.memory_max,
-                None,
-                out_tx,
-            );
-            match host.create_os(cfg) {
-                Ok(os) => {
-                    let c_ns = t0.elapsed().as_nanos();
-                    outcomes.admitted = outcomes.admitted.saturating_add(1);
-                    created.push((os, out_rx, t0, c_ns));
-                }
-                Err(KernelError::Oversubscribed(refusal)) => {
-                    outcomes.admission_refused = outcomes.admission_refused.saturating_add(1);
-                    outcomes.ceiling_hit = true;
-                    if outcomes.ceiling_reason.is_none() {
-                        outcomes.ceiling_reason = Some(refusal.to_string());
-                    }
-                    push_err(&mut outcomes.sample_errors, format!("Oversubscribed: {refusal}"));
-                }
-                Err(err) => {
-                    outcomes.create_failed = outcomes.create_failed.saturating_add(1);
-                    outcomes.ceiling_hit = true;
-                    push_err(&mut outcomes.sample_errors, format!("create_os: {err}"));
-                }
-            }
-        }
+        let created = create_busy_wave(host, base_image, params, concurrency, &mut outcomes).await;
         max_admitted_in_wave = max_admitted_in_wave.max(created.len());
         sampler.sample_once(host);
 
@@ -165,6 +133,89 @@ async fn run_busy_step(
         build_memory_breakdown(shared_baseline, peak, max_admitted_in_wave, guest_budget_peak_sum),
         post_teardown,
     )
+}
+
+fn record_create_result<T>(
+    outcomes: &mut OutcomeCounts,
+    created: &mut Vec<T>,
+    res: Result<T, KernelError>,
+) {
+    match res {
+        Ok(item) => {
+            outcomes.admitted = outcomes.admitted.saturating_add(1);
+            created.push(item);
+        }
+        Err(KernelError::Oversubscribed(refusal)) => {
+            outcomes.admission_refused = outcomes.admission_refused.saturating_add(1);
+            outcomes.ceiling_hit = true;
+            if outcomes.ceiling_reason.is_none() {
+                outcomes.ceiling_reason = Some(refusal.to_string());
+            }
+            push_err(&mut outcomes.sample_errors, format!("Oversubscribed: {refusal}"));
+        }
+        Err(err) => {
+            outcomes.create_failed = outcomes.create_failed.saturating_add(1);
+            outcomes.ceiling_hit = true;
+            push_err(&mut outcomes.sample_errors, format!("create_os: {err}"));
+        }
+    }
+}
+
+/// Admits `concurrency` OSes before any exits, using the caller runtime's tasks in parallel
+/// when `concurrency > 1` so `create_os` scales across caller threads instead of serializing
+/// large rootfs copies on one core.
+async fn create_busy_wave(
+    host: &Arc<Host>,
+    base_image: &Arc<BaseImage>,
+    params: RunParams,
+    concurrency: usize,
+    outcomes: &mut OutcomeCounts,
+) -> Vec<(Os, ConsoleReader, Instant, u128)> {
+    let mut created = Vec::with_capacity(concurrency);
+    if concurrency <= 1 {
+        let t0 = Instant::now();
+        let (out_tx, out_rx) = console_output();
+        let cfg = build_os_config(
+            params.workload,
+            base_image,
+            params.vcpus,
+            params.memory_max,
+            None,
+            out_tx,
+        );
+        let res = host.create_os(cfg).map(|os| (os, out_rx, t0, t0.elapsed().as_nanos()));
+        record_create_result(outcomes, &mut created, res);
+        return created;
+    }
+    let mut create_set = JoinSet::new();
+    for _ in 0..concurrency {
+        let host = Arc::clone(host);
+        let base_image = Arc::clone(base_image);
+        create_set.spawn(async move {
+            let t0 = Instant::now();
+            let (out_tx, out_rx) = console_output();
+            let cfg = build_os_config(
+                params.workload,
+                &base_image,
+                params.vcpus,
+                params.memory_max,
+                None,
+                out_tx,
+            );
+            host.create_os(cfg).map(|os| (os, out_rx, t0, t0.elapsed().as_nanos()))
+        });
+    }
+    while let Some(joined) = create_set.join_next().await {
+        match joined {
+            Ok(res) => record_create_result(outcomes, &mut created, res),
+            Err(e) => {
+                outcomes.create_failed = outcomes.create_failed.saturating_add(1);
+                outcomes.ceiling_hit = true;
+                push_err(&mut outcomes.sample_errors, format!("create task join error: {e}"));
+            }
+        }
+    }
+    created
 }
 
 async fn run_one_busy_os(
@@ -256,7 +307,7 @@ async fn run_one_busy_os(
 /// Runs repeated create -> execute -> teardown rounds to quantify retained host resources.
 pub async fn run_teardown_retention(
     host: &Arc<Host>,
-    base_image: &BaseImage,
+    base_image: &Arc<BaseImage>,
     params: RunParams,
     rounds: usize,
     batch_size: usize,
