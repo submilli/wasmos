@@ -13,7 +13,7 @@ use crate::body::FunctionSource;
 use crate::error::CompileError;
 use crate::jobs::{self, Job};
 use crate::layout::{InstanceLayout, MemoryPlan};
-use crate::link::{self, Body, Relocation, Target};
+use crate::link::{self, Body, CallReach, Relocation, Target};
 use crate::module::ModuleDesc;
 use crate::options::ModuleOptions;
 use crate::parse;
@@ -36,6 +36,11 @@ pub struct Options {
     /// A Wasm body records where in the binary each of its instructions came from, for
     /// the frames of a backtrace. Costs memory for every module.
     pub locations: bool,
+    /// Every call between two functions of a module goes through a veneer, as one further
+    /// than the processor's call instruction reaches has to (`docs/wasm-engine.md` §5.2).
+    /// Tests use this to reach that path with a small module. It changes nothing on x86-64,
+    /// whose calls have no veneers.
+    pub force_veneers: bool,
 }
 
 /// Compiles modules for the host it runs on.
@@ -130,13 +135,19 @@ impl Compiler {
             flag.name.hash(&mut hasher);
             (flag.as_bool(), flag.as_num(), flag.as_enum()).hash(&mut hasher);
         }
-        let Options { memory, baseline, safepoints, locations } = self.options;
+        let Options { memory, baseline, safepoints, locations, force_veneers } = self.options;
         (memory.guard, memory.reservation64, baseline, safepoints, locations).hash(&mut hasher);
+        force_veneers.hash(&mut hasher);
         hasher.finish()
     }
 
     pub(crate) fn isa(&self) -> &dyn cranelift_codegen::isa::TargetIsa {
         &*self.isa
+    }
+
+    /// How the linker makes calls.
+    pub(crate) fn call_reach(&self) -> CallReach {
+        CallReach { bytes: CallReach::ARM64, force_veneers: self.options.force_veneers }
     }
 
     /// Compiles what `ctx` holds and takes the result apart.
@@ -240,9 +251,8 @@ impl Compiler {
         let module = self.module_env(&desc, &layout);
         let imported = desc.imported_funcs;
         let compiled = jobs::compile_bodies(self, &module, jobs, source)?;
-        let linked = link::link(&compiled, |func| {
-            usize::try_from(func.checked_sub(imported)?).ok()
-        })?;
+        let position = |func: u32| usize::try_from(func.checked_sub(imported)?).ok();
+        let linked = link::link(&compiled, position, self.call_reach())?;
         Ok(Artifact { funcs: linked.offsets, code: linked.code, desc, layout })
     }
 

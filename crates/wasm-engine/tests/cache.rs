@@ -117,6 +117,7 @@ fn a_file_of_another_build_or_other_settings_is_a_miss() {
         Config { memory64_reservation: 1 << 30, ..Config::default() },
         Config { baseline: true, ..Config::default() },
         Config { locations: true, ..Config::default() },
+        Config { force_veneers: true, ..Config::default() },
     ];
     for config in others {
         let other = Engine::new(&config).unwrap();

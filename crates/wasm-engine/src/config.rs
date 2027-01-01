@@ -47,6 +47,10 @@ pub struct Config {
     /// A Wasm body records where in the binary each instruction came from, for the frames
     /// of a trap. Costs memory for every module.
     pub locations: bool,
+    /// On arm64, every call between two functions of a module goes through a veneer, as one
+    /// of more than 128 MiB has to (`docs/wasm-engine.md` §5.2). Tests use it to reach that
+    /// path with a small module. On x86-64 it changes nothing.
+    pub force_veneers: bool,
     /// What a trap keeps of the thread at its fault (`docs/wasm-engine.md` §7.4).
     pub capture: Capture,
 }
@@ -76,6 +80,7 @@ impl Default for Config {
             thread_globals: 4096,
             entry_depth: 128,
             locations: false,
+            force_veneers: false,
             capture: Capture::default(),
         }
     }

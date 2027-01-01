@@ -85,6 +85,7 @@ impl Engine {
             baseline: config.baseline,
             safepoints: config.safepoints,
             locations: config.locations,
+            force_veneers: config.force_veneers,
         };
         let compiler = Compiler::for_host(&options)?;
         sys::install_fault_handler()?;

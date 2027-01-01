@@ -71,7 +71,7 @@ impl Compiler {
         ctx.clear();
         self.host_trampoline(ty, &mut ctx, &mut builder_ctx)?;
         let host = self.emit(&mut ctx)?;
-        let linked = link::link(&[entry, host], |_| None)?;
+        let linked = link::link(&[entry, host], |_| None, self.call_reach())?;
         let offset = |index: usize| linked.offsets.get(index).copied().ok_or(BROKEN);
         Ok(Trampolines { entry: offset(0)?, host: offset(1)?, code: linked.code })
     }

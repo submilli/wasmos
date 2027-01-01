@@ -304,6 +304,15 @@ fn testsuite_with_the_embedders_mechanisms_on() {
     run_suite(&TESTSUITE, &config);
 }
 
+/// A module of more than 128 MiB of code runs as a small one does (`docs/wasm-engine.md`
+/// §5.2): the suite again, with every call between two functions through a veneer. Only
+/// arm64 has veneers.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn testsuite_with_every_call_through_a_veneer() {
+    run_suite(&TESTSUITE, &Config { force_veneers: true, ..Config::default() });
+}
+
 /// Prints, for every script, the features its modules need, in the manifest's form. Not a
 /// test: the start of a manifest for a new commit of the suite. What a script needs beyond
 /// what its modules show (a change of behaviour, not of syntax) is added by hand.

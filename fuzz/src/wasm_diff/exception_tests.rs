@@ -89,7 +89,7 @@ fn a_module_outside_the_restriction_is_counted() {
         "(module (tag (param exnref)))",
     ] {
         let plan = plan_of(wat);
-        let ours = ours::run(&plan).unwrap();
+        let ours = ours::run(&plan, false).unwrap();
         assert_eq!(ours.refused, Some(Refused::Restriction), "{wat}");
         let upstream = upstream::compile(&plan);
         assert_eq!(upstream.refused, None, "{wat}");

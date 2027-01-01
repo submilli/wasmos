@@ -296,6 +296,13 @@ fn bodies_of_machine_code_run_as_they_are() {
 }
 
 #[test]
+fn a_call_in_machine_code_goes_through_a_veneer_if_it_has_to() {
+    let mut f = Fixture::new(&Config { force_veneers: true, ..Config::default() });
+    assert_eq!(f.call("mc-call", &[21]).unwrap(), 43);
+    assert_eq!(f.call("tail", &[10]).unwrap(), 55);
+}
+
+#[test]
 fn a_body_takes_the_poll_itself() {
     let mut f = Fixture::new(&Config { safepoints: true, ..Config::default() });
     assert_eq!(f.call("polled", &[1000]).unwrap(), -2);

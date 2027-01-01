@@ -60,7 +60,10 @@ pub enum RelocKind {
     /// x86-64: a 32-bit displacement from the field to the target, as `call` and `jmp`
     /// take it. The addend is usually -4.
     X86PcRel4,
-    /// arm64: the 26-bit displacement in instructions of `bl` and `b`.
+    /// arm64: the 26-bit displacement in instructions of `bl` and `b`. If the target is
+    /// further than that reaches, the linker sends the branch through a veneer, which
+    /// changes `x16` and `x17`: a body must not expect either to keep its value across such
+    /// a branch, nor pass anything to the target in them.
     Arm64Branch26,
 }
 

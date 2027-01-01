@@ -8,7 +8,7 @@ use wasmparser::{Parser, Payload, Validator, WasmFeatures};
 
 use super::generate::Call;
 use super::{
-    compare, compare_wasm_engines, ours, plan, upstream, Compared, Instantiated, Outcome, Plan,
+    compare, compare_linked, ours, plan, upstream, Compared, Instantiated, Outcome, Plan,
     Refused, Trace, Trap, Value,
 };
 
@@ -159,7 +159,9 @@ pub(super) fn by_hand_with_tags(wat: &str, calls: &[(&str, &[Value])], tags: &[&
         globals: Vec::new(),
         tags: tags.iter().map(|name| (*name).to_string()).collect(),
     };
-    let ours = ours::run(&plan).unwrap_or_else(|why| panic!("this engine: {why}"));
+    let run = |veneers| ours::run(&plan, veneers).unwrap_or_else(|why| panic!("this engine: {why}"));
+    let ours = run(false);
+    assert_eq!(run(true), ours, "with every call through a veneer");
     let upstream = upstream::run(&plan).unwrap_or_else(|why| panic!("upstream: {why}"));
     (ours, upstream)
 }
@@ -292,6 +294,18 @@ fn an_unaligned_sum_past_the_index_type_is_out_of_bounds_upstream() {
 
 #[test]
 fn the_engine_agrees_with_upstream_wasmtime_on_generated_modules() {
+    agrees(false);
+}
+
+/// The same with every call between two functions through a veneer, as in a module of more
+/// than 128 MiB of code. Only arm64 has veneers.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn the_engine_agrees_with_upstream_wasmtime_with_every_call_through_a_veneer() {
+    agrees(true);
+}
+
+fn agrees(force_veneers: bool) {
     // About half of what is generated lets a reference to an exception out of its function,
     // and is only compiled.
     let inputs: u64 = std::env::var("WASM_DIFF_INPUTS").ok().and_then(|n| n.parse().ok()).unwrap_or(3000);
@@ -300,7 +314,7 @@ fn the_engine_agrees_with_upstream_wasmtime_on_generated_modules() {
     let mut restricted = 0usize;
     for seed in 0..inputs {
         let len = 512usize.saturating_add(usize::try_from(seed % 7).unwrap_or(0).saturating_mul(1024));
-        match compare_wasm_engines(&input(seed, len)) {
+        match compare_linked(&input(seed, len), force_veneers) {
             Ok(compared) => {
                 modules = modules.saturating_add(usize::from(compared.module));
                 instantiated = instantiated.saturating_add(usize::from(compared.instantiated));
@@ -320,8 +334,8 @@ fn the_engine_agrees_with_upstream_wasmtime_on_generated_modules() {
         }
     }
     println!(
-        "compared with upstream Wasmtime: {inputs} inputs, {modules} modules, {restricted} \
-         refused for a reference to an exception that leaves its function, {instantiated} \
+        "compared with upstream Wasmtime (every call through a veneer: {force_veneers}): \
+         {inputs} inputs, {modules} modules, {restricted} refused for a reference to an exception that leaves its function, {instantiated} \
          instantiated, {} calls of which {} trapped and {} threw, {exhausted} ended by the \
          stack\n  traps (unreachable, memory, divide by zero, overflow, conversion, undefined \
          element, uninitialized element, type mismatch, stack, unaligned atomic, expected \

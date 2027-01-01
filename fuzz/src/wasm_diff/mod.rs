@@ -89,7 +89,7 @@ pub(crate) enum Refused {
 }
 
 /// Everything one engine did with a plan.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct Trace {
     /// Why the module was refused, if it was.
     pub(crate) refused: Option<Refused>,
@@ -223,8 +223,14 @@ fn compare(ours: &Trace, upstream: &Trace) -> Result<Compared, String> {
 
 /// Runs one input through both engines. `Err` says how they differ.
 pub fn compare_wasm_engines(data: &[u8]) -> Result<Compared, String> {
+    compare_linked(data, false)
+}
+
+/// The same, with every call this engine makes between two functions through a veneer if
+/// `force_veneers` says so.
+fn compare_linked(data: &[u8], force_veneers: bool) -> Result<Compared, String> {
     let Some(plan) = plan(data) else { return Ok(Compared::default()) };
-    let ours = ours::run(&plan).map_err(|why| format!("this engine: {why}"))?;
+    let ours = ours::run(&plan, force_veneers).map_err(|why| format!("this engine: {why}"))?;
     // What this engine refuses for its restriction, upstream has only to take: there is
     // nothing here to compare a run of it with.
     let upstream = match ours.refused {

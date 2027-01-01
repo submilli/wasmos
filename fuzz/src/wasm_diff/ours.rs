@@ -9,10 +9,16 @@ use wasmos_wasm_engine::{
 
 use super::{host, Host, Instantiated, Outcome, Plan, Refused, Trace, Trap, Value, K};
 
-fn engine() -> Result<&'static Engine, String> {
-    static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
-    ENGINE
-        .get_or_init(|| Engine::new(&Config::default()).map_err(|err| err.to_string()))
+/// The engine, or the one that sends every call between two functions through a veneer
+/// (`docs/wasm-engine.md` §5.2), which is another only on arm64.
+fn engine(force_veneers: bool) -> Result<&'static Engine, String> {
+    static ENGINES: [OnceLock<Result<Engine, String>>; 2] = [OnceLock::new(), OnceLock::new()];
+    let [plain, forced] = &ENGINES;
+    (if force_veneers { forced } else { plain })
+        .get_or_init(|| {
+            let config = Config { force_veneers, ..Config::default() };
+            Engine::new(&config).map_err(|err| err.to_string())
+        })
         .as_ref()
         .map_err(Clone::clone)
 }
@@ -89,8 +95,8 @@ fn import(store: &Store, which: Host) -> Result<Extern, Error> {
     Ok(Extern::Func(func))
 }
 
-pub(super) fn run(plan: &Plan) -> Result<Trace, String> {
-    let engine = engine()?;
+pub(super) fn run(plan: &Plan, force_veneers: bool) -> Result<Trace, String> {
+    let engine = engine(force_veneers)?;
     let mut trace = Trace::default();
     let module = match Module::new(engine, &plan.wasm) {
         Ok(module) => module,

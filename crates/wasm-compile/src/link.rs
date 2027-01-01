@@ -6,6 +6,13 @@ use cranelift_codegen::binemit::Reloc;
 use crate::artifact::{Code, Handler, Libcall, LibcallSite, Location, Redirect, TrapSite};
 use crate::error::CompileError;
 
+mod veneers;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use veneers::CallReach;
+use veneers::{Callee, Calls};
+
 /// What a relocation refers to.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target {
@@ -56,33 +63,15 @@ fn patch<const N: usize>(
     Ok(())
 }
 
-/// Writes one relocation whose target is at `target` in the text.
-fn apply(text: &mut [u8], site: u32, kind: Reloc, target: u32, addend: i64) -> Result<(), CompileError> {
+/// Writes one x86-64 relocation, a 32-bit displacement from the field, whose target is at
+/// `target` in the text.
+fn displace(text: &mut [u8], site: u32, target: u32, addend: i64) -> Result<(), CompileError> {
     let delta = i64::from(target)
         .checked_add(addend)
         .and_then(|value| value.checked_sub(i64::from(site)))
+        .and_then(|delta| i32::try_from(delta).ok())
         .ok_or(TOO_LARGE)?;
-    match kind {
-        // x86-64: a 32-bit displacement from the field.
-        Reloc::X86CallPCRel4 | Reloc::X86PCRel4 => {
-            let delta = i32::try_from(delta).map_err(|_| TOO_LARGE)?;
-            patch::<4>(text, site, |_| Ok(delta.to_le_bytes()))
-        }
-        // AArch64 `bl`: a displacement in instructions, in the low 26 bits.
-        Reloc::Arm64Call => {
-            if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
-                // A body further than 128 MiB from its caller needs a veneer, which the
-                // linker does not make yet.
-                return Err(TOO_LARGE);
-            }
-            let field = u32::try_from((delta >> 2) & 0x03ff_ffff).map_err(|_| TOO_LARGE)?;
-            patch::<4>(text, site, |old| {
-                let instruction = (u32::from_le_bytes(old) & 0xfc00_0000) | field;
-                Ok(instruction.to_le_bytes())
-            })
-        }
-        _ => Err(CompileError::Internal("a relocation kind the linker does not know")),
-    }
+    patch::<4>(text, site, |_| Ok(delta.to_le_bytes()))
 }
 
 /// The result of linking: the code and where each body went.
@@ -92,17 +81,22 @@ pub(crate) struct Linked {
 }
 
 /// Lays `bodies` out in order and resolves their relocations. `position` says which body a
-/// function index names.
+/// function index names, and `reach` how far an arm64 call goes; a call that goes further
+/// has a veneer between two bodies, or after the last (`veneers.rs`).
 pub(crate) fn link(
     bodies: &[Body],
     position: impl Fn(u32) -> Option<usize>,
+    reach: CallReach,
 ) -> Result<Linked, CompileError> {
     let mut text: Vec<u8> = Vec::new();
     let mut offsets = Vec::with_capacity(bodies.len());
     let mut align = 1u32;
+    let mut calls = Calls::new(reach);
+    let mut displaced = Vec::new();
     for body in bodies {
         let body_align = body.align.max(1);
         align = align.max(body_align);
+        calls.before_body(&mut text, &offsets, body.bytes.len(), body_align, body.relocs.len())?;
         let start = u32::try_from(text.len())
             .ok()
             .and_then(|len| len.checked_next_multiple_of(body_align))
@@ -110,6 +104,33 @@ pub(crate) fn link(
         text.resize(usize::try_from(start).map_err(|_| TOO_LARGE)?, 0);
         text.extend_from_slice(&body.bytes);
         offsets.push(start);
+
+        let mut arm64 = Vec::new();
+        for reloc in &body.relocs {
+            let Target::Func(func) = reloc.target else { continue };
+            // The field is inside the body, whoever wrote it.
+            let end = usize::try_from(reloc.offset).ok().and_then(|at| at.checked_add(4));
+            if end.is_none_or(|end| end > body.bytes.len()) {
+                return Err(outside());
+            }
+            let site = start.checked_add(reloc.offset).ok_or(TOO_LARGE)?;
+            let target = position(func)
+                .filter(|position| *position < bodies.len())
+                .ok_or(CompileError::Internal("a call of a function with no code"))?;
+            match reloc.kind {
+                Reloc::X86CallPCRel4 | Reloc::X86PCRel4 => displaced.push((site, target, reloc.addend)),
+                Reloc::Arm64Call => arm64.push((site, Callee { body: target, addend: reloc.addend })),
+                _ => return Err(CompileError::Internal("a relocation kind the linker does not know")),
+            }
+        }
+        // An embedder lists the relocations of a body in any order.
+        arm64.sort_by_key(|(site, _)| *site);
+        arm64.into_iter().for_each(|(site, callee)| calls.push(site, callee));
+    }
+    calls.finish(&mut text, &offsets)?;
+    for (site, target, addend) in displaced {
+        let target = offsets.get(target).ok_or(CompileError::Internal("a body with no place"))?;
+        displace(&mut text, site, *target, addend)?;
     }
     if u32::try_from(text.len()).is_err() {
         return Err(TOO_LARGE);
@@ -147,21 +168,12 @@ pub(crate) fn link(
             handlers.push(Handler { ret, frame: site.frame, handler });
         }
         for reloc in &body.relocs {
-            let site = start.checked_add(reloc.offset).ok_or(TOO_LARGE)?;
-            match reloc.target {
-                Target::Func(func) => {
-                    let target = position(func)
-                        .and_then(|position| offsets.get(position))
-                        .ok_or(CompileError::Internal("a call of a function with no code"))?;
-                    apply(&mut text, site, reloc.kind, *target, reloc.addend)?;
-                }
-                Target::Libcall(libcall) => {
-                    if reloc.kind != Reloc::Abs8 || reloc.addend != 0 {
-                        return Err(CompileError::Internal("a libcall that is not by address"));
-                    }
-                    libcalls.push(LibcallSite { offset: site, libcall });
-                }
+            let Target::Libcall(libcall) = reloc.target else { continue };
+            if reloc.kind != Reloc::Abs8 || reloc.addend != 0 {
+                return Err(CompileError::Internal("a libcall that is not by address"));
             }
+            let offset = start.checked_add(reloc.offset).ok_or(TOO_LARGE)?;
+            libcalls.push(LibcallSite { offset, libcall });
         }
     }
     traps.sort_by_key(|trap| trap.offset);
