@@ -273,12 +273,18 @@ impl<'m> FuncEnv<'m> {
     /// [`MemoryPlan`]: a reservation that never moves, a guard after it, and nothing
     /// accessible past the memory's length in either. There are two forms.
     ///
-    /// *The access ends within the guard* (`offset + size <= guard`). Nothing is compared
-    /// with the memory's length. An index that can name a byte past the reservation, which
-    /// is an `i64` one, is clamped to the reservation; an `i32` one cannot pass its 4 GiB.
-    /// Either way the address is inside the reservation or the guard, so an access past
-    /// the memory's length lands on a page that is not accessible, and the fault is the
-    /// trap. The clamp depends on the index alone, so accesses to the fields of one
+    /// *The access ends within the guard* (`offset + size + pad <= guard`). Nothing is
+    /// compared with the memory's length. An index that can name a byte past the
+    /// reservation, which is an `i64` one, is clamped to the reservation plus `pad`; an
+    /// `i32` one cannot pass its 4 GiB. Either way the address is inside the reservation or
+    /// the guard, so an access past the memory's length lands on a page that is not
+    /// accessible, and the fault is the trap.
+    ///
+    /// `pad` is 0 unless the offset is not a multiple of `size`, and then what brings it to
+    /// the next one. An atomic access comes here with `index + offset` tested to be such a
+    /// multiple, and the clamp has to keep it one: an arm64 host raises an alignment fault
+    /// before the page's, which is not a trap. So the clamp depends on the index, and on
+    /// the offset only where that is not aligned: accesses to the aligned fields of one
     /// structure share it, and the offset is folded into the instruction's address.
     ///
     /// *Otherwise* the end of the access is compared with the memory's length first, and
