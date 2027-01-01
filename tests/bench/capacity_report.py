@@ -57,6 +57,12 @@ def render_markdown_report(data: dict[str, Any]) -> str:
     lines.append(f"| Git Revision | `{env.get('git_commit', 'unknown')}` (dirty: `{env.get('git_dirty', '?')}`) |")
     lines.append(f"| Rust / Wasmtime | `{env.get('rustc_version', 'unknown')}` / Wasmtime `49.0.6` |")
     lines.append(f"| Host Worker Threads | `{cfg.get('workers')}` |")
+    first_rep = next(
+        (m.get("prepared_in_memory") for m in data.get("wasmos", {}).values() if m.get("prepared_in_memory")),
+        None,
+    )
+    if first_rep and "config" in first_rep and "caller_threads" in first_rep["config"]:
+        lines.append(f"| Caller Runtime Threads | `{first_rep['config']['caller_threads']}` |")
     lines.append(f"| Per-OS vCPUs | `{cfg.get('vcpus')}` |")
     lines.append(f"| Admission Policy | `{cfg.get('admission_policy')}` |")
     lines.append(f"| Concurrency Steps | `{cfg.get('concurrency_steps')}` |")
@@ -64,10 +70,6 @@ def render_markdown_report(data: dict[str, Any]) -> str:
     lines.append(f"| Idle Hold Window | `{cfg.get('idle_hold_ms')} ms` |")
     lines.append(f"| Teardown Retention Probe | `{cfg.get('teardown_rounds')}` rounds x `{cfg.get('teardown_batch')}` OSes |")
     lines.append(f"| Module Cache / Disk Cache | `{cfg.get('module_cache_mb')} MiB` / `{cfg.get('disk_cache_mb')} MiB` |")
-    first_rep = next(
-        (m.get("prepared_in_memory") for m in data.get("wasmos", {}).values() if m.get("prepared_in_memory")),
-        None,
-    )
     if first_rep and "config" in first_rep:
         hc = first_rep["config"]
         task_gib = hc.get("task_size_bytes", 0) / (1024 ** 3)

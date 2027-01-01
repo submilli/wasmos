@@ -76,6 +76,10 @@ struct Args {
     admission_unlimited: bool,
     #[arg(long)]
     workers: Option<usize>,
+    /// Drive `os.start()` and console draining from a single-threaded Tokio runtime instead of
+    /// matching `--workers` caller threads.
+    #[arg(long, default_value_t = false)]
+    single_threaded_caller: bool,
     #[arg(long)]
     module_cache_mb: Option<usize>,
     #[arg(long)]
@@ -95,6 +99,7 @@ struct Args {
 #[derive(Serialize)]
 struct HostConfigReport {
     workers: usize,
+    caller_threads: usize,
     vcpus: usize,
     memory_max_bytes: u64,
     os_overhead_bytes: u64,
@@ -206,9 +211,11 @@ fn run_cli() -> Result<(), String> {
     };
     let snapshot_after_image_load = ResourceSnapshot::capture(&host);
 
+    let caller_threads = if args.single_threaded_caller { 1 } else { workers };
     let limits = host.limits();
     let config_report = HostConfigReport {
         workers: host.worker_count(),
+        caller_threads,
         vcpus: args.vcpus,
         memory_max_bytes: memory_max,
         os_overhead_bytes: OS_OVERHEAD,
@@ -234,10 +241,17 @@ fn run_cli() -> Result<(), String> {
         timeout: Duration::from_secs(args.timeout_secs),
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("build caller runtime: {e}"))?;
+    let rt = if args.single_threaded_caller {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(caller_threads)
+            .enable_all()
+            .build()
+    }
+    .map_err(|e| format!("build caller runtime: {e}"))?;
 
     let (snapshot_shared_baseline, steps, teardown_retention) = rt.block_on(async {
         if args.cache_mode == CacheMode::PreparedInMemory && args.warmup > 0 {

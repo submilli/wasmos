@@ -25,6 +25,7 @@ use wasmtime::{LinearMemory, MemoryCreator, MemoryType};
 use crate::access::Access;
 use crate::error::HostMemError;
 use crate::layout::{ReservationSpec, round_up};
+use crate::pool::ReservationPool;
 use crate::registry::ReservationRegistry;
 use crate::reservation::Reservation;
 use crate::sys::host_page_size;
@@ -47,6 +48,7 @@ enum CommitPolicy {
 pub struct HostMemoryCreator {
     registry: Arc<ReservationRegistry>,
     policy: CommitPolicy,
+    pool: Option<Arc<ReservationPool>>,
 }
 
 impl HostMemoryCreator {
@@ -75,7 +77,30 @@ impl HostMemoryCreator {
         Self {
             registry: Arc::default(),
             policy: CommitPolicy::Owner,
+            pool: None,
         }
+    }
+
+    /// Attaches a bounded reuse pool of up to `max_idle` clean `memory64` reservations so rapid
+    /// `fork`/`exec`/exit cycles avoid repeated `TASK_SIZE` `mmap`/`munmap` calls. Call
+    /// [`Self::drain_pool`] when no OSes remain live.
+    #[must_use]
+    pub fn with_pool(mut self, max_idle: usize) -> Self {
+        self.pool = (max_idle > 0).then(|| ReservationPool::new(max_idle));
+        self
+    }
+
+    /// Releases every currently idle pooled reservation back to the host.
+    pub fn drain_pool(&self) {
+        if let Some(pool) = &self.pool {
+            pool.drain();
+        }
+    }
+
+    /// Number of clean reservations currently held in the reuse pool.
+    #[must_use]
+    pub fn pooled_count(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.len())
     }
 
     /// Who commits the pages of a memory with the given index width.
@@ -115,12 +140,32 @@ impl HostMemoryCreator {
         let Some(initial) = round_up(minimum, page_size) else {
             return Err(too_big);
         };
-        let reservation = Arc::new(Reservation::new(ReservationSpec {
-            size,
-            page_size,
-            guard_before: guard,
-            guard_after: guard,
-        })?);
+        let pooled = if policy == CommitPolicy::Owner {
+            self.pool
+                .as_ref()
+                .and_then(|p| p.take(size, page_size, guard, guard))
+        } else {
+            None
+        };
+        let reservation = match pooled {
+            Some(res) => res,
+            None => {
+                let spec = ReservationSpec {
+                    size,
+                    page_size,
+                    guard_before: guard,
+                    guard_after: guard,
+                };
+                match Reservation::new(spec) {
+                    Ok(res) => Arc::new(res),
+                    Err(_err) if self.pool.as_ref().is_some_and(|p| p.len() > 0) => {
+                        self.drain_pool();
+                        Arc::new(Reservation::new(spec)?)
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
         if policy == CommitPolicy::Engine {
             reservation.commit(0, initial, Access::ReadWrite)?;
         }
@@ -130,6 +175,9 @@ impl HostMemoryCreator {
         Ok(ReservedMemory {
             reservation,
             registry: Arc::clone(&self.registry),
+            pool: (policy == CommitPolicy::Owner)
+                .then(|| self.pool.clone())
+                .flatten(),
             policy,
             len: minimum,
         })
@@ -164,6 +212,7 @@ unsafe impl MemoryCreator for HostMemoryCreator {
 struct ReservedMemory {
     reservation: Arc<Reservation>,
     registry: Arc<ReservationRegistry>,
+    pool: Option<Arc<ReservationPool>>,
     policy: CommitPolicy,
     /// Bytes compiled code may address. Under [`CommitPolicy::Engine`] the committed extent is
     /// `len` rounded up to a page.
@@ -250,6 +299,11 @@ unsafe impl LinearMemory for ReservedMemory {
 impl Drop for ReservedMemory {
     fn drop(&mut self) {
         self.registry.remove(&self.reservation);
+        if let Some(pool) = &self.pool {
+            if Arc::strong_count(&self.reservation) == 1 && pool.has_room() {
+                pool.recycle(Arc::clone(&self.reservation));
+            }
+        }
     }
 }
 

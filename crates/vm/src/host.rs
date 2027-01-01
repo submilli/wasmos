@@ -30,6 +30,7 @@ use crate::admission::{PROCESS_MEMORY_GUARD_BYTES, reservation_va_cost};
 use crate::backtrace::ENGINE_BACKTRACE_MAX_FRAMES;
 use crate::disk_cache::cache_module_version;
 use crate::disk_store::DiskModuleCache;
+use crate::dylink::GotTrampolineCache;
 use crate::epoch::{EpochRunGuard, EpochTicker, EpochTickerInner};
 use crate::error::{KernelBug, KernelError};
 use crate::fault::VmResult;
@@ -102,6 +103,7 @@ pub struct Host {
     /// Translated regions of generated RV64 code, by what they were translated from
     /// (`docs/arch.md` §8.13).
     region_modules: RegionModules,
+    got_trampolines: GotTrampolineCache,
     disk_cache: Option<DiskModuleCache>,
     ticker: EpochTicker,
     /// Every OS this Host made that still exists, and what they hold for admission
@@ -235,8 +237,12 @@ impl Host {
         cfg.memory_guard_size(PROCESS_MEMORY_GUARD_BYTES);
         cfg.memory_may_move(false);
         // Every linear memory is a `hostmem` reservation in which the engine commits nothing:
-        // the kernel maps each page a process may touch (`docs/arch.md` §6.2).
-        let memory_creator = Arc::new(HostMemoryCreator::kernel_managed());
+        // the kernel maps each page a process may touch (`docs/arch.md` §6.2). A bounded reuse
+        // pool keeps rapid `fork`/`exec`/exit cycles off the host `mmap`/`munmap` lock and drains
+        // automatically when the last OS leaves the Host.
+        let pool_cap = workers.saturating_mul(2).clamp(16, 64);
+        let memory_creator = Arc::new(HostMemoryCreator::kernel_managed().with_pool(pool_cap));
+        let pool_creator = Arc::clone(&memory_creator);
         let address_spaces = Arc::clone(memory_creator.registry());
         cfg.with_host_memory(memory_creator as Arc<dyn MemoryCreator>);
         // A table's contents are computed at compile time, not written by a startup function
@@ -288,12 +294,14 @@ impl Host {
             module_cache,
             arc_hashes: ArcSha256Cache::default(),
             region_modules: RegionModules::default(),
+            got_trampolines: GotTrampolineCache::default(),
             disk_cache,
             ticker,
-            oses: Arc::new(OsRegistry::new(
+            oses: Arc::new(OsRegistry::with_on_empty(
                 limits.admission_capacity,
                 limits.address_space_capacity,
                 reservation_va_cost(task_size_bytes),
+                Arc::new(move || pool_creator.drain_pool()),
             )),
             limits,
         })
@@ -351,6 +359,10 @@ impl Host {
 
     pub(crate) const fn region_modules(&self) -> &RegionModules {
         &self.region_modules
+    }
+
+    pub(crate) const fn got_trampolines(&self) -> &GotTrampolineCache {
+        &self.got_trampolines
     }
 
     pub(crate) fn os_registry(&self) -> &Arc<OsRegistry> {

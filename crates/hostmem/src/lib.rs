@@ -71,6 +71,8 @@ mod error;
 mod heal;
 mod layout;
 mod limits;
+#[cfg(any(test, feature = "wasmtime"))]
+mod pool;
 mod registry;
 mod reservation;
 mod shared;

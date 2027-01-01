@@ -11,6 +11,10 @@ pub(crate) mod fork;
 mod fork_snap;
 mod reloc;
 mod topo;
+mod trampoline;
+mod validate;
+
+pub(crate) use self::trampoline::GotTrampolineCache;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -226,6 +230,7 @@ async fn instantiate_dynamic_image(
         exe_dir,
         got_mem: BTreeMap::new(),
         got_func: BTreeMap::new(),
+        linux_funcs: BTreeMap::new(),
         tls_got_relocs: Vec::new(),
         dladdr_strings: BTreeMap::new(),
         extra_table_slots: Vec::new(),

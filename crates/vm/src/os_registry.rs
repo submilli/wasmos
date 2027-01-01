@@ -147,18 +147,37 @@ pub(crate) struct OsRegistry {
     /// Virtual address space reserved by one guest process (`reservation_va_cost(task_size)`).
     va_slot_bytes: u64,
     entries: Mutex<Entries>,
+    /// Optional hook invoked outside the registry lock when the last OS leaves the Host.
+    on_empty: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl OsRegistry {
     /// An empty registry that admits OSes up to `capacity` memory bytes (`None`: no limit) and
     /// `va_capacity` host virtual address-space bytes (`None`: no VA limit), where each guest
     /// process takes `va_slot_bytes` of host VA.
+    #[cfg(test)]
     pub(crate) fn new(
         capacity: Option<u64>,
         va_capacity: Option<u64>,
         va_slot_bytes: u64,
     ) -> Self {
         Self { capacity, va_capacity, va_slot_bytes, ..Self::default() }
+    }
+
+    /// Like [`Self::new`], invoking `on_empty` whenever the last live or pending OS leaves.
+    pub(crate) fn with_on_empty(
+        capacity: Option<u64>,
+        va_capacity: Option<u64>,
+        va_slot_bytes: u64,
+        on_empty: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            capacity,
+            va_capacity,
+            va_slot_bytes,
+            on_empty: Some(on_empty),
+            ..Self::default()
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Entries> {
@@ -220,9 +239,17 @@ impl OsRegistry {
     }
 
     fn release_pending(&self, cost: u64) {
-        let mut entries = self.lock();
-        entries.admitted = entries.admitted.saturating_sub(cost);
-        entries.pending_oses = entries.pending_oses.saturating_sub(1);
+        let now_empty = {
+            let mut entries = self.lock();
+            entries.admitted = entries.admitted.saturating_sub(cost);
+            entries.pending_oses = entries.pending_oses.saturating_sub(1);
+            entries.oses.is_empty() && entries.pending_oses == 0
+        };
+        if now_empty {
+            if let Some(on_empty) = &self.on_empty {
+                on_empty();
+            }
+        }
     }
 
     /// Gives a new OS, admitted by `admission`, its id and its entry, which leaves the registry
@@ -304,9 +331,17 @@ impl std::ops::Deref for Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let mut entries = self.registry.lock();
-        entries.oses.remove(&self.life.id);
-        entries.admitted = entries.admitted.saturating_sub(self.cost);
+        let now_empty = {
+            let mut entries = self.registry.lock();
+            entries.oses.remove(&self.life.id);
+            entries.admitted = entries.admitted.saturating_sub(self.cost);
+            entries.oses.is_empty() && entries.pending_oses == 0
+        };
+        if now_empty {
+            if let Some(on_empty) = &self.registry.on_empty {
+                on_empty();
+            }
+        }
     }
 }
 

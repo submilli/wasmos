@@ -24,9 +24,9 @@ const OCCUPIED_BITS: u8 = PERM_COMMITTED | PERM_SHARED;
 const KIND_BITS: u8 = OCCUPIED_BITS | PERM_FILE;
 
 #[derive(Clone, Copy, Debug)]
-struct SafepointPage {
-    committed: bool,
-    armed: bool,
+pub(crate) struct SafepointPage {
+    pub(crate) committed: bool,
+    pub(crate) armed: bool,
 }
 
 /// A reserved range of host address space with per-page commit/shared state and protection.
@@ -187,7 +187,7 @@ impl Reservation {
     /// range is already committed or maps a [`SharedObject`].
     pub fn commit(&self, offset: usize, len: usize, access: Access) -> Result<(), HostMemError> {
         let pages = self.layout.page_range(offset, len)?;
-        let _writer = self.lock_writer();
+        let mut writer = self.lock_writer();
         if let Some(page) = self.backing.find(pages.clone(), |e| e & OCCUPIED_BITS != 0) {
             return Err(HostMemError::AlreadyCommitted {
                 offset: self.layout.offset_of(page),
@@ -204,6 +204,7 @@ impl Reservation {
         }
         let entry = PageState::Committed(access).to_entry();
         self.backing.update(pages.clone(), |_| entry);
+        writer.record_touched(pages.clone());
         self.committed_high_water_pages
             .fetch_max(pages.end, Ordering::Release);
         self.committed_pages.fetch_add(pages.len(), Ordering::Release);
@@ -279,6 +280,7 @@ impl Reservation {
         drop(file);
         let entry = PageState::Shared(access).to_entry() | kind;
         self.backing.update(pages.clone(), |_| entry);
+        shared_map.record_touched(pages.clone());
         shared_map.insert(pages.clone(), object.clone_inner(), object_offset, self.layout.page_size);
         self.committed_high_water_pages
             .fetch_max(pages.end, Ordering::Release);
@@ -501,6 +503,18 @@ impl Reservation {
         }
         state.armed = armed;
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "wasmtime"))]
+    pub(crate) fn clear_accounting(&self) {
+        self.committed_pages.store(0, Ordering::Release);
+        self.shared_pages.store(0, Ordering::Release);
+        self.committed_high_water_pages.store(0, Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "wasmtime"))]
+    pub(crate) const fn safepoint_lock(&self) -> &Mutex<SafepointPage> {
+        &self.safepoint
     }
 
     pub(crate) const fn layout(&self) -> &Layout {

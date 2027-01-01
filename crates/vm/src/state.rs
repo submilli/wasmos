@@ -36,6 +36,7 @@ pub(crate) struct StoreBudgetLimiter {
     budget: Arc<MemoryBudget>,
     limits: StoreResourceLimits,
     held_bytes: u64,
+    trampoline_instances: usize,
     pub(crate) allow_memory_grow: bool,
     pending_oom_kill: Option<(u64, u64, u64, &'static str)>,
 }
@@ -55,6 +56,7 @@ impl StoreBudgetLimiter {
             budget,
             limits,
             held_bytes: 0,
+            trampoline_instances: 0,
             allow_memory_grow: false,
             pending_oom_kill: None,
         }
@@ -80,6 +82,14 @@ impl StoreBudgetLimiter {
             }
             Err(ChargeError::ExceedsLimit | ChargeError::FailedLimit) => false,
         }
+    }
+
+    pub(crate) fn add_trampoline_instance(&mut self) {
+        self.trampoline_instances = self.trampoline_instances.saturating_add(1);
+    }
+
+    pub(crate) fn sub_trampoline_instance(&mut self) {
+        self.trampoline_instances = self.trampoline_instances.saturating_sub(1);
     }
 
     /// Takes any `KillOs` OOM trigger recorded by the last denied GC-heap or table growth.
@@ -180,7 +190,10 @@ impl ResourceLimiter for StoreBudgetLimiter {
     /// share, which has their table (`docs/arch.md` §8.16).
     fn instances(&self) -> usize {
         let tier = self.limits.regions.saturating_add(usize::from(self.limits.regions > 0));
-        self.limits.instances.saturating_add(tier)
+        self.limits
+            .instances
+            .saturating_add(tier)
+            .saturating_add(self.trampoline_instances)
     }
 
     fn tables(&self) -> usize {
@@ -233,6 +246,10 @@ impl StoreData {
 
     pub(crate) fn set_address_space(&mut self, reservation: Arc<Reservation>) {
         self.address_space = Some(reservation);
+    }
+
+    pub(crate) fn clear_address_space(&mut self) {
+        self.address_space = None;
     }
 
     pub(crate) const fn code(&self) -> &DynCode {
@@ -328,6 +345,7 @@ pub(crate) struct DynamicProcessVm {
     pub(crate) exe_dir: String,
     pub(crate) got_mem: BTreeMap<String, Global>,
     pub(crate) got_func: BTreeMap<String, Global>,
+    pub(crate) linux_funcs: BTreeMap<String, Func>,
     pub(crate) tls_got_relocs: Vec<(Option<usize>, String, Global, usize, u64)>,
     pub(crate) dladdr_strings: BTreeMap<String, u64>,
     pub(crate) extra_table_slots: Vec<(u64, usize, String)>,

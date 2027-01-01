@@ -24,7 +24,11 @@ pub(crate) use super::fork_snap::{
 use super::fork_snap::{DsoCloneSpec, build_spec_search_order, resolve_spec_winner};
 use super::reloc::{
     collect_dso_exports, ensure_func_table_slot, extract_dso_tls_exports, func_types_equal,
-    get_or_insert_got_global, make_got_func_trampoline,
+    get_or_insert_got_global,
+};
+use super::trampoline::{
+    PendingGotTrampoline, finish_imports, materialize_got_trampolines,
+    resolve_deferred_host_imports,
 };
 use crate::dyncall::GateModule;
 use crate::error::{GuestFault, KernelBug};
@@ -47,6 +51,7 @@ struct ChildForkCtx<'a> {
     child_tags: BTreeMap<String, Tag>,
     child_got_mem: BTreeMap<String, Global>,
     child_got_func: BTreeMap<String, Global>,
+    child_linux_funcs: BTreeMap<String, wasmtime::Func>,
     child_modules: Vec<LoadedDso>,
     global_order: &'a [usize],
 }
@@ -85,7 +90,7 @@ pub(crate) async fn instantiate_dynamic_child_for_fork(
     let child_got_mem = clone_got_map(child_store, snap.got_mem_vals)?;
     let child_got_func = clone_got_map(child_store, snap.got_func_vals)?;
 
-    let (child_modules, child_tags, child_got_mem, child_got_func, deferred) = {
+    let (child_modules, child_tags, child_got_mem, child_got_func, child_linux_funcs, deferred) = {
         let mut ctx = ChildForkCtx {
             dso_specs: &snap.dso_specs,
             parent_got_func_keys,
@@ -97,6 +102,7 @@ pub(crate) async fn instantiate_dynamic_child_for_fork(
             child_tags: BTreeMap::new(),
             child_got_mem,
             child_got_func,
+            child_linux_funcs: BTreeMap::new(),
             child_modules: Vec::with_capacity(snap.dso_specs.len()),
             global_order: &snap.global_order,
         };
@@ -108,6 +114,7 @@ pub(crate) async fn instantiate_dynamic_child_for_fork(
             ctx.child_tags,
             ctx.child_got_mem,
             ctx.child_got_func,
+            ctx.child_linux_funcs,
             ctx.deferred_got_funcs,
         )
     };
@@ -157,6 +164,7 @@ pub(crate) async fn instantiate_dynamic_child_for_fork(
         exe_dir: snap.exe_dir,
         got_mem: child_got_mem,
         got_func: child_got_func,
+        linux_funcs: child_linux_funcs,
         tls_got_relocs: child_tls_relocs,
         dladdr_strings: snap.dladdr_strings,
         extra_table_slots: snap.extra_table_slots,
@@ -238,10 +246,11 @@ async fn instantiate_forked_dso(
     let parent_local_func_keys: BTreeSet<String> = local_got_func.keys().cloned().collect();
 
     let module = spec.module.clone();
-    let mut imports = Vec::with_capacity(module.imports().len());
+    let mut imports: Vec<Option<Extern>> = Vec::with_capacity(module.imports().len());
+    let mut pending_trampolines = Vec::new();
+    let mut deferred_host_slots: Vec<usize> = Vec::new();
     for imp in module.imports() {
         let ext = resolve_fork_import(
-            linker,
             store,
             ctx,
             &mut local_got_mem,
@@ -250,9 +259,25 @@ async fn instantiate_forked_dso(
             use_local_got,
             &imp,
             (dso_idx, mem_base_g, table_base_g),
+            imports.len(),
+            &mut pending_trampolines,
+            &mut deferred_host_slots,
         )?;
         imports.push(ext);
     }
+    materialize_got_trampolines(store, &mut imports, pending_trampolines, ctx.child_table).await?;
+    let flags = ctx.dso_specs.get(dso_idx).map_or(0, |s| s.target_header.flags);
+    resolve_deferred_host_imports(
+        linker,
+        store,
+        &module,
+        ctx.child_table,
+        GateModule::loaded(flags),
+        &mut ctx.child_linux_funcs,
+        &deferred_host_slots,
+        &mut imports,
+    )?;
+    let imports = finish_imports(&mut imports)?;
 
     let instance = instantiate_in_store(store, &module, &imports).await?;
     let tls = extract_dso_tls_exports(store, &instance);
@@ -296,7 +321,6 @@ async fn instantiate_forked_dso(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_fork_import(
-    linker: &Linker<StoreData>,
     store: &mut Store<StoreData>,
     ctx: &mut ChildForkCtx<'_>,
     local_got_mem: &mut BTreeMap<String, Global>,
@@ -305,12 +329,15 @@ fn resolve_fork_import(
     use_local_got: bool,
     imp: &ImportType<'_>,
     (dso_idx, mem_base_g, table_base_g): (usize, Global, Global),
-) -> VmResult<Extern> {
+    import_slot: usize,
+    pending_trampolines: &mut Vec<PendingGotTrampoline>,
+    deferred_host_slots: &mut Vec<usize>,
+) -> VmResult<Option<Extern>> {
     let mod_name = imp.module();
     let sym_name = imp.name();
     match imp.ty() {
-        ExternType::Memory(_) => Ok(Extern::Memory(ctx.child_mem)),
-        ExternType::Table(_) => Ok(Extern::Table(ctx.child_table)),
+        ExternType::Memory(_) => Ok(Some(Extern::Memory(ctx.child_mem))),
+        ExternType::Table(_) => Ok(Some(Extern::Table(ctx.child_table))),
         ExternType::Tag(tag_ty) => {
             let tag = if let Some(&existing) = ctx.child_tags.get(sym_name) {
                 existing
@@ -319,35 +346,35 @@ fn resolve_fork_import(
                 ctx.child_tags.insert(sym_name.to_string(), created);
                 created
             };
-            Ok(Extern::Tag(tag))
+            Ok(Some(Extern::Tag(tag)))
         }
         ExternType::Global(gty) => {
             if mod_name == "env" && sym_name == "__stack_pointer" {
-                Ok(Extern::Global(ctx.child_sp))
+                Ok(Some(Extern::Global(ctx.child_sp)))
             } else if mod_name == "submilli" && sym_name == "__kernel_block" {
-                Ok(Extern::Global(ctx.child_kb))
+                Ok(Some(Extern::Global(ctx.child_kb)))
             } else if mod_name == "env" && sym_name == "__memory_base" {
-                Ok(Extern::Global(mem_base_g))
+                Ok(Some(Extern::Global(mem_base_g)))
             } else if mod_name == "env" && sym_name == "__table_base" {
-                Ok(Extern::Global(table_base_g))
+                Ok(Some(Extern::Global(table_base_g)))
             } else if mod_name == "GOT.mem" {
                 let map = if use_local_got {
                     local_got_mem
                 } else {
                     &mut ctx.child_got_mem
                 };
-                Ok(Extern::Global(get_or_insert_got_global(
+                Ok(Some(Extern::Global(get_or_insert_got_global(
                     store, map, sym_name,
-                )?))
+                )?)))
             } else if mod_name == "GOT.func" {
                 let map = if use_local_got {
                     local_got_func
                 } else {
                     &mut ctx.child_got_func
                 };
-                Ok(Extern::Global(get_or_insert_got_global(
+                Ok(Some(Extern::Global(get_or_insert_got_global(
                     store, map, sym_name,
-                )?))
+                )?)))
             } else {
                 let zv = match gty.content() {
                     ValType::I32 => Val::I32(0),
@@ -360,24 +387,13 @@ fn resolve_fork_import(
                     }
                 };
                 let g = Global::new(&mut *store, gty, zv).map_err(classify_resource_error)?;
-                Ok(Extern::Global(g))
+                Ok(Some(Extern::Global(g)))
             }
         }
         ExternType::Func(fty) => {
-            if is_dyncall_import(mod_name, sym_name) {
-                // The child's gates are the parent's: bound with what the module's header says.
-                let flags = ctx.dso_specs.get(dso_idx).map_or(0, |spec| spec.target_header.flags);
-                let gates = GateModule::loaded(flags);
-                return Ok(Extern::Func(crate::dyncall::bind(&mut *store, fty, Some(ctx.child_table), gates)));
-            }
-            if mod_name == LINUX_MODULE {
-                return linker
-                    .try_get_by_import(&mut *store, imp)
-                    .map_err(classify_resource_error)?
-                    .ok_or_else(|| {
-                        GuestFault::enoexec(format!("unknown linux import `{mod_name}.{sym_name}`"))
-                            .into()
-                    });
+            if is_dyncall_import(mod_name, sym_name) || mod_name == LINUX_MODULE {
+                deferred_host_slots.push(import_slot);
+                return Ok(None);
             }
             let search_order =
                 build_spec_search_order(ctx.dso_specs, ctx.global_order, dso_idx, sym_name);
@@ -385,7 +401,7 @@ fn resolve_fork_import(
                 if let Some(cm) = ctx.child_modules.get(def_idx) {
                     if let Some(&(f, _)) = cm.exported_funcs.get(sym_name) {
                         if func_types_equal(&f.ty(&*store), &fty) {
-                            return Ok(Extern::Func(f));
+                            return Ok(Some(Extern::Func(f)));
                         }
                     }
                 }
@@ -406,8 +422,12 @@ fn resolve_fork_import(
                 &mut ctx.child_got_func
             };
             let got_g = get_or_insert_got_global(store, map, sym_name)?;
-            let stub = make_got_func_trampoline(store, fty, got_g, ctx.child_table, sym_name);
-            Ok(Extern::Func(stub))
+            pending_trampolines.push(PendingGotTrampoline {
+                import_slot,
+                fty,
+                got_g,
+            });
+            Ok(None)
         }
     }
 }

@@ -280,13 +280,61 @@ impl SharedObject {
 
 /// Disjoint page-index intervals `[start_page, end_page)` of one [`crate::Reservation`] that
 /// currently map a [`SharedObject`], each with the object and the object offset of its first
-/// page. Held under the reservation's writer lock.
+/// page, together with a compact sorted list of page intervals touched by `commit`/`map_shared`
+/// so pooled reuse resets only touched pages instead of scanning up to `committed_high_water`.
+/// Held under the reservation's writer lock.
 #[derive(Default)]
 pub(crate) struct SharedMap {
     ranges: BTreeMap<usize, (usize, Arc<SharedObjectInner>, usize)>,
+    touched: Vec<Range<usize>>,
 }
 
 impl SharedMap {
+    /// Records `pages` as touched (committed or shared-mapped), maintaining sorted disjoint
+    /// intervals so pooled reset stays O(touched pages).
+    pub(crate) fn record_touched(&mut self, pages: Range<usize>) {
+        if pages.is_empty() {
+            return;
+        }
+        // Fast path: extends or follows the last interval (common for linear/stack growth).
+        if let Some(last) = self.touched.last_mut() {
+            if pages.start >= last.start {
+                if pages.start <= last.end {
+                    last.end = last.end.max(pages.end);
+                } else {
+                    self.touched.push(pages);
+                }
+                return;
+            }
+        }
+        let pos = self.touched.partition_point(|r| r.start < pages.start);
+        self.touched.insert(pos, pages);
+        // Merge overlapping/adjacent entries around `pos`.
+        let mut i = pos.saturating_sub(1);
+        while i.saturating_add(1) < self.touched.len() {
+            let next_idx = i.saturating_add(1);
+            let can_merge = match (self.touched.get(i), self.touched.get(next_idx)) {
+                (Some(cur), Some(next)) => next.start <= cur.end,
+                _ => false,
+            };
+            if can_merge {
+                let next_end = self.touched.remove(next_idx).end;
+                if let Some(cur) = self.touched.get_mut(i) {
+                    cur.end = cur.end.max(next_end);
+                }
+            } else if i > pos {
+                break;
+            } else {
+                i = next_idx;
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "wasmtime"))]
+    pub(crate) fn take_touched(&mut self) -> Vec<Range<usize>> {
+        std::mem::take(&mut self.touched)
+    }
+
     /// Records `pages` (known to be non-empty and disjoint from existing entries) as mapping
     /// `obj` from `object_offset` on.
     pub(crate) fn insert(

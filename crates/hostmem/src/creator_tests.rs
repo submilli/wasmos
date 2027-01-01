@@ -238,3 +238,45 @@ fn the_owner_of_a_kernel_managed_memory_decides_what_is_accessible() {
     assert_eq!(host_at(&mem, PAGE as isize), Access::None);
     assert!(!mem.is_accessible(PAGE, 1, false));
 }
+
+#[test]
+fn pooled_kernel_managed_creator_reuses_clean_reservations_and_drains_when_idle() {
+    let c = HostMemoryCreator::kernel_managed().with_pool(4);
+    let mem = create(&c, WASM_PAGE, 2 * PAGE, Some(8 * PAGE), PAGE);
+    let base = mem.as_ptr();
+    let r = c
+        .registry()
+        .lookup(base)
+        .unwrap_or_else(|| panic!("the memory is registered"));
+    r.commit(PAGE, PAGE, Access::ReadWrite)
+        .unwrap_or_else(|e| panic!("commit: {e}"));
+    r.write_from(PAGE, b"stale").unwrap_or_else(|e| panic!("write: {e}"));
+    drop(r);
+    drop(mem);
+
+    assert_eq!(c.registry().live_count(), 0);
+    assert_eq!(c.pooled_count(), 1);
+
+    let reused = create(&c, WASM_PAGE, 2 * PAGE, Some(8 * PAGE), PAGE);
+    assert_eq!(reused.as_ptr(), base, "pooled reservation should be reused");
+    assert_eq!(c.pooled_count(), 0);
+    assert_eq!(reused.reservation.committed_bytes(), 0);
+    assert_eq!(host_at(&reused, PAGE as isize), Access::None);
+
+    let r2 = c
+        .registry()
+        .lookup(base)
+        .unwrap_or_else(|| panic!("reused memory is registered"));
+    r2.commit(PAGE, PAGE, Access::ReadWrite)
+        .unwrap_or_else(|e| panic!("recommit: {e}"));
+    let mut buf = [0xAA_u8; 5];
+    r2.read_into(PAGE, &mut buf).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(&buf, &[0_u8; 5], "reused pages must be zero-filled");
+    drop(r2);
+    drop(reused);
+
+    assert_eq!(c.pooled_count(), 1);
+    c.drain_pool();
+    assert_eq!(c.pooled_count(), 0);
+    assert_eq!(c.registry().live_count(), 0);
+}

@@ -102,6 +102,29 @@ pub(crate) async fn instantiate_in_store(
     Ok(instance)
 }
 
+/// Returns the [`Host`] owning `store` so `dylink` trampoline compilation can use its cache
+/// without reading `StoreData` outside VM glue.
+pub(crate) fn store_host(store: &Store<StoreData>) -> Arc<Host> {
+    Arc::clone(&store.data().os().host)
+}
+
+/// Instantiates an internal pure-Wasm GOT trampoline module without counting it against the
+/// guest's `StoreResourceLimits::instances` budget or `Os::process_instance_count`.
+pub(crate) async fn instantiate_trampoline_in_store(
+    store: &mut Store<StoreData>,
+    module: &Module,
+    imports: &[Extern],
+) -> VmResult<Instance> {
+    store.data_mut().limiter_mut().add_trampoline_instance();
+    match Instance::new_async(&mut *store, module, imports).await {
+        Ok(instance) => Ok(instance),
+        Err(err) => {
+            store.data_mut().limiter_mut().sub_trampoline_instance();
+            Err(classify_instantiation_error(store, err))
+        }
+    }
+}
+
 /// [`instantiate_in_store`] from a host call on a task fiber, for a module whose instantiation
 /// cannot wait: it has no start function, and the limiter of a process Store is synchronous.
 /// `None` when the engine refuses the module (a limit of the Store, an import of the wrong
@@ -432,5 +455,10 @@ impl ProcessVm {
 impl Drop for ProcessVm {
     fn drop(&mut self) {
         self.detach_from_os();
+        // Release every other `Arc<Reservation>` clone before `self.store` drops so
+        // `ReservedMemory::drop` sees `strong_count == 1` and can recycle the reservation.
+        self.safepoint = None;
+        self.store.set_epoch_deadline_hook(|_| {});
+        self.store.data_mut().clear_address_space();
     }
 }
