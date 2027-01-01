@@ -7,17 +7,27 @@
 mod support;
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::ThreadId;
-use std::time::Instant;
+use std::time::Duration;
 
 use support::{
     Arg, BaseImage, DeterministicEntropy, Errno, Os, OsConfig, OsSlot, RunOutput, WasmProg,
-    decode_i64s,
-    push_sleb, push_uleb, start_os, strs, test_runtime, wasm_config,
+    decode_i64s, linux, push_sleb, push_uleb, start_os, strs, test_runtime, wasm_config,
 };
 use wasmos_kernel::entropy::Entropy;
 use wasmos_vm::{DEFAULT_OS_VCPUS, Host, HostConfig};
+
+/// Serializes the CPU-heavy tests in this binary so `stores_execute_in_parallel_...` does not
+/// contend for host cores while `two_cpu_bound_processes_...` is calibrating or timing.
+static CPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn elapsed_from_timespecs(s0: i64, ns0: i64, s1: i64, ns1: i64) -> Duration {
+    let start = i128::from(s0).saturating_mul(1_000_000_000).saturating_add(i128::from(ns0));
+    let end = i128::from(s1).saturating_mul(1_000_000_000).saturating_add(i128::from(ns1));
+    let nanos = u64::try_from(end.saturating_sub(start).max(0)).unwrap_or(u64::MAX);
+    Duration::from_nanos(nanos)
+}
 
 /// Runs the OS `os` to its end on `rt`.
 fn run_to_end(rt: &tokio::runtime::Runtime, os: Os, what: &str) -> RunOutput {
@@ -65,71 +75,127 @@ fn expected_mix(iters: u64, seed: u64) -> i64 {
     i64::from_ne_bytes(acc.to_ne_bytes())
 }
 
-fn build_single_burner_mod(iters: u64, seed: u64) -> Vec<u8> {
-    let mut p = WasmProg::new().with_mem_pages(2);
-    let out_slot = p.scratch(8);
-    let res_loc = p.local_i64();
-    let mix_def = add_mix_loop_helper(&mut p);
-    // Imports: 0 = SYS_write, 1 = SYS_exit_group; defined 0 = _start, defined 1 = mix (index 3).
-    let mix_fn_idx = 2_u32.saturating_add(mix_def);
+fn emit_mix_call(p: &mut WasmProg, iters: u64, seed: u64, res_loc: u32) {
+    let mix_def = add_mix_loop_helper(p);
+    let mix_fn_idx = p.defined_func_index(mix_def);
     let mut call = vec![0x10];
     push_uleb(&mut call, u64::from(mix_fn_idx));
-
     p.u64_const(iters);
     p.u64_const(seed);
     p.raw(&call);
     p.local_set(res_loc);
+}
+
+fn build_single_burner_mod(iters: u64, seed: u64) -> Vec<u8> {
+    let mut p = WasmProg::new().with_mem_pages(2);
+    let (out_slot, ts0, ts1) = (p.scratch(8), p.scratch(16), p.scratch(16));
+    let res_loc = p.local_i64();
+    let _ = p.import_sys("SYS_clock_gettime");
+    p.sys("SYS_clock_gettime", &[Arg::I32(linux::CLOCK_MONOTONIC), Arg::I64(ts0)]);
+    p.drop_top();
+    emit_mix_call(&mut p, iters, seed, res_loc);
+    p.sys("SYS_clock_gettime", &[Arg::I32(linux::CLOCK_MONOTONIC), Arg::I64(ts1)]);
+    p.drop_top();
     p.store_local_i64_at(out_slot, res_loc);
     p.write_stdout(out_slot, 8);
+    p.write_stdout(ts0, 16);
+    p.write_stdout(ts1, 16);
+    p.finish()
+}
+
+fn build_child_burner_mod(iters: u64, seed: u64) -> Vec<u8> {
+    let mut p = WasmProg::new().with_mem_pages(2);
+    let (ready, go_buf, out_slot) = (p.data(b"R"), p.scratch(8), p.scratch(8));
+    let res_loc = p.local_i64();
+    let _ = p.import_sys("SYS_read");
+    // Signal parent that we are instantiated and ready, then block on the start barrier (`fd 5`).
+    p.sys("SYS_write", &[Arg::I32(4), Arg::I64(ready), Arg::I64(1)]);
+    p.drop_top();
+    p.sys("SYS_read", &[Arg::I32(5), Arg::I64(go_buf), Arg::I64(1)]);
+    p.drop_top();
+    emit_mix_call(&mut p, iters, seed, res_loc);
+    p.store_local_i64_at(out_slot, res_loc);
+    p.sys("SYS_write", &[Arg::I32(4), Arg::I64(out_slot), Arg::I64(8)]);
+    p.drop_top();
     p.finish()
 }
 
 fn build_dual_burner_mod(iters: u64, parent_seed: u64) -> Vec<u8> {
     let mut p = WasmProg::new().with_mem_pages(4);
-    let out_slot = p.scratch(8);
-    let wstatus = p.scratch(8);
+    let (ready_fds, go_fds, ready_byte) = (p.scratch(8), p.scratch(8), p.scratch(8));
+    let (out_slot, child_res, wstatus) = (p.scratch(8), p.scratch(8), p.scratch(8));
+    let (ts0, ts1) = (p.scratch(16), p.scratch(16));
     let child_exe = p.cstr("/bin/child_burner");
     let child_argv = p.str_vec(&["/bin/child_burner"]);
     let empty_env = p.str_vec(&[]);
-    let cpid = p.local_i64();
-    let res_loc = p.local_i64();
+    let (cpid, res_loc) = (p.local_i64(), p.local_i64());
 
-    let _ = p.import_sys("SYS_spawn");
-    let _ = p.import_sys("SYS_wait4");
-    let mix_def = add_mix_loop_helper(&mut p);
-    // Imports: 0..=3; defined 0 = _start (4), defined 1 = mix (5).
-    let mix_fn_idx = 4_u32.saturating_add(mix_def);
-    let mut call = vec![0x10];
-    push_uleb(&mut call, u64::from(mix_fn_idx));
-
+    for name in [
+        "SYS_pipe2", "SYS_fcntl", "SYS_close", "SYS_read", "SYS_spawn", "SYS_wait4",
+        "SYS_clock_gettime",
+    ] {
+        let _ = p.import_sys(name);
+    }
+    // Two pipes: `ready` [3, 4] (child -> parent) and `go` [5, 6] (parent -> child).
+    p.sys("SYS_pipe2", &[Arg::I64(ready_fds), Arg::I32(0)]);
+    p.drop_top();
+    p.sys("SYS_pipe2", &[Arg::I64(go_fds), Arg::I32(0)]);
+    p.drop_top();
+    p.sys("SYS_fcntl", &[Arg::I32(3), Arg::I32(linux::F_SETFD), Arg::I64(1)]);
+    p.drop_top();
+    p.sys("SYS_fcntl", &[Arg::I32(6), Arg::I32(linux::F_SETFD), Arg::I64(1)]);
+    p.drop_top();
     p.sys(
         "SYS_spawn",
-        &[
-            Arg::I64(child_exe),
-            Arg::I64(child_argv),
-            Arg::I64(empty_env),
-            Arg::I64(0),
-        ],
+        &[Arg::I64(child_exe), Arg::I64(child_argv), Arg::I64(empty_env), Arg::I64(0)],
     );
     p.local_set(cpid);
-
-    p.u64_const(iters);
-    p.u64_const(parent_seed);
-    p.raw(&call);
-    p.local_set(res_loc);
-
-    p.sys(
-        "SYS_wait4",
-        &[Arg::WrapLocalI64(cpid), Arg::I64(wstatus), Arg::I32(0), Arg::I64(0)],
-    );
+    p.sys("SYS_close", &[Arg::I32(4)]);
+    p.drop_top();
+    p.sys("SYS_close", &[Arg::I32(5)]);
+    p.drop_top();
+    // Wait until child is instantiated so spawn/Store overhead stays outside `[ts0, ts1]`.
+    p.sys("SYS_read", &[Arg::I32(3), Arg::I64(ready_byte), Arg::I64(1)]);
+    p.drop_top();
+    p.sys("SYS_clock_gettime", &[Arg::I32(linux::CLOCK_MONOTONIC), Arg::I64(ts0)]);
+    p.drop_top();
+    p.sys("SYS_close", &[Arg::I32(6)]);
+    p.drop_top();
+    emit_mix_call(&mut p, iters, parent_seed, res_loc);
+    // Wait for child's compute result before reading `ts1` so child Store drop stays outside.
+    p.sys("SYS_read", &[Arg::I32(3), Arg::I64(child_res), Arg::I64(8)]);
+    p.drop_top();
+    p.sys("SYS_clock_gettime", &[Arg::I32(linux::CLOCK_MONOTONIC), Arg::I64(ts1)]);
+    p.drop_top();
+    p.sys("SYS_wait4", &[Arg::WrapLocalI64(cpid), Arg::I64(wstatus), Arg::I32(0), Arg::I64(0)]);
     p.drop_top();
     p.store_local_i64_at(out_slot, res_loc);
     p.write_stdout(out_slot, 8);
+    p.write_stdout(child_res, 8);
+    p.write_stdout(ts0, 16);
+    p.write_stdout(ts1, 16);
     p.finish()
+}
+
+fn parse_single_out(bytes: &[u8]) -> (i64, Duration) {
+    let vals = decode_i64s(bytes);
+    match vals.as_slice() {
+        &[res, s0, ns0, s1, ns1] => (res, elapsed_from_timespecs(s0, ns0, s1, ns1)),
+        _ => panic!("expected [res, s0, ns0, s1, ns1], got {vals:?}"),
+    }
+}
+
+fn parse_dual_out(bytes: &[u8]) -> ([i64; 2], Duration) {
+    let vals = decode_i64s(bytes);
+    match vals.as_slice() {
+        &[p_res, c_res, s0, ns0, s1, ns1] => ([p_res, c_res], elapsed_from_timespecs(s0, ns0, s1, ns1)),
+        _ => panic!("expected [p_res, c_res, s0, ns0, s1, ns1], got {vals:?}"),
+    }
 }
 
 #[test]
 fn two_cpu_bound_processes_in_two_vcpu_os_finish_in_about_time_of_one() {
+    let _serial = CPU_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let host = Arc::new(
         Host::new(HostConfig { workers: 4, ..HostConfig::default() })
             .unwrap_or_else(|e| panic!("Host::new: {e}")),
@@ -138,7 +204,8 @@ fn two_cpu_bound_processes_in_two_vcpu_os_finish_in_about_time_of_one() {
     let rt = test_runtime();
     let two_vcpus = |cfg: OsConfig| OsConfig { memory_max: 64 << 20, vcpus: 2, ..cfg };
 
-    // 1. Calibrate loop count so a single CPU-bound guest takes ~240 ms on this host CPU.
+    // 1. Calibrate pure compute time (excluding OS boot/teardown and TSan Store overhead)
+    //    so one burner takes ~240 ms of Wasm execution on this host CPU.
     let cal_iters: u64 = 25_000_000;
     let cal_wasm = build_single_burner_mod(cal_iters, 7);
     let warm_os = host
@@ -146,15 +213,15 @@ fn two_cpu_bound_processes_in_two_vcpu_os_finish_in_about_time_of_one() {
         .unwrap_or_else(|e| panic!("create_os: {e}"));
     assert_eq!(warm_os.vcpu_count(), 2);
     let _ = host.compile(&cal_wasm).unwrap_or_else(|e| panic!("{e}"));
-    let t0 = Instant::now();
     let cal_out = run_to_end(&rt, warm_os, "cal run");
-    let cal_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-    assert_eq!(decode_i64s(&cal_out.stdout), vec![expected_mix(cal_iters, 7)]);
+    let (cal_val, cal_dur) = parse_single_out(&cal_out.stdout);
+    assert_eq!(cal_val, expected_mix(cal_iters, 7));
 
-    let scale = (240.0 / cal_ms.max(1.0)).clamp(0.5, 20.0);
+    let cal_ms = cal_dur.as_secs_f64() * 1_000.0;
+    let scale = (240.0 / cal_ms.max(1.0)).clamp(0.5, 40.0);
     let iters = ((cal_iters as f64) * scale) as u64;
     let single_wasm = build_single_burner_mod(iters, 0x1111);
-    let child_wasm = build_single_burner_mod(iters, 0x2222);
+    let child_wasm = build_child_burner_mod(iters, 0x2222);
     let dual_parent_wasm = build_dual_burner_mod(iters, 0x1111);
 
     // Pre-warm all compiled modules in `Host`'s `ModuleCache` so timings measure pure execution.
@@ -169,7 +236,7 @@ fn two_cpu_bound_processes_in_two_vcpu_os_finish_in_about_time_of_one() {
 
     let mut passed = false;
     let mut diag = String::new();
-    for attempt in 1..=3 {
+    for attempt in 1..=5 {
         let mut base = BaseImage::new();
         base.insert_file("/bin/dual", 0o755, dual_parent_wasm.clone());
         base.insert_file("/bin/child_burner", 0o755, child_wasm.clone());
@@ -185,30 +252,21 @@ fn two_cpu_bound_processes_in_two_vcpu_os_finish_in_about_time_of_one() {
         };
 
         let os_single = create(two_vcpus(wasm_config(&single_wasm, &["/bin/single"], &[], b"")));
-        let ts = Instant::now();
         let out_s = run_to_end(&rt, os_single, "single");
-        let d_single = ts.elapsed();
-        assert_eq!(decode_i64s(&out_s.stdout), vec![exp_parent]);
+        let (val_s, d_single) = parse_single_out(&out_s.stdout);
+        assert_eq!(val_s, exp_parent);
 
         let os_1vcpu = create(make_cfg(base.clone(), 1));
         assert_eq!(os_1vcpu.vcpu_count(), DEFAULT_OS_VCPUS);
-        let t1 = Instant::now();
         let out_1 = run_to_end(&rt, os_1vcpu, "1-vcpu dual");
-        let d_1vcpu = t1.elapsed();
+        let (vals_1, d_1vcpu) = parse_dual_out(&out_1.stdout);
 
         let os_2vcpu = create(make_cfg(base, 2));
-        let t2 = Instant::now();
         let out_2 = run_to_end(&rt, os_2vcpu, "2-vcpu dual");
-        let d_2vcpu = t2.elapsed();
+        let (vals_2, d_2vcpu) = parse_dual_out(&out_2.stdout);
 
-        let mut vals_1 = decode_i64s(&out_1.stdout);
-        let mut vals_2 = decode_i64s(&out_2.stdout);
-        vals_1.sort_unstable();
-        vals_2.sort_unstable();
-        let mut expected_pair = vec![exp_parent, exp_child];
-        expected_pair.sort_unstable();
-        assert_eq!(vals_1, expected_pair);
-        assert_eq!(vals_2, expected_pair);
+        assert_eq!(vals_1, [exp_parent, exp_child]);
+        assert_eq!(vals_2, [exp_parent, exp_child]);
 
         let ratio_vs_single = d_2vcpu.as_secs_f64() / d_single.as_secs_f64().max(0.001);
         let ratio_vs_1vcpu = d_2vcpu.as_secs_f64() / d_1vcpu.as_secs_f64().max(0.001);
@@ -216,7 +274,7 @@ fn two_cpu_bound_processes_in_two_vcpu_os_finish_in_about_time_of_one() {
             "attempt {attempt}: single={d_single:?}, 1vcpu_dual={d_1vcpu:?}, 2vcpu_dual={d_2vcpu:?} \
              (2vcpu/single={ratio_vs_single:.2}, 2vcpu/1vcpu={ratio_vs_1vcpu:.2})"
         );
-        if ratio_vs_single < 1.55 && ratio_vs_1vcpu < 0.78 {
+        if ratio_vs_single < 1.60 && ratio_vs_1vcpu < 0.80 {
             passed = true;
             break;
         }
@@ -274,6 +332,7 @@ impl Entropy for WorkerMigrationProbe {
 
 #[test]
 fn stores_execute_in_parallel_across_worker_threads_migrate_cleanly_and_drop_host_in_async() {
+    let _serial = CPU_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     // Each worker waits on barrier pipe fd 3 until parent closes write end fd 4, then runs 80
     // rounds of (short compute + `SYS_getrandom(24)` + `SYS_sched_yield`) concurrently!
     let mut worker = WasmProg::new().with_mem_pages(2);

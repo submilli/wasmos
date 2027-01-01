@@ -124,6 +124,10 @@ async fn run_process_vm_step(
     mut proc_vm: Box<ProcessVm>,
     tid: i32,
 ) -> Result<PostStep, KernelBug> {
+    if os.sched.is_stopped() {
+        drop(proc_vm);
+        return Ok(PostStep::ProcessExited { main_exited: true });
+    }
     let pid = proc_vm.pid;
     let (latched_exit, sig_choice) = {
         let mut k = os.lock_kernel()?;
@@ -201,6 +205,13 @@ async fn run_process_vm_step(
     }
     proc_vm.store.data_mut().set_active_task(pid, tid);
     let safepoint_guard = prepare_step(os, &mut proc_vm, tid)?;
+    if os.sched.is_stopped() {
+        drop(safepoint_guard);
+        proc_vm.store.clear_signal_poll();
+        proc_vm.store.set_epoch_deadline(IDLE_EPOCH_DEADLINE);
+        drop(proc_vm);
+        return Ok(PostStep::ProcessExited { main_exited: true });
+    }
     let step_res = proc_vm.store.step_task_fiber(fiber_id).await;
     drop(safepoint_guard);
     proc_vm.store.clear_signal_poll();

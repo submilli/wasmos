@@ -31,7 +31,7 @@ impl OsRunQueue {
             let mut g = self.lock_inner();
             g.stopped = true;
             g.record(outcome);
-            self.stopped.store(true, Ordering::Release);
+            self.stopped.store(true, Ordering::SeqCst);
         }
         self.wake_all_tasks();
     }

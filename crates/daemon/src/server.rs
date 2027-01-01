@@ -23,7 +23,7 @@ use crate::error::{DaemonError, ErrorCode};
 use crate::lock::{DaemonLock, LockMetadata, LockOutcome};
 use crate::paths::{DEFAULT_IDLE_TIMEOUT, DaemonPaths, set_owner_only_permissions};
 use crate::protocol::{AttachFrame, Request, Response};
-use crate::table::DaemonState;
+use crate::table::{ConnectionGuard, DaemonState};
 use crate::wire::{read_attach_frame, read_json_frame, write_attach_frame, write_json_frame};
 
 /// Why [`DaemonServer::serve`] returned.
@@ -265,10 +265,11 @@ async fn accept_loop(
             () = &mut shut => return ServerExit::ShutdownRequested,
             res = listener.accept() => {
                 if let Ok((stream, _)) = res {
+                    let conn_guard = state.enter_connection();
                     let conn_state = Arc::clone(state);
                     let conn_shut = Arc::clone(shutdown_notify);
                     tokio::spawn(async move {
-                        handle_connection(stream, conn_state, conn_shut).await;
+                        handle_connection(stream, conn_state, conn_shut, conn_guard).await;
                     });
                 }
             }
@@ -292,8 +293,8 @@ async fn handle_connection(
     mut stream: UnixStream,
     state: Arc<DaemonState>,
     shutdown_notify: Arc<Notify>,
+    _guard: ConnectionGuard,
 ) {
-    let _guard = state.enter_connection();
     while let Ok(Some(req)) = read_json_frame::<_, Request>(&mut stream).await {
         match req {
             Request::Attach { target, replay } => {

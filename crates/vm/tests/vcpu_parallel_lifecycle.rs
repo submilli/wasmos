@@ -297,3 +297,45 @@ fn zero_workers_or_vcpus_fail_and_abort_or_kernel_bug_tears_down_all_vcpus_synch
     assert_eq!(bug_res.exit_code, FAULTED_EXIT_CODE);
     bug_leak.assert_released();
 }
+
+#[test]
+fn mid_flight_drop_tears_down_spinning_vcpus_even_with_slow_epoch_ticker() {
+    // Regression test for SUB-2747: dropping `OsHandle` while vCPUs are spinning or arming a
+    // fresh slice must tear down synchronously even when the Host's epoch ticker will not fire
+    // again on its own (e.g. after the aborted supervisor drops its `EpochRunGuard`).
+    let mut spinner = WasmProg::new().with_mem_pages(4);
+    spinner.raw(&[0x03, 0x40, 0x0c, 0x00, 0x0b]);
+    let spinner_wasm = spinner.finish_raw();
+
+    let host = Arc::new(
+        Host::new(HostConfig {
+            workers: 4,
+            epoch_tick_interval: Duration::from_secs(60),
+            ..HostConfig::default()
+        })
+        .unwrap_or_else(|e| panic!("Host::new: {e}")),
+    );
+    let rt = test_runtime();
+
+    for _ in 0..8 {
+        let cfg = OsConfig {
+            memory_max: 32 << 20,
+            vcpus: 4,
+            ..wasm_config(&spinner_wasm, &["/bin/spinner"], &[], b"")
+        };
+        let leak = rt.block_on(async {
+            let handle = start_os(&host, cfg).await;
+            let leak = LeakCheck::of(&handle);
+            while handle.running_vm_pids().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            drop(handle);
+            leak
+        });
+        assert!(
+            leak.os.upgrade().is_none(),
+            "OsHandle::drop must tear down spinning vCPUs synchronously without waiting for the epoch ticker"
+        );
+        leak.assert_released();
+    }
+}

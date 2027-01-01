@@ -93,10 +93,19 @@ impl OsHandle {
         let bug = match self.run.as_mut() {
             None => Some(KernelBug::Invariant("waited for an OS that was never started")),
             Some(run) => match run.await {
-                Ok(Some(out)) => return out,
+                Ok(Some(out)) => {
+                    self.run = None;
+                    return out;
+                }
                 // The supervisor panicked: the fault is recorded, and so is what the run left.
-                Ok(None) => None,
-                Err(e) => Some(join_bug("the supervisor", "OS supervisor task cancelled", e)),
+                Ok(None) => {
+                    self.run = None;
+                    None
+                }
+                Err(e) => {
+                    self.run = None;
+                    Some(join_bug("the supervisor", "OS supervisor task cancelled", e))
+                }
             },
         };
         collect_run_output(&self.os, bug)
@@ -141,14 +150,25 @@ impl Drop for OsHandle {
     /// `Store`s, mappings and budget charges are released when this returns
     /// (`docs/arch.md` §12.2). After [`OsHandle::wait`] there is nothing left to do.
     fn drop(&mut self) {
+        // Keep the Host's epoch ticker alive until every vCPU exits: aborting the supervisor
+        // drops its `EpochRunGuard`, and a vCPU that armed a slice concurrently with shutdown
+        // still needs epochs to advance so it leaves guest code promptly.
+        let _epoch_run = self.run.is_some().then(|| self.os.host.enter_epoch_run());
         self.os.sched.shutdown_all();
         self.os.host_socket_tasks().abort_all();
         self.os.bump_epoch_for_shutdown();
         if let Some(run) = self.run.take() {
             run.abort();
         }
-        self.os.sched.tracker().wait_all_exited();
+        // Wait for the supervisor first so its `JoinSet` has dropped (aborting child tasks and
+        // ensuring no new tasks can enter `tracker`) before draining `tracker`.
         self.supervisor.wait_all_exited();
+        if _epoch_run.is_some() {
+            self.os.bump_epoch_for_shutdown();
+        }
+        self.os.sched.tracker().wait_all_exited_with(|| {
+            self.os.bump_epoch_for_shutdown();
+        });
         self.os.mark_ended();
     }
 }

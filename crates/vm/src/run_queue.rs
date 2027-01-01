@@ -204,13 +204,13 @@ impl OsRunQueue {
         if !g.stopped {
             g.stopped = true;
             g.record(OsOutcome::Deadlocked);
-            self.stopped.store(true, Ordering::Release);
+            self.stopped.store(true, Ordering::SeqCst);
         }
     }
 
     #[must_use]
     pub(crate) fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        self.stopped.load(Ordering::SeqCst)
     }
 
     pub(crate) fn notify_all(&self) {
@@ -231,7 +231,7 @@ impl OsRunQueue {
     pub(crate) fn shutdown(&self) {
         let mut g = self.lock_inner();
         g.stopped = true;
-        self.stopped.store(true, Ordering::Release);
+        self.stopped.store(true, Ordering::SeqCst);
         drop(g);
         self.wake_all_tasks();
     }
@@ -242,7 +242,7 @@ impl OsRunQueue {
         let (parked, queued) = {
             let mut g = self.lock_inner();
             g.stopped = true;
-            self.stopped.store(true, Ordering::Release);
+            self.stopped.store(true, Ordering::SeqCst);
             g.queued_order.clear();
             g.running.clear();
             (
@@ -358,7 +358,7 @@ impl OsRunQueue {
             if let Some(outcome) = main_outcome {
                 g.stopped = true;
                 g.record(outcome);
-                self.stopped.store(true, Ordering::Release);
+                self.stopped.store(true, Ordering::SeqCst);
                 (stray, true, false)
             } else {
                 let idle = g.running.is_empty() && g.queued.is_empty();

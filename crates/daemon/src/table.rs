@@ -77,11 +77,11 @@ pub struct DaemonState {
 }
 
 /// RAII guard tracking one active client connection so idle auto-exit never fires mid-session.
-pub struct ConnectionGuard<'a> {
-    state: &'a DaemonState,
+pub struct ConnectionGuard {
+    state: Arc<DaemonState>,
 }
 
-impl Drop for ConnectionGuard<'_> {
+impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.state.active_connections.fetch_sub(1, Ordering::AcqRel);
         self.state.activity_notify.notify_waiters();
@@ -163,10 +163,12 @@ impl DaemonState {
         &self.host
     }
 
-    pub fn enter_connection(&self) -> ConnectionGuard<'_> {
+    pub fn enter_connection(self: &Arc<Self>) -> ConnectionGuard {
         self.active_connections.fetch_add(1, Ordering::AcqRel);
         self.activity_notify.notify_waiters();
-        ConnectionGuard { state: self }
+        ConnectionGuard {
+            state: Arc::clone(self),
+        }
     }
 
     #[must_use]

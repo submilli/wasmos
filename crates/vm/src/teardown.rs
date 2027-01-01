@@ -75,18 +75,30 @@ impl VcpuTracker {
     /// any still-running background teardown task releases its `ProcessVm`/`Store` and `Arc<Os>`
     /// upon completion without leaking.
     pub(crate) fn wait_all_exited(&self) {
+        self.wait_all_exited_with(|| {});
+    }
+
+    /// Like [`Self::wait_all_exited`], calling `on_tick` periodically while tasks remain active
+    /// (used to bump the Host epoch for any vCPU that armed a slice concurrently with shutdown).
+    pub(crate) fn wait_all_exited_with(&self, mut on_tick: impl FnMut()) {
         if is_in_host_worker() {
             return;
         }
+        const STEP: Duration = Duration::from_millis(5);
+        const MAX_STEPS: usize = 1_000;
         let mut g = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        while *g > 0 {
+        let mut steps = 0;
+        while *g > 0 && steps < MAX_STEPS {
             let (next, res) = self
                 .cvar
-                .wait_timeout(g, Duration::from_secs(5))
+                .wait_timeout(g, STEP)
                 .unwrap_or_else(PoisonError::into_inner);
             g = next;
-            if res.timed_out() {
-                break;
+            if *g > 0 && res.timed_out() {
+                steps = steps.saturating_add(1);
+                drop(g);
+                on_tick();
+                g = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             }
         }
     }

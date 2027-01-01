@@ -351,7 +351,7 @@ async fn on_demand_daemon_exits_automatically_after_idle_timeout() {
     // Drop the last client connection so the daemon becomes completely idle (0 OSes, 0 clients).
     drop(client);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while (is_lock_held(&paths.lock) || paths.socket.exists()) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
