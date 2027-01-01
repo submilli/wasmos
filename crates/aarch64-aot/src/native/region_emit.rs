@@ -105,7 +105,7 @@ impl RegionEmit<'_> {
             Fadd | Fsub | Fmul | Fdiv | Fnmul | Fmax | Fmin | Fmaxnm | Fminnm => self.copy(inst)?,
             Fmadd | Fmsub | Fnmadd | Fnmsub | Fcmp | Fccmp | Fcsel | FmovImm => self.copy(inst)?,
             Scvtf | Ucvtf | Fcvts | Fcvtu | FmovToInt | FmovFromInt => self.copy(inst)?,
-            SimdV | SimdFromX | SimdToX => self.copy(inst)?,
+            SimdV | SimdFromX | SimdToX | Dmb | Dsb => self.copy(inst)?,
             Adr => self.set_guest(inst.rd, pc.wrapping_add(inst.imm as u64), self.plan.t0)?,
             Adrp => self.set_guest(inst.rd, (pc & !0xfff).wrapping_add(inst.imm as u64), self.plan.t0)?,
             Nop => {}
@@ -117,7 +117,9 @@ impl RegionEmit<'_> {
                 self.held = None;
                 self.emit_zero_block(pc, inst)?;
             }
-            Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV => self.emit_access(pc, inst)?,
+            Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV | Ldar | Stlr => {
+                self.emit_access(pc, inst)?
+            }
             Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => {
                 if !self.host.lse {
                     return Err(RegionNotBuilt::Skip(Skip::LseAtomics));

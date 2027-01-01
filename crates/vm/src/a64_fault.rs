@@ -366,9 +366,10 @@ fn recover_fault(
 pub(crate) enum FaultOutcome {
     /// A guest handler accepted the signal and a replacement fiber was installed.
     Delivered,
-    /// No handler accepted the signal; carries the exact diagnosed guest fault address when
-    /// available (e.g. for own-code OOB accesses routed through the one-word null-page trap stub).
-    Unhandled { fault_address: Option<u64> },
+    /// No handler accepted the signal; carries the exact diagnosed fatal signal and guest fault
+    /// address when available (e.g. for own-code OOB or misaligned atomic accesses routed through
+    /// the one-word null-page trap stub).
+    Unhandled { signal: Option<u8>, fault_address: Option<u64> },
 }
 
 /// Attempts to deliver a trapping Wasm/native fault in a translated AArch64 thread to a guest
@@ -380,39 +381,39 @@ pub(crate) fn try_deliver(
     err: &wasmtime::Error,
     guard: Option<BudgetGuard>,
 ) -> Result<FaultOutcome, KernelBug> {
-    let unhandled = |fault_address| Ok(FaultOutcome::Unhandled { fault_address });
+    let unhandled = |signal, fault_address| Ok(FaultOutcome::Unhandled { signal, fault_address });
     let Some(entry_inst) = proc_vm.get_thread(tid).map(|tv| tv.ctx.entry_instance()) else {
-        return unhandled(None);
+        return unhandled(None, None);
     };
     let resume_name = format!("{}.{}", link::MODULE, link::FAULT_RESUME);
     let Ok(fault_resume) = entry_inst.get_typed_func::<i64, ()>(&mut proc_vm.store, &resume_name) else {
-        return unhandled(None);
+        return unhandled(None, None);
     };
     let Some(guard) = guard else {
-        return unhandled(None);
+        return unhandled(None, None);
     };
     let pid = proc_vm.pid;
     {
         let k = os.lock_kernel()?;
         if k.threads.get(&tid).is_none_or(|t| t.dyncall_depth != 0) {
-            return unhandled(None);
+            return unhandled(None, None);
         }
     }
 
     let Some(recovered) = recover_fault(proc_vm, entry_inst, err)? else {
-        return unhandled(None);
+        return unhandled(None, None);
     };
 
     let queued = {
         let mut k = os.lock_kernel()?;
         if recovered.require_altstack && !k.will_use_altstack(pid, tid, recovered.sig, recovered.si_addr) {
-            return unhandled(Some(recovered.si_addr));
+            return unhandled(Some(recovered.sig), Some(recovered.si_addr));
         }
         let code = k.fault_code(pid, recovered.sig, recovered.si_addr);
         k.queue_fault(pid, tid, recovered.sig, code, recovered.si_addr)
     };
     if !queued {
-        return unhandled(Some(recovered.si_addr));
+        return unhandled(Some(recovered.sig), Some(recovered.si_addr));
     }
 
     if let Some(cpu) = &recovered.cpu {
@@ -425,12 +426,12 @@ pub(crate) fn try_deliver(
         .store
         .spawn_task_fiber(fault_resume, recovered.fault_pc.cast_signed())
     else {
-        return unhandled(Some(recovered.si_addr));
+        return unhandled(Some(recovered.sig), Some(recovered.si_addr));
     };
     if let Some(tv) = proc_vm.get_thread_mut(tid) {
         tv.fiber = Some(ChargedFiber::with_guard(fiber_id, guard));
         Ok(FaultOutcome::Delivered)
     } else {
-        unhandled(Some(recovered.si_addr))
+        unhandled(Some(recovered.sig), Some(recovered.si_addr))
     }
 }

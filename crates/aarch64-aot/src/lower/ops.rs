@@ -1,5 +1,6 @@
 //! One instruction that does not end a block.
 
+use cranelift_codegen::ir::InstBuilder;
 use wasmtime_environ::WasmResult;
 
 use super::Lower;
@@ -37,15 +38,18 @@ impl Lower<'_, '_, '_, '_> {
             Rbit | Rev16 | Rev32 | Rev | Clz | Cls => self.one_source(inst),
             Csel | Csinc | Csinv | Csneg => self.conditional_select(inst),
             Ccmn | Ccmp => self.conditional_compare(inst),
-            // A thread is alone between two instructions: nothing to order.
+            // Hints and instruction-stream barriers that change no architectural state.
             Nop => {}
+            Dmb | Dsb => {
+                self.cx.builder.ins().fence();
+            }
             IcIvau => self.invalidate_line(inst)?,
             Clrex => self.drop_reservation()?,
             Mrs | Msr => self.system_register(inst)?,
             DcZva => self.zero_block(inst)?,
             Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV => self.load_store(pc, inst)?,
-            Ldxr | Stxr | Ldxp | Stxp | Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin
-            | Ldumax | Ldumin => self.atomic(inst)?,
+            Ldar | Stlr | Ldxr | Stxr | Ldxp | Stxp | Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax
+            | Ldsmin | Ldumax | Ldumin => self.atomic(inst)?,
             Fmov | Fabs | Fneg | Fsqrt | Fcvt | Frint | Fadd | Fsub | Fmul | Fdiv | Fnmul | Fmax | Fmin | Fmaxnm
             | Fminnm | Fmadd | Fmsub | Fnmadd | Fnmsub | Fcmp | Fccmp | Fcsel | FmovImm | Scvtf | Ucvtf | Fcvts
             | Fcvtu | FmovToInt | FmovFromInt => self.float(inst)?,

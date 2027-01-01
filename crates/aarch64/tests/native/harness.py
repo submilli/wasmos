@@ -49,7 +49,8 @@ UNTESTABLE = {
 NZCV = 0x5A10
 
 SINGLE_ATOMICS = {
-    "Ldxr", "Stxr", "Cas", "Swp", "Ldadd", "Ldclr", "Ldeor", "Ldset", "Ldsmax", "Ldsmin", "Ldumax", "Ldumin",
+    "Ldar", "Stlr", "Ldxr", "Stxr", "Cas", "Swp", "Ldadd", "Ldclr", "Ldeor", "Ldset",
+    "Ldsmax", "Ldsmin", "Ldumax", "Ldumin",
 }
 PAIR_ATOMICS = {"Ldxp", "Stxp", "Casp"}
 SINGLES = {"Ldr", "Ldrs", "Str", "LdrV", "StrV"}

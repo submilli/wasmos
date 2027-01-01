@@ -80,8 +80,8 @@ const fn stores(op: Op) -> bool {
     use Op::*;
     matches!(
         op,
-        Str | Stp | StrV | StpV | Stxr | Stxp | Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax
-            | Ldsmin | Ldumax | Ldumin | DcZva | SimdStore
+        Str | Stp | StrV | StpV | Stlr | Stxr | Stxp | Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset
+            | Ldsmax | Ldsmin | Ldumax | Ldumin | DcZva | SimdStore
     )
 }
 

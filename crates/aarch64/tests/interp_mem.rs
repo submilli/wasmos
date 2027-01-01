@@ -200,14 +200,19 @@ fn a_load_or_store_may_be_at_any_alignment() {
     assert_eq!(m.run(1), Event::Budget);
     assert_eq!(m.ram.peek_u64(DATA + 0x21), 0x0102_0304_0506_0708);
 
-    // The ordered forms are plain loads and stores here: ldar x0, [x1]; stlr x0, [x1]
+    // The ordered forms must be aligned to their access size: ldar x0, [x1]; stlr x0, [x1]
     let mut m = Machine::new(&[0xc8df_fc20, 0xc89f_fc20]);
-    m.ram.poke_u64(DATA + 5, 0x1122_3344_5566_7788);
+    m.ram.poke_u64(DATA + 8, 0x1122_3344_5566_7788);
     m.set_x(1, DATA + 5);
+    assert_eq!(m.run(1), Event::Fault(Fault::Misaligned { addr: DATA + 5 }));
+    m.set_x(1, DATA + 8);
     assert_eq!(m.run(1), Event::Budget);
+    assert_eq!(m.x(0), 0x1122_3344_5566_7788);
     m.set_x(1, DATA + 0x31);
+    assert_eq!(m.run(1), Event::Fault(Fault::Misaligned { addr: DATA + 0x31 }));
+    m.set_x(1, DATA + 0x30);
     assert_eq!(m.run(1), Event::Budget);
-    assert_eq!(m.ram.peek_u64(DATA + 0x31), 0x1122_3344_5566_7788);
+    assert_eq!(m.ram.peek_u64(DATA + 0x30), 0x1122_3344_5566_7788);
 }
 
 #[test]

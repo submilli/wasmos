@@ -86,6 +86,7 @@ pub enum Op {
     // System.
     Nop,
     Clrex,
+    Dmb, Dsb,
     /// `rd = sysreg`, `sysreg = rd`: `imm` is the register's encoding (`sysreg`).
     Mrs, Msr,
     /// `dc zva`: zeroes the 64-byte block that contains the address in `rd`.
@@ -106,6 +107,7 @@ pub enum Op {
     LdrV, StrV, LdpV, StpV,
 
     // Atomics. `rd` is `Rt`, `rm` is `Rt2`, `ra` is `Rs`.
+    Ldar, Stlr,
     Ldxr, Stxr, Ldxp, Stxp,
     Cas, Casp,
     Swp, Ldadd, Ldclr, Ldeor, Ldset, Ldsmax, Ldsmin, Ldumax, Ldumin,

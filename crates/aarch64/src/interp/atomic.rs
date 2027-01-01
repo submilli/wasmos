@@ -21,6 +21,20 @@ fn fault(refused: crate::bus::BusFault) -> Event {
     Event::Fault(Fault::Store { addr: refused.addr })
 }
 
+fn load_acquire<B: Bus + ?Sized>(bus: &mut B, addr: u64, size: usize) -> Result<u64, Event> {
+    let mut bytes = [0_u8; 8];
+    let buf = bytes.get_mut(..size).ok_or(Event::Fault(Fault::Illegal))?;
+    bus.load_acquire(addr, buf)
+        .map_err(|refused| Event::Fault(Fault::Load { addr: refused.addr }))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn store_release<B: Bus + ?Sized>(bus: &mut B, addr: u64, value: u64, size: usize) -> Result<(), Event> {
+    let bytes = value.to_le_bytes();
+    let buf = bytes.get(..size).ok_or(Event::Fault(Fault::Illegal))?;
+    bus.store_release(addr, buf).map_err(fault)
+}
+
 /// Atomically replaces the `bytes` bytes at `addr` with `new` if they are `expected`.
 /// Returns what was there.
 fn exchange<B: Bus + ?Sized>(bus: &mut B, addr: u64, expected: u64, new: u64, bytes: usize) -> Result<u64, Event> {
@@ -70,8 +84,15 @@ pub(super) fn execute<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, inst: &Inst) 
     }
     let second = addr.wrapping_add(bytes as u64);
     match inst.op {
+        Op::Ldar => {
+            let value = load_acquire(bus, addr, bytes)?;
+            cpu.set_x(inst.rd, value);
+        }
+        Op::Stlr => {
+            store_release(bus, addr, cpu.x(inst.rd), bytes)?;
+        }
         Op::Ldxr => {
-            let value = load(bus, addr, bytes)? as u64;
+            let value = load_acquire(bus, addr, bytes)?;
             cpu.reserve(Reservation { addr, size: inst.size, pair: false, value: [value, 0] });
             cpu.set_x(inst.rd, value);
         }

@@ -21,6 +21,29 @@ pub trait Bus {
     /// Writes `bytes`. Needs write permission.
     fn store(&mut self, addr: u64, bytes: &[u8]) -> Result<(), BusFault>;
 
+    /// Ordered atomic load (`ldar`, `ldlar`, `ldapr`). `buf` is 1, 2, 4 or 8 bytes long and
+    /// `addr` is a multiple of that length. Needs read permission.
+    fn load_acquire(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
+        self.load(addr, buf)?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Ordered atomic store (`stlr`, `stllr`). `bytes` is 1, 2, 4 or 8 bytes long and `addr`
+    /// is a multiple of that length. Needs write permission.
+    fn store_release(&mut self, addr: u64, bytes: &[u8]) -> Result<(), BusFault> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        self.store(addr, bytes)?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Orders memory accesses before this point ahead of memory accesses after it across
+    /// threads and shared mappings (`dmb`, `dsb`).
+    fn fence(&mut self) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// One atomic step: if the bytes at `addr` equal `old`, replaces them with `new` and returns
     /// `true`; if not, copies what is there into `old`, writes nothing, and returns `false`.
     ///

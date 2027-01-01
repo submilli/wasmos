@@ -79,8 +79,10 @@ fn system(word: u32) -> Inst {
         (0, 0b00) if op1 == 0b011 && crn == 0b0010 && rt == 31 => Inst::new(Op::Nop, word),
         (0, 0b00) if op1 == 0b011 && crn == 0b0011 && rt == 31 => match op2 {
             0b010 => Inst::new(Op::Clrex, word),
-            // `dsb`, `dmb`, `isb`, and `sb`, which has one encoding: one hart executes in order.
-            0b100..=0b110 => Inst::new(Op::Nop, word),
+            0b100 => Inst::new(Op::Dsb, word),
+            0b101 => Inst::new(Op::Dmb, word),
+            // `isb`, and `sb`, which has one encoding: there is no instruction pipeline to flush.
+            0b110 => Inst::new(Op::Nop, word),
             0b111 if crm == 0 => Inst::new(Op::Nop, word),
             _ => ill,
         },

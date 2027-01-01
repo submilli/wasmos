@@ -73,7 +73,7 @@ def pairs(r):
         yield word | r.getrandbits(7) << 15 | target(r) << 10 | r.choice(XREGS) << 5 | target(r)
 
 
-@template(MEM, count=500, ops={"Ldr", "Str"})
+@template(MEM, count=500, ops={"Ldar", "Stlr"})
 def ordered(r):
     """`ldar`, `stlr`, `ldlar`, `stllr` and `ldapr`."""
     while True:

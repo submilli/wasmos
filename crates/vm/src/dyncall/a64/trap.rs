@@ -1,8 +1,8 @@
 //! Faults of AArch64 code delivered to a handler (`docs/abi.md` §12.9).
 //!
-//! A load, store or fetch the process memory refuses, a misaligned exclusive access and an
-//! illegal instruction raise their signal for a handler, as on Linux, if the process has one
-//! that can run. The registers go in a block below the code's `sp`, arm64 Linux's
+//! A load, store or fetch the process memory refuses, a misaligned ordered, exclusive or atomic
+//! access, and an illegal instruction raise their signal for a handler, as on Linux, if the
+//! process has one that can run. The registers go in a block below the code's `sp`, arm64 Linux's
 //! `struct user_pt_regs`, and the kernel names it in the frame's `mcontext_t`. The poll runs
 //! the handler below the block, and the code goes on from the registers the block then holds:
 //! a handler that changed nothing makes the instruction fault again, one that moved `pc` past

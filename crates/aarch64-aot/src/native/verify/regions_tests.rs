@@ -79,14 +79,36 @@ fn emitter_regions_across_forms_pass_verifier() {
     let wide_blob = build(&wide);
     assert_eq!(verify_region(&wide_blob, vm(), Cpu::LAYOUT, HOST), Ok(()));
 
-    // 6. `dc zva` + `mrs tpidr_el0` + `msr tpidr_el0`
+    // 6. `dc zva` + `mrs tpidr_el0` + `msr tpidr_el0` + `dmb`/`dsb` + `ldar`/`stlr`/`ldapr`
     let sys_blob = build(&[
         0xd50b_7420, // dc zva, x0
+        0xd503_3bbf, // dmb ish
+        0xd503_3b9f, // dsb ish
+        0xc89f_fc01, // stlr x1, [x0]
+        0xc8df_fc02, // ldar x2, [x0]
+        0xf8bf_c003, // ldapr x3, [x0]
         0xd53b_d041, // mrs x1, tpidr_el0
         0xd51b_d041, // msr tpidr_el0, x1
         0xd65f_03c0, // ret
     ]);
     assert_eq!(verify_region(&sys_blob, vm(), Cpu::LAYOUT, HOST), Ok(()));
+    assert_eq!(verify_region(&sys_blob, vm(), Cpu::LAYOUT, HOST_NO_LSE), Ok(()));
+
+    // Corrupting a barrier inside a region to `isb`, `sb`, or `wfi` is refused by the region verifier.
+    let dmb_idx = sys_blob
+        .words
+        .iter()
+        .position(|&w| w == 0xd503_3bbf)
+        .unwrap_or_else(|| panic!("expected dmb ish in region"));
+    for forbidden in [0xd503_3fdf_u32, 0xd503_30ff, 0xd503_207f, 0xd503_31ff] {
+        let mut bad = sys_blob.clone();
+        bad.words[dmb_idx] = forbidden;
+        assert_eq!(
+            verify_region(&bad, vm(), Cpu::LAYOUT, HOST).map_err(|r| r.why),
+            Err(Why::Instruction),
+            "{forbidden:#010x}"
+        );
+    }
 }
 
 #[test]

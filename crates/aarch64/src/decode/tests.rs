@@ -92,6 +92,27 @@ fn atomics_and_system_registers_decode() {
     assert_eq!(op(0xd538_1000), Op::Illegal);
     // dc zva, x0
     assert_eq!(op(0xd50b_7420), Op::DcZva);
+    // dmb ish, dsb ish, isb, sb
+    assert_eq!(op(0xd503_3bbf), Op::Dmb);
+    assert_eq!(op(0xd503_3b9f), Op::Dsb);
+    assert_eq!(op(0xd503_3fdf), Op::Nop);
+    assert_eq!(op(0xd503_30ff), Op::Nop);
+    // ldar x0, [x1]; ldlar w2, [sp]; ldapr x3, [x4]; stlr x5, [x6]; stllrb w7, [sp]
+    let ldar = decode_word(0xc8df_fc20);
+    assert_eq!((ldar.op, ldar.rd, ldar.rn, ldar.size, ldar.sf), (Op::Ldar, 0, 1, 3, true));
+    assert_eq!(ldar.uses_defs(), (xbit(1), xbit(0)));
+    let ldlar = decode_word(0x88df_7fe2);
+    assert_eq!((ldlar.op, ldlar.rd, ldlar.rn, ldlar.size, ldlar.sf), (Op::Ldar, 2, SP, 2, false));
+    assert_eq!(ldlar.uses_defs(), (xbit(SP), xbit(2)));
+    let ldapr = decode_word(0xf8bf_c083);
+    assert_eq!((ldapr.op, ldapr.rd, ldapr.rn, ldapr.size, ldapr.sf), (Op::Ldar, 3, 4, 3, true));
+    assert_eq!(ldapr.uses_defs(), (xbit(4), xbit(3)));
+    let stlr = decode_word(0xc89f_fcdf & !0x1f | 5);
+    assert_eq!((stlr.op, stlr.rd, stlr.rn, stlr.size, stlr.sf), (Op::Stlr, 5, 6, 3, true));
+    assert_eq!(stlr.uses_defs(), (xbit(6) | xbit(5), 0));
+    let stllrb = decode_word(0x089f_7fe7);
+    assert_eq!((stllrb.op, stllrb.rd, stllrb.rn, stllrb.size, stllrb.sf), (Op::Stlr, 7, SP, 0, false));
+    assert_eq!(stllrb.uses_defs(), (xbit(SP) | xbit(7), 0));
 }
 
 #[test]

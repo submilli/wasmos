@@ -270,6 +270,10 @@ fn execute<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, pc: u64, inst: &Inst) ->
         Brk => return Err(Event::Brk),
 
         Nop | IcIvau => return Ok(next),
+        Dmb | Dsb => {
+            bus.fence();
+            return Ok(next);
+        }
         Clrex => {
             cpu.drop_reservation();
             return Ok(next);
@@ -304,7 +308,7 @@ fn execute<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, pc: u64, inst: &Inst) ->
             mem::execute(cpu, bus, pc, inst)?;
             return Ok(next);
         }
-        Ldxr | Stxr | Ldxp | Stxp | Cas | Casp
+        Ldar | Stlr | Ldxr | Stxr | Ldxp | Stxp | Cas | Casp
         | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => {
             atomic::execute(cpu, bus, inst)?;
             return Ok(next);

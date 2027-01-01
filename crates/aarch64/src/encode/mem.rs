@@ -81,14 +81,22 @@ pub fn access(inst: &Inst) -> Option<(Inst, After, bool)> {
             let rn = if inst.rn > 30 { 31 } else { inst.rn };
             let build = |offset: i64| single(inst.op, inst.size, inst.sf, inst.rd, rn, offset);
             match inst.mode {
-                // `ldar`, `stlr` and the like have no other form, and their order is kept.
-                Mode::Imm if word >> 24 & 0x3f == 0b00_1000 => (word, After::Nothing, false),
                 Mode::Imm => (build(inst.imm)?, After::Nothing, false),
                 Mode::Pre => (build(inst.imm)?, After::Add(inst.imm), false),
                 Mode::Post => (build(0)?, After::Add(inst.imm), false),
                 Mode::Extended | Mode::Literal => (build(0)?, After::Nothing, true),
                 Mode::Shifted => return None,
             }
+        }
+        // `ldar`, `ldlar`, `ldapr` become base ARMv8.0 `ldar`; `stlr`, `stllr` become `stlr`.
+        Op::Ldar | Op::Stlr => {
+            let rn = if inst.rn > 30 { 31 } else { inst.rn };
+            let op_bits = if inst.op == Op::Ldar { 0x08df_fc00 } else { 0x089f_fc00 };
+            let plain = op_bits
+                | u32::from(inst.size) << 30
+                | u32::from(rn & 31) << 5
+                | u32::from(inst.rd & 31);
+            (plain, After::Nothing, false)
         }
         Op::Ldp | Op::Ldpsw | Op::Stp | Op::LdpV | Op::StpV => {
             // Bits 24..23: the signed-offset form.
@@ -153,7 +161,7 @@ pub fn shifted(plain: &Inst, by: i64) -> Option<Inst> {
     let expected = |word: u32| Inst { imm: offset, word, ..*plain };
     let rn = if plain.rn > 30 { 31 } else { plain.rn };
     match plain.op {
-        Op::Ldr | Op::Ldrs | Op::Str | Op::LdrV | Op::StrV if plain.word >> 24 & 0x3f != 0b00_1000 => {
+        Op::Ldr | Op::Ldrs | Op::Str | Op::LdrV | Op::StrV => {
             let word = single(plain.op, plain.size, plain.sf, plain.rd, rn, offset)?;
             (decode_word(word) == expected(word)).then_some(expected(word))
         }

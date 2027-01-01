@@ -324,7 +324,7 @@ async fn handle_post_step(
         Ok(FiberStep::Suspended) => Ok(PostStep::Keep(proc_vm)),
         Ok(FiberStep::Completed) => finish_single_thread(os, proc_vm, tid, 0).await,
         Err(err) => {
-            let diagnosed_addr = match crate::a64_fault::try_deliver(
+            let (diagnosed_sig, diagnosed_addr) = match crate::a64_fault::try_deliver(
                 os,
                 &mut proc_vm,
                 tid,
@@ -332,7 +332,9 @@ async fn handle_post_step(
                 completed_fiber.take().map(ChargedFiber::into_guard),
             )? {
                 crate::a64_fault::FaultOutcome::Delivered => return Ok(PostStep::Keep(proc_vm)),
-                crate::a64_fault::FaultOutcome::Unhandled { fault_address } => fault_address,
+                crate::a64_fault::FaultOutcome::Unhandled { signal, fault_address } => {
+                    (signal, fault_address)
+                }
             };
             let exe_path = os
                 .lock_kernel()?
@@ -342,10 +344,19 @@ async fn handle_post_step(
                 .unwrap_or_default();
             let modules = os.process_modules(pid);
             let draft = build_crash_report_from_error(pid, tid, exe_path, 0, &err, &modules);
-            let sig = classify_wasm_exec_error(&mut proc_vm.store, err)?;
+            let classified_sig = classify_wasm_exec_error(&mut proc_vm.store, err)?;
+            let sig = diagnosed_sig.unwrap_or(classified_sig);
+            let reason = if diagnosed_sig == Some(wasmos_kernel::signal::SIGBUS)
+                && classified_sig != wasmos_kernel::signal::SIGBUS
+            {
+                wasmos_kernel::crash::CrashReason::HeapMisaligned
+            } else {
+                draft.reason
+            };
             let report = CrashReport {
                 signal: sig,
                 signal_name: signal_name(sig),
+                reason,
                 fault_address: diagnosed_addr.or(draft.fault_address),
                 ..draft
             };

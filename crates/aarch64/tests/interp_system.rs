@@ -176,3 +176,63 @@ fn authenticated_returns_and_branches_are_the_plain_ones() {
     assert_eq!(m.run(1), Event::Budget);
     assert_eq!(m.cpu.pc(), at(2));
 }
+
+#[test]
+fn barriers_and_ordered_accesses_go_through_the_bus() {
+    use wasmos_aarch64::{run, Bus, BusFault, Cpu};
+
+    #[derive(Default)]
+    struct TraceBus {
+        code: Vec<u8>,
+        word: [u8; 8],
+        fences: usize,
+        acquires: usize,
+        releases: usize,
+    }
+
+    impl Bus for TraceBus {
+        fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
+            let off = usize::try_from(addr).unwrap();
+            buf.copy_from_slice(&self.code[off..off + buf.len()]);
+            Ok(())
+        }
+        fn load(&mut self, _: u64, buf: &mut [u8]) -> Result<(), BusFault> {
+            buf.copy_from_slice(&self.word[..buf.len()]);
+            Ok(())
+        }
+        fn store(&mut self, _: u64, bytes: &[u8]) -> Result<(), BusFault> {
+            self.word[..bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+        fn load_acquire(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
+            self.acquires += 1;
+            self.load(addr, buf)
+        }
+        fn store_release(&mut self, addr: u64, bytes: &[u8]) -> Result<(), BusFault> {
+            self.releases += 1;
+            self.store(addr, bytes)
+        }
+        fn fence(&mut self) {
+            self.fences += 1;
+        }
+        fn compare_exchange(&mut self, _: u64, _: &mut [u8], _: &[u8]) -> Result<bool, BusFault> {
+            Ok(true)
+        }
+        fn time(&mut self) -> u64 {
+            0
+        }
+    }
+
+    // dmb ish; dsb ishst; isb; sb; stlr x0, [x1]; ldar x2, [x1]; ldapr x3, [x1]
+    let words = [0xd503_3bbf_u32, 0xd503_3a9f, 0xd503_3fdf, 0xd503_30ff, 0xc89f_fc20, 0xc8df_fc22, 0xf8bf_c023];
+    let mut bus = TraceBus {
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        ..TraceBus::default()
+    };
+    let mut cpu = Cpu::new(0);
+    cpu.set_x(0, 0x0123_4567_89ab_cdef);
+    cpu.set_x(1, 0x1000);
+    assert_eq!(run(&mut cpu, &mut bus, words.len() as u64), Event::Budget);
+    assert_eq!((bus.fences, bus.releases, bus.acquires), (2, 1, 2));
+    assert_eq!((cpu.x(2), cpu.x(3)), (0x0123_4567_89ab_cdef, 0x0123_4567_89ab_cdef));
+}

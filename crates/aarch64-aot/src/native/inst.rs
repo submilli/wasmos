@@ -39,7 +39,7 @@ impl Emit<'_> {
             Fadd | Fsub | Fmul | Fdiv | Fnmul | Fmax | Fmin | Fmaxnm | Fminnm => self.copy(inst),
             Fmadd | Fmsub | Fnmadd | Fnmsub | Fcmp | Fccmp | Fcsel | FmovImm => self.copy(inst),
             Scvtf | Ucvtf | Fcvts | Fcvtu | FmovToInt | FmovFromInt => self.copy(inst),
-            SimdV | SimdFromX | SimdToX | Clrex => self.copy(inst),
+            SimdV | SimdFromX | SimdToX | Clrex | Dmb | Dsb => self.copy(inst),
             // An address of the program, which is a constant in an executable.
             Adr => self.constant(inst.rd, pc.wrapping_add(inst.imm as u64)),
             Adrp => self.constant(inst.rd, (pc & !0xfff).wrapping_add(inst.imm as u64)),
@@ -55,7 +55,7 @@ impl Emit<'_> {
                 self.held = None;
                 self.zero_block(pc, inst)
             }
-            Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV => self.access(pc, inst),
+            Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV | Ldar | Stlr => self.access(pc, inst),
             Ldxr | Stxr | Ldxp | Stxp => self.exclusive(pc, inst),
             Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => {
                 if self.host.lse {

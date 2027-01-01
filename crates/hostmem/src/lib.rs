@@ -76,6 +76,7 @@ mod reservation;
 mod shared;
 #[allow(unsafe_code)]
 mod sys;
+mod table;
 
 pub use access::{
     Access, PERM_COMMITTED, PERM_EXEC, PERM_FILE, PERM_READ, PERM_SHARED, PERM_WRITE, PageState,

@@ -362,6 +362,7 @@ impl RegionChecker<'_> {
             }
             Op::Ldr | Op::Ldrs | Op::Str | Op::LdrV | Op::StrV => self.single_mem(at, inst, state),
             Op::Stp | Op::Ldp | Op::Ldpsw | Op::StpV | Op::LdpV => self.pair_mem(at, inst, state),
+            Op::Ldar | Op::Stlr => self.guest_mem(at, inst, state),
             Op::Cas | Op::Casp | Op::Swp | Op::Ldadd | Op::Ldclr | Op::Ldeor | Op::Ldset | Op::Ldsmax | Op::Ldsmin
             | Op::Ldumax | Op::Ldumin => {
                 if !self.host.lse {

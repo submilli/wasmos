@@ -327,5 +327,38 @@ fn indexed_single_accesses_round_trip() {
     }
     assert_eq!(indexed(Op::Ldp, 3, true, 1, 23, 26), None);
     assert_eq!(indexed(Op::Ldrs, 2, false, 1, 23, 26), None);
+    assert_eq!(indexed(Op::Ldar, 3, true, 1, 23, 26), None);
+    assert_eq!(indexed(Op::Stlr, 3, true, 1, 23, 26), None);
 }
+
+#[test]
+fn ordered_loads_and_stores_normalize_to_base_armv8_and_rename() {
+    // ldar x2, [x3]; ldlar w4, [sp]; ldapr x5, [x6]; ldaprb w7, [x8]; stlr x9, [x10]; stllrh w11, [sp]
+    let cases = [
+        (0xc8df_fc62_u32, Op::Ldar, 2, 3, 3, true),
+        (0x88df_7fe4, Op::Ldar, 4, SP, 2, false),
+        (0xf8bf_c0c5, Op::Ldar, 5, 6, 3, true),
+        (0x38bf_c107, Op::Ldar, 7, 8, 0, false),
+        (0xc89f_fd49, Op::Stlr, 9, 10, 3, true),
+        (0x489f_7feb, Op::Stlr, 11, SP, 1, false),
+    ];
+    for (word, op, rd, rn, size, sf) in cases {
+        let inst = dec(word);
+        assert_eq!((inst.op, inst.rd, inst.rn, inst.size, inst.sf), (op, rd, rn, size, sf), "{word:#010x}");
+        let got = access(&inst);
+        assert!(got.is_some(), "access({word:#010x})");
+        let Some((plain, after, computed)) = got else { continue };
+        assert_eq!((after, computed), (super::After::Nothing, false));
+        // `access` always produces the base ARMv8.0 `0x08..` encoding so `ldapr`/`ldlar`/`stllr`
+        // run as own code even on ARMv8.0 hosts without `FEAT_LRCPC` or `FEAT_LOR`.
+        assert_eq!(plain.word >> 24 & 0x3f, 0b00_1000, "{word:#010x} -> {:#010x}", plain.word);
+        assert_eq!(shifted(&plain, 8), None);
+        let renamed = rewrite(&plain, &|field, reg| if field == Field::Rn { 26 } else { reg });
+        assert!(renamed.is_some(), "rewrite({word:#010x})");
+        let Some(renamed) = renamed else { continue };
+        let r = dec(renamed);
+        assert_eq!((r.op, r.rd, r.rn, r.size, r.sf), (op, rd, 26, size, sf));
+    }
+}
+
 

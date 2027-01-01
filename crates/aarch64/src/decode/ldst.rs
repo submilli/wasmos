@@ -54,8 +54,8 @@ fn exclusive(word: u32) -> Inst {
             let op = if load { Op::Ldxp } else { Op::Stxp };
             Inst { op, rm: rt2, ra: if load { ZR } else { rs }, ..base }
         }
-        // `stlr`, `stllr`, `ldar`, `ldlar`: a store or a load in order, which every one is.
-        (1, 0) => Inst { op: if load { Op::Ldr } else { Op::Str }, ..base },
+        // `stlr`, `stllr`, `ldar`, `ldlar`.
+        (1, 0) => Inst { op: if load { Op::Ldar } else { Op::Stlr }, ..base },
         (1, 1) if rt2 == 31 => Inst { op: Op::Cas, ra: rs, ..base },
         _ => ill,
     }
@@ -178,8 +178,8 @@ fn atomic(word: u32) -> Inst {
         (0, 6) => Op::Ldumax,
         (0, _) => Op::Ldumin,
         (_, 0) => Op::Swp,
-        // `ldapr`: a load in order.
-        (_, 4) if bits(word, 22, 2) == 0b10 && rs == ZR => return Inst { op: Op::Ldr, ra: ZR, ..base },
+        // `ldapr`.
+        (_, 4) if bits(word, 22, 2) == 0b10 && rs == ZR => return Inst { op: Op::Ldar, ra: ZR, ..base },
         _ => return Inst::illegal(word),
     };
     Inst { op, ..base }

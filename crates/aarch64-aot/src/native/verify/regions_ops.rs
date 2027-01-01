@@ -439,10 +439,10 @@ impl RegionChecker<'_> {
             Fadd | Fsub | Fmul | Fdiv | Fnmul | Fmax | Fmin | Fmaxnm | Fminnm => true,
             Fmadd | Fmsub | Fnmadd | Fnmsub | Fcmp | Fccmp | Fcsel | FmovImm => true,
             Scvtf | Ucvtf | Fcvts | Fcvtu | FmovToInt | FmovFromInt => true,
-            SimdV | SimdFromX | SimdToX => true,
+            SimdV | SimdFromX | SimdToX | Dmb | Dsb => true,
             // Everything else is handled above or forbidden in a region.
             Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV => false,
-            Ldxr | Stxr | Ldxp | Stxp | Clrex | Cas | Casp => false,
+            Ldar | Stlr | Ldxr | Stxr | Ldxp | Stxp | Clrex | Cas | Casp => false,
             Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => false,
             SimdLoad | SimdStore => false,
             B | Bl | Bcond | Cbz | Cbnz | Tbz | Tbnz | Br | Blr | Ret => false,

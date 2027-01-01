@@ -119,22 +119,19 @@ impl Backing {
         unsafe { slice::from_raw_parts(first.as_ptr(), self.table_len) }
     }
 
+    #[cfg(test)]
     fn slice(&self, pages: Range<usize>) -> &[AtomicU8] {
-        self.entries().get(pages).unwrap_or(&[])
+        crate::table::slice(self.entries(), pages)
     }
 
     /// The entry of `page`, or `None` when `page` is past the end of the table.
     pub(crate) fn entry(&self, page: usize) -> Option<u8> {
-        self.entries().get(page).map(|e| e.load(Ordering::Relaxed))
+        crate::table::entry(self.entries(), page)
     }
 
     /// Index of the first page in `pages` whose entry satisfies `pred`.
     pub(crate) fn find(&self, pages: Range<usize>, pred: impl Fn(u8) -> bool) -> Option<usize> {
-        let start = pages.start;
-        self.slice(pages)
-            .iter()
-            .position(|e| pred(e.load(Ordering::Relaxed)))
-            .map(|i| start.saturating_add(i))
+        crate::table::find(self.entries(), pages, pred)
     }
 
     /// Calls `f(start_page, end_page, state)` for each maximal contiguous run of pages in `pages`
@@ -142,40 +139,15 @@ impl Backing {
     pub(crate) fn for_each_run<E>(
         &self,
         pages: Range<usize>,
-        mut f: impl FnMut(usize, usize, crate::access::PageState) -> Result<(), E>,
+        f: impl FnMut(usize, usize, crate::access::PageState) -> Result<(), E>,
     ) -> Result<(), E> {
-        let base = pages.start;
-        let slice = self.slice(pages);
-        let mut run_start = 0_usize;
-        let mut run_state: Option<crate::access::PageState> = None;
-        for (idx, cell) in slice.iter().enumerate() {
-            let state = crate::access::PageState::from_entry(cell.load(Ordering::Relaxed));
-            match run_state {
-                Some(prev) if prev == state => {}
-                Some(prev) => {
-                    f(base.saturating_add(run_start), base.saturating_add(idx), prev)?;
-                    run_start = idx;
-                    run_state = Some(state);
-                }
-                None => run_state = Some(state),
-            }
-        }
-        if let Some(state) = run_state {
-            f(base.saturating_add(run_start), base.saturating_add(slice.len()), state)?;
-        }
-        Ok(())
+        crate::table::for_each_run(self.entries(), pages, f)
     }
 
     /// Replaces the entry of every page in `pages` with `f(entry)`. Callers hold the
     /// reservation's writer lock, so the load and store do not race another writer.
     pub(crate) fn update(&self, pages: Range<usize>, f: impl Fn(u8) -> u8) {
-        for e in self.slice(pages) {
-            let old = e.load(Ordering::Relaxed);
-            let new = f(old);
-            if new != old {
-                e.store(new, Ordering::Relaxed);
-            }
-        }
+        crate::table::update(self.entries(), pages, f);
     }
 
     /// Counts entries matching `bit_a` and `bit_b` while clearing `clear_mask` in a single pass.
@@ -187,22 +159,7 @@ impl Backing {
         bit_b: u8,
         clear_mask: u8,
     ) -> (usize, usize) {
-        let mut count_a = 0_usize;
-        let mut count_b = 0_usize;
-        for e in self.slice(pages) {
-            let old = e.load(Ordering::Relaxed);
-            if old & bit_a != 0 {
-                count_a = count_a.saturating_add(1);
-            }
-            if old & bit_b != 0 {
-                count_b = count_b.saturating_add(1);
-            }
-            let new = old & !clear_mask;
-            if new != old {
-                e.store(new, Ordering::Relaxed);
-            }
-        }
-        (count_a, count_b)
+        crate::table::count_and_clear(self.entries(), pages, bit_a, bit_b, clear_mask)
     }
 
     /// Has faults on this mapping's pages of host files repaired (`sys::fault`); the pages the
@@ -433,6 +390,22 @@ impl Backing {
         Ok(true)
     }
 
+    fn cell_u8(&self, offset: usize) -> io::Result<&AtomicU8> {
+        let ptr = self.checked_aligned_ptr(offset, 1, 1)?;
+        // SAFETY: `checked_aligned_ptr` proved `[ptr, ptr + 1)` lies above `table_bytes` inside
+        // `self.mapping` (disjoint from the permission table); `&self` keeps the mapping alive
+        // for the returned lifetime.
+        Ok(unsafe { AtomicU8::from_ptr(ptr.as_ptr()) })
+    }
+
+    fn cell_u16(&self, offset: usize) -> io::Result<&AtomicU16> {
+        let ptr = self.checked_aligned_ptr(offset, 2, ALIGN_U16)?;
+        // SAFETY: `checked_aligned_ptr` proved `[ptr, ptr + 2)` lies above `table_bytes` inside
+        // `self.mapping` (disjoint from the permission table) and is aligned to `ALIGN_U16`;
+        // `&self` keeps the mapping alive for the returned lifetime.
+        Ok(unsafe { AtomicU16::from_ptr(ptr.as_ptr().cast::<u16>()) })
+    }
+
     fn cell_u32(&self, offset: usize) -> io::Result<&AtomicU32> {
         let ptr = self.checked_aligned_ptr(offset, 4, ALIGN_U32)?;
         // SAFETY: `checked_aligned_ptr` proved `[ptr, ptr + 4)` lies above `table_bytes` inside
@@ -447,6 +420,28 @@ impl Backing {
         // `self.mapping` (disjoint from the permission table) and is aligned to `ALIGN_U64`;
         // `&self` keeps the mapping alive for the returned lifetime.
         Ok(unsafe { AtomicU64::from_ptr(ptr.as_ptr().cast::<u64>()) })
+    }
+
+    /// Sequentially consistent 8-bit atomic load at `offset`.
+    pub(crate) fn atomic_load_u8(&self, offset: usize) -> io::Result<u8> {
+        Ok(self.cell_u8(offset)?.load(Ordering::SeqCst))
+    }
+
+    /// Sequentially consistent 8-bit atomic store at `offset`.
+    pub(crate) fn atomic_store_u8(&self, offset: usize, val: u8) -> io::Result<()> {
+        self.cell_u8(offset)?.store(val, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Sequentially consistent 16-bit little-endian atomic load at `offset`.
+    pub(crate) fn atomic_load_u16(&self, offset: usize) -> io::Result<u16> {
+        Ok(u16::from_le(self.cell_u16(offset)?.load(Ordering::SeqCst)))
+    }
+
+    /// Sequentially consistent 16-bit little-endian atomic store at `offset`.
+    pub(crate) fn atomic_store_u16(&self, offset: usize, val: u16) -> io::Result<()> {
+        self.cell_u16(offset)?.store(val.to_le(), Ordering::SeqCst);
+        Ok(())
     }
 
     /// Sequentially consistent 32-bit little-endian atomic load at `offset`.

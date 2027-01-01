@@ -75,8 +75,9 @@ fn memory_the_code_may_not_use_is_sigsegv_with_the_address() {
     // the first byte of the second.
     let straddle = with_x9(CODE + PAGE_SIZE - 4, &[ldr(0, 9, 0), RET]);
     assert_eq!(dies(guest_calling(&straddle, None), SIGSEGV), Some(CODE + PAGE_SIZE));
-    // A misaligned exclusive load is a bus error, and so is a misaligned instruction.
+    // A misaligned exclusive or acquire/release access is a bus error, and so is a misaligned instruction.
     assert_eq!(dies(guest_calling(&[addi(0, 0, 4), ldxr(9, 0), RET], None), SIGBUS), Some(CODE + 4));
+    assert_eq!(dies(guest_calling(&[addi(0, 0, 4), 0xc8df_fc09, RET], None), SIGBUS), Some(CODE + 4));
     assert_eq!(dies(guest_calling(&[addi(0, 0, 2), br(0)], None), SIGBUS), Some(CODE + 2));
 }
 

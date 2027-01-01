@@ -193,7 +193,23 @@ fn unaligned_peeled_copies_is_zero_and_word_atomics_preserve_exact_bytes() {
         assert_eq!(r.is_zero(0, 4120).ok(), Some(true));
     }
 
-    // 32-bit and 64-bit atomic load / store / cmpxchg agree on little-endian byte order.
+    // 8-bit, 16-bit, 32-bit and 64-bit atomic load / store / cmpxchg agree on little-endian byte order.
+    r.atomic_store_u8(241, 0xA5).unwrap_or_else(|e| panic!("store8: {e}"));
+    assert_eq!(r.atomic_load_u8(241).ok(), Some(0xA5));
+    assert!(matches!(
+        r.atomic_load_u16(243),
+        Err(HostMemError::MisalignedAtomic { offset: 243, align: 2 })
+    ));
+    assert!(matches!(
+        r.atomic_store_u16(245, 0x1234),
+        Err(HostMemError::MisalignedAtomic { offset: 245, align: 2 })
+    ));
+    r.atomic_store_u16(246, 0xBEEF).unwrap_or_else(|e| panic!("store16: {e}"));
+    let mut raw2 = [0_u8; 2];
+    r.read_into(246, &mut raw2).unwrap_or_else(|e| panic!("read2: {e}"));
+    assert_eq!(raw2, [0xEF, 0xBE]);
+    assert_eq!(r.atomic_load_u16(246).ok(), Some(0xBEEF));
+
     let at32 = 256;
     r.atomic_store_u32(at32, 0x1234_5678).unwrap_or_else(|e| panic!("store32: {e}"));
     let mut raw4 = [0_u8; 4];

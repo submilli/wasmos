@@ -6,8 +6,8 @@ use wasmos_aarch64::decode::{xbit, Inst, Mode, Op, Reg};
 use wasmos_aarch64::encode::{self, asm, After, Field};
 
 use super::buffer::Trap;
-use super::memory::Held;
 use super::inst::tested;
+use super::memory::{Held, required_align};
 use super::region::{RegionEmit, RegionStub};
 use super::region_plan::RegionNotBuilt;
 use super::stats::Skip;
@@ -17,14 +17,26 @@ use super::{NULL_PAGE, NULL_PAGES};
 const MAX_PROBE_OFFSET: i64 = 1024;
 
 impl RegionEmit<'_> {
-    fn host_address(&mut self, pc: u64, guest: u8, from: Option<Reg>, align: u64) -> Result<(), RegionNotBuilt> {
+    fn host_address(
+        &mut self,
+        pc: u64,
+        guest: u8,
+        from: Option<Reg>,
+        align: u64,
+        must_align: u64,
+    ) -> Result<(), RegionNotBuilt> {
         let (t0, t1) = (self.plan.t0, self.plan.t1);
         let mem = self.plan.mem.ok_or(RegionNotBuilt::Layout)?;
-        let known = from.is_some_and(|reg| self.checked & tested(xbit(reg)) != 0);
+        let known = must_align <= 1 && from.is_some_and(|reg| self.checked & tested(xbit(reg)) != 0);
         if !known {
             let at = self.code.label();
             self.code.emit(asm::sub_imm(t1, guest, NULL_PAGES, true));
-            self.code.emit(asm::lsr(t1, t1, self.host.address_bits as u8));
+            if must_align > 1 {
+                let bad = (!self.host.space()) | must_align.wrapping_sub(1);
+                self.code.emit(asm::and_imm(t1, t1, bad).ok_or(RegionNotBuilt::Skip(Skip::Rewrite))?);
+            } else {
+                self.code.emit(asm::lsr(t1, t1, self.host.address_bits as u8));
+            }
             self.code.cbz(true, true, t1, at);
             self.stubs.push(RegionStub::Trap { at, pc });
         }
@@ -37,7 +49,7 @@ impl RegionEmit<'_> {
     pub(super) fn emit_zero_block(&mut self, pc: u64, inst: &Inst) -> Result<(), RegionNotBuilt> {
         let t0 = self.plan.t0;
         let rn = self.read_reg(inst.rd, t0)?;
-        self.host_address(pc, rn, Some(inst.rd), ZVA_BYTES)?;
+        self.host_address(pc, rn, Some(inst.rd), ZVA_BYTES, 1)?;
         for offset in (0..ZVA_BYTES as i16).step_by(16) {
             self.code.trap(Trap::Memory);
             self.code.emit(asm::stp(asm::Index::Offset, asm::ZR, asm::ZR, t0, offset));
@@ -49,6 +61,7 @@ impl RegionEmit<'_> {
     pub(super) fn emit_access(&mut self, pc: u64, inst: &Inst) -> Result<(), RegionNotBuilt> {
         let (mut plain, after, _) = encode::access(inst).ok_or(RegionNotBuilt::Skip(Skip::Rewrite))?;
         let (t0, t1) = (self.plan.t0, self.plan.t1);
+        let req_align = required_align(inst.op, inst.size);
         let general = matches!(inst.op, Op::Ldr | Op::Ldrs | Op::Str | Op::Ldp | Op::Ldpsw | Op::Stp);
         if general && after != After::Nothing && (xbit(plain.rd) | xbit(plain.ra)) & xbit(inst.rn) != 0 {
             return Err(RegionNotBuilt::Skip(Skip::Memory));
@@ -59,7 +72,7 @@ impl RegionEmit<'_> {
             Mode::Extended => Some(Held::Indexed { rn: inst.rn, rm: inst.rm, extend: inst.shift, amount: inst.amount }),
             _ => Some(Held::Base(inst.rn)),
         };
-        let held = self.held.filter(|&(h, _)| Some(h) == key);
+        let held = self.held.filter(|&(h, _)| req_align == 1 && Some(h) == key);
         let shifted = held
             .and_then(|(_, moved)| encode::shifted(&plain, moved))
             .filter(|s| probe_bytes.is_none() || s.imm.abs() <= MAX_PROBE_OFFSET);
@@ -84,13 +97,13 @@ impl RegionEmit<'_> {
                 let rn = self.read_reg(inst.rn, t0)?;
                 let rm = self.read_reg(inst.rm, t1)?;
                 self.code.emit(asm::add_ext(t0, rn, rm, inst.shift & 7, inst.amount));
-                self.host_address(pc, t0, None, 1)?;
+                self.host_address(pc, t0, None, 1, 1)?;
                 self.held = key.map(|k| (k, 0));
             }
             (None, _) => {
                 self.held = None;
                 let rn = self.read_reg(inst.rn, t0)?;
-                self.host_address(pc, rn, Some(inst.rn), 1)?;
+                self.host_address(pc, rn, Some(inst.rn), 1, req_align)?;
                 self.held = key.map(|k| (k, 0));
             }
         }

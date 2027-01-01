@@ -32,6 +32,7 @@ pub(crate) mod events;
 pub(crate) mod fast_clock;
 pub mod fault;
 pub(crate) mod guest_mem;
+mod guest_mem_pages;
 pub mod host;
 mod host_caps;
 pub mod host_fs;

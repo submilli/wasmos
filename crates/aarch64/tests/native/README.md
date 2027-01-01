@@ -207,11 +207,9 @@ The decoder differs from this machine on purpose in a few places, and the harnes
 
 - Pointer authentication decodes to `Nop` and plain branches; hardware signs pointers. No
   such word is run, nor `wfe` or `wfi`, which wait.
-- `ldar`, `stlr`, `ldlar`, `stllr` and `ldapr` decode to plain loads and stores, which may
-  be at any alignment. Hardware faults on one that is not aligned (this machine: on one
-  that crosses sixteen bytes), so they are placed aligned.
-- The LSE atomics and the exclusives are placed aligned too: the executor faults on any
-  that is not (`Fault::Misaligned`), this machine only when sixteen bytes are crossed.
+- The ordered loads and stores (`ldar`, `stlr`, `ldlar`, `stllr`, `ldapr`), the LSE
+  atomics and the exclusives are placed aligned: the executor faults on any that is not
+  (`Fault::Misaligned`), whereas this machine faults only when sixteen bytes are crossed.
 - An exclusive store is only run directly after its exclusive load at the same address, or
   with no load at all; what a store to another address does is the implementation's.
 - Encodings the architecture calls unpredictable (`harness.unpredictable`: writeback into

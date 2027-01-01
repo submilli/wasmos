@@ -187,11 +187,44 @@ fn exclusive_and_atomic_accesses_must_be_aligned() {
         assert_eq!((m.ram.peek_u64(DATA), m.ram.peek_u64(DATA + 8)), (OLD, 0x8888));
     }
 
-    // A byte is aligned anywhere: ldxrb w0, [x1]
-    let mut m = machine(&[0x085f_7c20]);
-    m.set_x(1, DATA + 3);
-    assert_eq!(m.run(1), Event::Budget);
-    assert_eq!(m.x(0), (OLD >> 24) & 0xff);
+    // A byte is aligned anywhere: ldxrb w0, [x1]; ldarb w0, [x1]; stlrb w3, [x1]
+    for word in [0x085f_7c20_u32, 0x08df_fc20, 0x38bf_c020] {
+        let mut m = machine(&[word]);
+        m.set_x(1, DATA + 3);
+        assert_eq!(m.run(1), Event::Budget, "{word:#010x}");
+        assert_eq!(m.x(0), (OLD >> 24) & 0xff, "{word:#010x}");
+    }
+
+    // Acquire loads (`ldar`, `ldlar`, `ldapr`) and release stores (`stlr`, `stllr`) also fault
+    // when misaligned to their access size (`SIGBUS`).
+    let ldar_x = 0xc8df_fc20_u32; // ldar x0, [x1]
+    let ldar_w = 0x88df_fc20; // ldar w0, [x1]
+    let ldarh = 0x48df_fc20; // ldarh w0, [x1]
+    let ldapr_x = 0xf8bf_c020; // ldapr x0, [x1]
+    let ldapr_w = 0xb8bf_c020; // ldapr w0, [x1]
+    let ldaprh = 0x78bf_c020; // ldaprh w0, [x1]
+    let stlr_x = 0xc89f_fc23; // stlr x3, [x1]
+    let stlr_w = 0x889f_fc23; // stlr w3, [x1]
+    let stlrh = 0x489f_fc23; // stlrh w3, [x1]
+    for (word, offset) in [
+        (ldar_x, 4),
+        (ldar_x, 1),
+        (ldar_w, 2),
+        (ldarh, 1),
+        (ldapr_x, 4),
+        (ldapr_w, 2),
+        (ldaprh, 1),
+        (stlr_x, 4),
+        (stlr_w, 2),
+        (stlrh, 1),
+    ] {
+        let mut m = machine(&[word]);
+        m.set_x(1, DATA + offset);
+        let before = m.cpu.clone();
+        assert_eq!(m.run(1), Event::Fault(Fault::Misaligned { addr: DATA + offset }), "{word:#010x} at +{offset}");
+        assert_eq!(m.cpu, before, "{word:#010x} changed a register");
+        assert_eq!(m.ram.peek_u64(DATA), OLD, "{word:#010x} changed memory");
+    }
 }
 
 #[test]

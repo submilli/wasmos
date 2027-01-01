@@ -15,10 +15,10 @@ impl Verifier<'_> {
     pub(super) fn accesses(&self, inst: &Inst) -> bool {
         use Op::*;
         let pairs = matches!(inst.op, Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV);
-        let exclusive = matches!(inst.op, Ldxr | Stxr | Ldxp | Stxp);
+        let ordered = matches!(inst.op, Ldar | Stlr | Ldxr | Stxr | Ldxp | Stxp);
         let lse = matches!(inst.op, Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset)
             || matches!(inst.op, Ldsmax | Ldsmin | Ldumax | Ldumin);
-        pairs || exclusive || (self.host.lse && lse) || matches!(inst.op, SimdLoad | SimdStore)
+        pairs || ordered || (self.host.lse && lse) || matches!(inst.op, SimdLoad | SimdStore)
     }
 
     /// What is known of the code's two registers after `inst` wrote what it writes.
@@ -50,7 +50,7 @@ impl Verifier<'_> {
             Fadd | Fsub | Fmul | Fdiv | Fnmul | Fmax | Fmin | Fmaxnm | Fminnm => true,
             Fmadd | Fmsub | Fnmadd | Fnmsub | Fcmp | Fccmp | Fcsel | FmovImm => true,
             Scvtf | Ucvtf | Fcvts | Fcvtu | FmovToInt | FmovFromInt => true,
-            SimdV | SimdFromX | SimdToX | Clrex => true,
+            SimdV | SimdFromX | SimdToX | Clrex | Dmb | Dsb => true,
             // An address of this code, for the code's own use.
             Adr | Adrp => inst.rd == t0 || inst.rd == t1,
             // The flags are the guest's; every other system register is the host's.
@@ -58,7 +58,7 @@ impl Verifier<'_> {
             // Everything that reaches memory or branches was tried before this, and the
             // rest asks something of the host.
             Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV => false,
-            Ldxr | Stxr | Ldxp | Stxp | Cas | Casp => false,
+            Ldar | Stlr | Ldxr | Stxr | Ldxp | Stxp | Cas | Casp => false,
             Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin => false,
             SimdLoad | SimdStore => false,
             B | Bl | Bcond | Cbz | Cbnz | Tbz | Tbnz | Br | Blr | Ret => false,

@@ -162,7 +162,7 @@ def multiply_high(r):
         yield 0x9B407C00 | bit(r, 23) | x(r) << 16 | x(r) << 5 | x(r)
 
 
-@template(SUITE, count=256, ops={"Nop", "Clrex"})
+@template(SUITE, count=256, ops={"Nop", "Clrex", "Dmb", "Dsb"})
 def hints_and_barriers(r):
     """Every hint and every word of the barrier space: `nop`, `yield`, `bti`, `clrex`, `dsb`,
     `dmb`, `isb`, `sb` and the unallocated ones, which the decoder is to reject where the

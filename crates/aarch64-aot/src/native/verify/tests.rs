@@ -213,9 +213,21 @@ fn the_host_stack_goes_back_only_to_where_the_code_was_entered() {
 #[test]
 fn only_the_listed_instructions() {
     let ends = |word: u32| why(&[word, asm::RET], &[]);
-    // svc, brk, a hint, msr tpidr_el0, mrs fpcr, dc zva.
-    for word in [0xd400_0001, 0xd420_0000, 0xd503_201f, 0xd51b_d040, 0xd53b_4400, 0xd50b_7421_u32] {
+    // svc, brk, hints (nop, wfe, wfi), isb, sb, unallocated CRn=3 barriers, msr tpidr_el0, mrs fpcr, dc zva, dc cvau, ic ivau.
+    for word in [
+        0xd400_0001, 0xd420_0000, 0xd503_201f, 0xd503_205f, 0xd503_207f, 0xd503_3fdf, 0xd503_30ff,
+        0xd503_31ff, 0xd503_3f7f, 0xd51b_d040, 0xd53b_4400, 0xd50b_7421_u32, 0xd50b_7b21, 0xd50b_7521,
+    ] {
         assert_eq!(ends(word), Some(Why::Instruction), "{word:#x}");
+    }
+    // Data barriers (`dmb`, `dsb`) are accepted; ordered loads/stores (`ldar`, `stlr`) require a verified `MemAddr` + `Trap::Memory`.
+    for barrier in [0xd503_3bbf_u32, 0xd503_3abf, 0xd503_39bf, 0xd503_3b9f, 0xd503_3f9f] {
+        assert_eq!(ends(barrier), None, "{barrier:#010x}");
+    }
+    for ordered in [0xc8df_fc02 | u32::from(T0) << 5, 0xc89f_fc02 | u32::from(T0) << 5] {
+        assert_eq!(why(&[and(T0, 1, SPACE), asm::add_reg(T0, MEM, T0), ordered, asm::RET], &[(2, Trap::Memory)]), None);
+        assert_eq!(why(&[and(T0, 1, SPACE), asm::add_reg(T0, MEM, T0), ordered, asm::RET], &[]), Some(Why::TrapSite));
+        assert_eq!(why(&[ordered, asm::RET], &[(0, Trap::Memory)]), Some(Why::Access));
     }
     assert_eq!(ends(asm::UDF), Some(Why::Instruction));
     assert_eq!(why(&[asm::UDF], &[(0, Trap::Unreachable)]), None);

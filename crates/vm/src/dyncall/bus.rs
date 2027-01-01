@@ -146,6 +146,18 @@ impl Bus for GuestBus<'_> {
         self.mem.write_bytes(addr, bytes).map_err(|_| self.refused_data(addr, bytes.len(), true))
     }
 
+    fn load_acquire(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusFault> {
+        self.mem.atomic_load(addr, buf).map_err(|_| self.refused_data(addr, buf.len(), false))
+    }
+
+    fn store_release(&mut self, addr: u64, bytes: &[u8]) -> Result<(), BusFault> {
+        self.mem.atomic_store(addr, bytes).map_err(|_| self.refused_data(addr, bytes.len(), true))
+    }
+
+    fn fence(&mut self) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn compare_exchange(&mut self, addr: u64, old: &mut [u8], new: &[u8]) -> Result<bool, BusFault> {
         if old.len() != new.len() {
             return Err(BusFault { addr });

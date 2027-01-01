@@ -417,8 +417,9 @@ fn analyse_loop(
 pub(super) fn is_mem_op(op: Op) -> bool {
     matches!(
         op,
-        Op::Ldr | Op::Ldrs | Op::Str | Op::Ldp | Op::Ldpsw | Op::Stp | Op::LdrV | Op::StrV | Op::LdpV | Op::StpV
-            | Op::SimdLoad | Op::SimdStore | Op::Cas | Op::Casp | Op::Swp | Op::Ldadd | Op::Ldclr | Op::Ldeor
-            | Op::Ldset | Op::Ldsmax | Op::Ldsmin | Op::Ldumax | Op::Ldumin
+        Op::Ldr | Op::Ldrs | Op::Str | Op::Ldp | Op::Ldpsw | Op::Stp | Op::LdrV | Op::StrV
+            | Op::LdpV | Op::StpV | Op::Ldar | Op::Stlr | Op::SimdLoad | Op::SimdStore | Op::Cas | Op::Casp
+            | Op::Swp | Op::Ldadd | Op::Ldclr | Op::Ldeor | Op::Ldset | Op::Ldsmax | Op::Ldsmin | Op::Ldumax
+            | Op::Ldumin
     )
 }

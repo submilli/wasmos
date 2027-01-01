@@ -28,9 +28,9 @@ pub fn accesses(inst: &Inst) -> bool {
     use Op::*;
     matches!(
         inst.op,
-        Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV | Ldxr | Stxr | Ldxp | Stxp | Cas | Casp
-            | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin | DcZva | SimdLoad
-            | SimdStore
+        Ldr | Ldrs | Str | Ldp | Ldpsw | Stp | LdrV | StrV | LdpV | StpV | Ldar | Stlr | Ldxr | Stxr | Ldxp
+            | Stxp | Cas | Casp | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin | Ldumax | Ldumin
+            | DcZva | SimdLoad | SimdStore
     )
 }
 

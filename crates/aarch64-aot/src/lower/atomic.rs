@@ -1,4 +1,5 @@
-//! The exclusive loads and stores and the LSE atomics (`docs/abi.md` §18.2).
+//! Ordered loads and stores (`ldar`, `stlr`, `ldapr`), exclusive pairs, and the LSE atomics
+//! (`docs/abi.md` §18.2).
 //!
 //! An exclusive load records the address and the value it read; the exclusive store
 //! succeeds if the address matches and a compare-and-swap against that value does. Unlike a
@@ -70,6 +71,18 @@ impl Lower<'_, '_, '_, '_> {
         let ty = access_type(inst.size);
         let bytes = 1_u8.wrapping_shl(inst.size.into());
         match inst.op {
+            Op::Ldar => {
+                let (addr, flags) = self.atomic_place(inst, bytes)?;
+                let loaded = self.cx.builder.ins().atomic_load(ty, flags, addr);
+                let value = self.widen(loaded);
+                self.set_x(inst.rd, value);
+            }
+            Op::Stlr => {
+                let value = self.x(inst.rd);
+                let value = self.narrow(value, ty);
+                let (addr, flags) = self.atomic_place(inst, bytes)?;
+                self.cx.builder.ins().atomic_store(flags, value, addr);
+            }
             Op::Ldxr => {
                 let guest = self.x(inst.rn);
                 let (addr, flags) = self.atomic_place(inst, bytes)?;

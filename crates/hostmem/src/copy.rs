@@ -61,6 +61,44 @@ impl Reservation {
             .map_err(|_| self.out_of_range(offset, len))
     }
 
+    /// Sequentially consistent 8-bit atomic load at `offset`.
+    pub fn atomic_load_u8(&self, offset: usize) -> Result<u8, HostMemError> {
+        let _data = self.lock_data();
+        self.check_access(offset, 1, Access::Read)?;
+        self.backing()
+            .atomic_load_u8(self.layout().mapping_offset(offset))
+            .map_err(|_| self.out_of_range(offset, 1))
+    }
+
+    /// Sequentially consistent 8-bit atomic store at `offset`.
+    pub fn atomic_store_u8(&self, offset: usize, val: u8) -> Result<(), HostMemError> {
+        let _data = self.lock_data();
+        self.check_access(offset, 1, Access::ReadWrite)?;
+        self.backing()
+            .atomic_store_u8(self.layout().mapping_offset(offset), val)
+            .map_err(|_| self.out_of_range(offset, 1))
+    }
+
+    /// Sequentially consistent 2-byte-aligned 16-bit little-endian atomic load at `offset`.
+    pub fn atomic_load_u16(&self, offset: usize) -> Result<u16, HostMemError> {
+        check_word_align(offset, 2)?;
+        let _data = self.lock_data();
+        self.check_access(offset, 2, Access::Read)?;
+        self.backing()
+            .atomic_load_u16(self.layout().mapping_offset(offset))
+            .map_err(|_| self.out_of_range(offset, 2))
+    }
+
+    /// Sequentially consistent 2-byte-aligned 16-bit little-endian atomic store at `offset`.
+    pub fn atomic_store_u16(&self, offset: usize, val: u16) -> Result<(), HostMemError> {
+        check_word_align(offset, 2)?;
+        let _data = self.lock_data();
+        self.check_access(offset, 2, Access::ReadWrite)?;
+        self.backing()
+            .atomic_store_u16(self.layout().mapping_offset(offset), val)
+            .map_err(|_| self.out_of_range(offset, 2))
+    }
+
     /// Sequentially consistent 4-byte-aligned 32-bit little-endian atomic load at `offset`.
     ///
     /// Fails with [`HostMemError::MisalignedAtomic`] when `offset` is not a multiple of 4, or with

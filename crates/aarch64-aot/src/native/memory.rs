@@ -58,138 +58,23 @@ pub(super) struct HeldState {
     pub offset_only: bool,
 }
 
-/// Intra-block value bounds and `sp`/`adr`-derived address offsets, used to elide redundant
-/// upper-bound tests on stack-relative and jump-table accesses (e.g. Go interface dispatch).
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct RangeState {
-    /// Known inclusive upper bound of general register `0..31` (e.g. `and #small`, `ldrb`, `ldrh`).
-    max: [Option<u64>; 31],
-    /// If `Some(excess)`, register `0..31` is known to lie in `[NULL_PAGE - DRIFT, 2^bits + excess]`,
-    /// where `excess <= 8192` (`<< NULL_PAGE`), so any wrap above `2^bits` lands in `NULL_PAGE`.
-    derived: [Option<u32>; 31],
-}
+pub(super) use super::range::RangeState;
 
-impl RangeState {
-    pub(super) fn seed_derived(&mut self, regs: &[Reg]) {
-        for &r in regs {
-            if let Some(slot) = self.derived.get_mut(usize::from(r)) {
-                *slot = Some(0);
-            }
-        }
-    }
-
-    pub(super) fn update(&mut self, pc: u64, inst: &Inst, defs: RegSet, drift: u32, address_bits: u32) {
-        let new_max = self.compute_max(inst);
-        let new_derived = self.compute_derived(pc, inst, drift, address_bits);
-        for (reg, (max_slot, drv_slot)) in self.max.iter_mut().zip(&mut self.derived).enumerate() {
-            if defs & xbit(reg as Reg) != 0 {
-                *max_slot = None;
-                *drv_slot = None;
-            }
-        }
-        if let Some((rd, val)) = new_max {
-            if let Some(slot) = self.max.get_mut(usize::from(rd)) {
-                *slot = Some(val);
-            }
-        }
-        if let Some((rd, excess)) = new_derived {
-            if let Some(slot) = self.derived.get_mut(usize::from(rd)) {
-                *slot = Some(excess);
-            }
-        }
-    }
-
-    fn compute_max(&self, inst: &Inst) -> Option<(Reg, u64)> {
-        let rd = inst.rd;
-        if rd >= 31 {
-            return None;
-        }
-        match inst.op {
-            Op::And if inst.mode == Mode::Imm => {
-                let mask = if inst.sf { inst.imm as u64 } else { u64::from(inst.imm as u32) };
-                (mask <= 4095).then_some((rd, mask))
-            }
-            Op::Ldr if inst.size == 0 => Some((rd, 255)),
-            Op::Ldr if inst.size == 1 => Some((rd, 65_535)),
-            Op::MovImm if (0..=4095).contains(&inst.imm) => Some((rd, inst.imm as u64)),
-            Op::Orr if inst.mode == Mode::Shifted && inst.rn == ZR && inst.rm == ZR => Some((rd, 0)),
-            _ => None,
-        }
-    }
-
-    fn compute_derived(&self, pc: u64, inst: &Inst, drift: u32, address_bits: u32) -> Option<(Reg, u32)> {
-        let rd = inst.rd;
-        if rd >= 31 {
-            return None;
-        }
-        match inst.op {
-            Op::Add if inst.sf && inst.mode == Mode::Imm && (0..=4095).contains(&inst.imm) => {
-                let imm = inst.imm as u32;
-                let base_excess = if inst.rn == SP {
-                    Some(drift)
-                } else {
-                    self.derived.get(usize::from(inst.rn)).copied().flatten()
-                }?;
-                let total = base_excess.checked_add(imm)?;
-                (total <= 8192).then_some((rd, total))
-            }
-            Op::Add if inst.sf && inst.mode == Mode::Shifted && inst.shift == 0 && inst.rn < 31 && inst.rm < 31 => {
-                let try_pair = |base: Reg, idx: Reg, shift: u8| -> Option<u32> {
-                    let excess = self.derived.get(usize::from(base)).copied().flatten()?;
-                    let max_idx = self.max.get(usize::from(idx)).copied().flatten()?;
-                    let extra = max_idx.checked_shl(u32::from(shift))?;
-                    let total = excess.checked_add(u32::try_from(extra).ok()?)?;
-                    (total <= 8192).then_some(total)
-                };
-                let total = try_pair(inst.rn, inst.rm, inst.amount)
-                    .or_else(|| (inst.amount == 0).then(|| try_pair(inst.rm, inst.rn, 0)).flatten())?;
-                Some((rd, total))
-            }
-            Op::Adr | Op::Adrp => {
-                let base = if inst.op == Op::Adrp { pc & !0xfff } else { pc };
-                let target = base.wrapping_add(inst.imm as u64);
-                let space = 1_u64.checked_shl(address_bits)?;
-                (target >= NULL_PAGE && target.checked_add(NULL_PAGE).is_some_and(|end| end <= space))
-                    .then_some((rd, 0))
-            }
-            _ => None,
-        }
-    }
-
-    fn base_known(&self, rn: Reg, offset: i64) -> bool {
-        let Some(excess) = self.derived.get(usize::from(rn)).copied().flatten() else {
-            return false;
-        };
-        if offset < 0 {
-            // `derived` starts at `>= NULL_PAGE - DRIFT` (61,441), so small negative offsets stay >= 0.
-            offset >= -4096 && i64::from(excess) < NULL_PAGE as i64
-        } else {
-            (u64::from(excess)).checked_add(offset as u64).is_some_and(|sum| sum < NULL_PAGE)
-        }
-    }
-
-    fn indexed_known(&self, rn: Reg, rm: Reg, shift: u8, amount: u8) -> bool {
-        if !matches!(shift & 7, 2 | 3) {
-            return false;
-        }
-        let Some(excess) = self.derived.get(usize::from(rn)).copied().flatten() else {
-            return false;
-        };
-        let Some(max_rm) = self.max.get(usize::from(rm)).copied().flatten() else {
-            return false;
-        };
-        max_rm
-            .checked_shl(u32::from(amount))
-            .and_then(|extra| extra.checked_add(u64::from(excess)))
-            .is_some_and(|sum| sum < NULL_PAGE)
+/// Natural alignment in bytes required by an ordered, exclusive, or atomic memory instruction
+/// (`docs/abi.md` §18.2), or `1` when any alignment is allowed.
+pub(super) const fn required_align(op: Op, size: u8) -> u64 {
+    use Op::*;
+    match op {
+        Ldar | Stlr | Ldxr | Stxr | Cas | Swp | Ldadd | Ldclr | Ldeor | Ldset | Ldsmax | Ldsmin
+        | Ldumax | Ldumin => 1_u64.wrapping_shl(size as u32),
+        Ldxp | Stxp | Casp => 2_u64.wrapping_shl(size as u32),
+        _ => 1,
     }
 }
 
 /// Whether `plain` can be emitted directly as a register-offset access `[mem, t0]` (`uxtx #0`).
 fn can_index(plain: &Inst) -> bool {
-    plain.imm == 0
-        && matches!(plain.op, Op::Ldr | Op::Ldrs | Op::Str | Op::LdrV | Op::StrV)
-        && plain.word >> 24 & 0x3f != 0b00_1000
+    plain.imm == 0 && matches!(plain.op, Op::Ldr | Op::Ldrs | Op::Str | Op::LdrV | Op::StrV)
 }
 
 impl Emit<'_> {
@@ -239,10 +124,17 @@ impl Emit<'_> {
     }
 
     /// Cuts the guest address in host register `guest` to `[0, 2^address_bits)` in `t0`.
-    /// When `!known`, tests `guest >> address_bits != 0` and branches to a one-word null-page trap.
-    fn offset_in_t0(&mut self, guest: u8, known: bool, align: u64) -> Result<(), Skip> {
+    /// When `must_align > 1` or `!known`, tests upper bounds and required alignment and branches
+    /// to a one-word null-page trap (`SIGBUS` / `SIGSEGV` diagnosed by `a64_fault`).
+    fn offset_in_t0(&mut self, guest: u8, known: bool, align: u64, must_align: u64) -> Result<(), Skip> {
         let (t0, t1) = (self.regs.t0, self.regs.t1);
-        if !known {
+        if must_align > 1 {
+            let bad = (!self.host.space()) | must_align.wrapping_sub(1);
+            let at = self.code.label();
+            self.code.emit(asm::and_imm(t1, guest, bad).ok_or(Skip::Rewrite)?);
+            self.jump_if_not_zero(t1, at);
+            self.later(Stub::Fault { at });
+        } else if !known {
             let at = self.code.label();
             self.code.emit(asm::lsr(t1, guest, self.host.address_bits as u8));
             self.jump_if_not_zero(t1, at);
@@ -257,6 +149,7 @@ impl Emit<'_> {
     pub(super) fn access(&mut self, pc: u64, inst: &Inst) -> Result<(), Skip> {
         let (mut plain, after, _) = encode::access(inst).ok_or(Skip::Rewrite)?;
         let (t0, t1, mem) = (self.regs.t0, self.regs.t1, self.regs.mem);
+        let req_align = required_align(inst.op, inst.size);
         // Written back to a register the access also moves: nothing a compiler emits.
         let general = matches!(inst.op, Op::Ldr | Op::Ldrs | Op::Str | Op::Ldp | Op::Ldpsw | Op::Stp);
         if general && after != After::Nothing && (xbit(plain.rd) | xbit(plain.ra)) & xbit(inst.rn) != 0 {
@@ -264,10 +157,10 @@ impl Emit<'_> {
         }
         let based = !matches!(inst.mode, Mode::Literal | Mode::Extended);
         // The stack pointer (and any `Home::Base` register at non-negative offset without
-        // writeback) is already a verified host address.
-        let stack = (based && inst.rn == SP).then(|| self.regs.stack());
+        // writeback) is already a verified host address when no sub-page alignment is required.
+        let stack = (req_align == 1 && based && inst.rn == SP).then(|| self.regs.stack());
         let orig_imm = plain.imm;
-        let base_host = if based && stack.is_none() && orig_imm >= 0 && after == After::Nothing {
+        let base_host = if req_align == 1 && based && stack.is_none() && orig_imm >= 0 && after == After::Nothing {
             match self.regs.home(inst.rn) {
                 super::plan::Home::Base(host) => Some(host),
                 _ => None,
@@ -284,7 +177,7 @@ impl Emit<'_> {
         };
         let reused = self
             .held
-            .filter(|h| Some(h.key) == key)
+            .filter(|h| req_align == 1 && Some(h.key) == key)
             .and_then(|h| encode::shifted(&plain, h.moved).filter(|s| s.imm >= 0).map(|s| (s, h.offset_only)));
         let mut use_indexed = false;
         match (reused, inst.mode) {
@@ -322,7 +215,7 @@ impl Emit<'_> {
                 self.code.emit(asm::add_ext(t0, rn, rm, inst.shift & 7, inst.amount));
                 let known = self.loop_block_check().is_some_and(|b| b.has_indexed(inst.rn, inst.rm, inst.shift & 7, inst.amount))
                     || self.range.indexed_known(inst.rn, inst.rm, inst.shift, inst.amount);
-                self.offset_in_t0(t0, known, 1)?;
+                self.offset_in_t0(t0, known, 1, 1)?;
                 use_indexed = can_index(&plain);
                 if !use_indexed {
                     self.code.emit(asm::add_reg(t0, mem, t0));
@@ -344,7 +237,7 @@ impl Emit<'_> {
                 } else {
                     (rn, 0)
                 };
-                self.offset_in_t0(guest, known, 1)?;
+                self.offset_in_t0(guest, known, 1, req_align)?;
                 use_indexed = can_index(&plain);
                 if !use_indexed {
                     self.code.emit(asm::add_reg(t0, mem, t0));
@@ -484,7 +377,7 @@ impl Emit<'_> {
         let t0 = self.regs.t0;
         let known = self.checked & tested(xbit(inst.rd)) != 0 || self.range.base_known(inst.rd, 0);
         let rn = self.read(inst.rd, t0);
-        self.offset_in_t0(rn, known, ZVA_BYTES)?;
+        self.offset_in_t0(rn, known, ZVA_BYTES, 1)?;
         self.code.emit(asm::add_reg(t0, self.regs.mem, t0));
         for offset in (0..ZVA_BYTES as i16).step_by(16) {
             self.code.trap(Trap::Memory);
