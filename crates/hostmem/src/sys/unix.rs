@@ -41,11 +41,12 @@ pub(super) fn page_size() -> usize {
         .unwrap_or(4096)
 }
 
-/// Parses `VmRSS:` (reported in KiB) from Linux `/proc/self/status`.
+/// Parses a KiB field (such as `VmRSS:`, `RssAnon:`, `RssFile:`, `RssShmem:`) from Linux
+/// `/proc/self/status` into bytes.
 #[cfg(any(test, target_os = "linux"))]
-pub(super) fn parse_proc_status_rss(text: &str) -> Option<u64> {
+pub(super) fn parse_proc_status_kib(text: &str, key: &str) -> Option<u64> {
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
+        if let Some(rest) = line.strip_prefix(key) {
             let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
             return kib.checked_mul(1024);
         }
@@ -53,10 +54,43 @@ pub(super) fn parse_proc_status_rss(text: &str) -> Option<u64> {
     None
 }
 
+/// Parses `VmRSS:` (reported in KiB) from Linux `/proc/self/status`.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn parse_proc_status_rss(text: &str) -> Option<u64> {
+    parse_proc_status_kib(text, "VmRSS:")
+}
+
+/// Parses `VmRSS`, `RssAnon`, `RssFile`, and `RssShmem` from Linux `/proc/self/status`.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn parse_proc_status_memory(text: &str) -> Option<crate::HostMemoryStats> {
+    let rss_bytes = parse_proc_status_kib(text, "VmRSS:")?;
+    let private_bytes = parse_proc_status_kib(text, "RssAnon:");
+    let shared_bytes = match (
+        parse_proc_status_kib(text, "RssFile:"),
+        parse_proc_status_kib(text, "RssShmem:"),
+    ) {
+        (Some(file), Some(shmem)) => Some(file.saturating_add(shmem)),
+        (Some(file), None) => Some(file),
+        (None, Some(shmem)) => Some(shmem),
+        (None, None) => None,
+    };
+    Some(crate::HostMemoryStats {
+        rss_bytes,
+        private_bytes,
+        shared_bytes,
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn rss_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/self/status").ok()?;
     parse_proc_status_rss(&text)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn memory_stats() -> Option<crate::HostMemoryStats> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_memory(&text)
 }
 
 #[cfg(target_os = "macos")]
@@ -72,9 +106,61 @@ pub(super) fn rss_bytes() -> Option<u64> {
     (got == size).then_some(info.pti_resident_size)
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn memory_stats() -> Option<crate::HostMemoryStats> {
+    let rss_bytes = rss_bytes()?;
+    // SAFETY: `getpid` has no preconditions.
+    let pid = unsafe { libc::getpid() };
+    // SAFETY: `rusage_info_v2` is a plain C struct of integer counters; all-zero is valid.
+    let mut rinfo: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let out = ptr::from_mut(&mut rinfo).cast::<libc::rusage_info_t>();
+    // SAFETY: `out` points to writable `rusage_info_v2` storage matching `RUSAGE_INFO_V2`.
+    let rc = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, out) };
+    if rc == 0 {
+        let footprint = rinfo.ri_phys_footprint;
+        Some(crate::HostMemoryStats {
+            rss_bytes,
+            private_bytes: Some(footprint),
+            shared_bytes: Some(rss_bytes.saturating_sub(footprint)),
+        })
+    } else {
+        Some(crate::HostMemoryStats {
+            rss_bytes,
+            private_bytes: None,
+            shared_bytes: None,
+        })
+    }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn rss_bytes() -> Option<u64> {
     None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn memory_stats() -> Option<crate::HostMemoryStats> {
+    None
+}
+
+fn timeval_to_ns(tv: libc::timeval) -> u64 {
+    let secs = u64::try_from(tv.tv_sec).unwrap_or(0);
+    let usecs = u64::try_from(tv.tv_usec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000)
+        .saturating_add(usecs.saturating_mul(1_000))
+}
+
+pub(super) fn cpu_time() -> Option<crate::HostCpuTime> {
+    // SAFETY: `libc::rusage` is a plain C struct of integer fields; all-zero is valid.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is valid writable storage for `getrusage(RUSAGE_SELF)`.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, ptr::from_mut(&mut usage)) };
+    if rc != 0 {
+        return None;
+    }
+    Some(crate::HostCpuTime {
+        user_ns: timeval_to_ns(usage.ru_utime),
+        system_ns: timeval_to_ns(usage.ru_stime),
+    })
 }
 
 /// The host's physical memory in bytes: its pages times the page size.

@@ -21,6 +21,7 @@ wasmos-vm = { path = "../vm" }
 rustix = { version = "1.1", features = ["termios", "stdio", "fs", "process"] }
 
 [dev-dependencies]
+serde = { version = "1.0", features = ["derive"] }
 tar = "0.4"
 
 [lints]

@@ -22,18 +22,38 @@ fn host_page_size_is_a_power_of_two() {
 #[test]
 fn host_rss_bytes_reports_positive_value_on_linux_and_macos() {
     let rss = rss_bytes();
+    let stats = memory_stats();
     if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(rss.is_some_and(|bytes| bytes > 0), "expected positive RSS, got {rss:?}");
+        assert!(
+            stats.is_some_and(|s| s.rss_bytes > 0 && s.private_bytes.is_some()),
+            "expected detailed memory stats, got {stats:?}"
+        );
     } else {
         assert_eq!(rss, None);
+        assert_eq!(stats, None);
+    }
+    let cpu = cpu_time();
+    if cfg!(unix) {
+        assert!(cpu.is_some(), "expected host CPU time on Unix");
+    } else {
+        assert_eq!(cpu, None);
     }
 }
 
 #[cfg(unix)]
 #[test]
 fn proc_status_rss_parser_reads_kib_to_bytes() {
-    let sample = "Name:\twasmos\nVmSize:\t  102400 kB\nVmRSS:\t   12345 kB\nThreads:\t2\n";
+    let sample = "Name:\twasmos\nVmSize:\t  102400 kB\nVmRSS:\t   12345 kB\nRssAnon:\t  8000 kB\nRssFile:\t  4000 kB\nRssShmem:\t   345 kB\nThreads:\t2\n";
     assert_eq!(imp::parse_proc_status_rss(sample), Some(12_345 * 1024));
+    assert_eq!(
+        imp::parse_proc_status_memory(sample),
+        Some(crate::HostMemoryStats {
+            rss_bytes: 12_345 * 1024,
+            private_bytes: Some(8_000 * 1024),
+            shared_bytes: Some(4_345 * 1024),
+        })
+    );
     assert_eq!(imp::parse_proc_status_rss("Name:\twasmos\n"), None);
     assert_eq!(imp::parse_proc_status_rss("VmRSS:\tnotanumber kB\n"), None);
 }

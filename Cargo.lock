@@ -1388,6 +1388,7 @@ version = "0.2.14"
 dependencies = [
  "clap",
  "rustix",
+ "serde",
  "serde_json",
  "tar",
  "tokio",

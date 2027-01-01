@@ -132,6 +132,10 @@ pub use state::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 pub use thread_ctx::ThreadLinkMode;
 pub use wasmos_abi::image::ImageFormat;
 pub use wasmos_abi::{DEFAULT_TASK_SIZE, PAGE_SIZE};
+pub use wasmos_hostmem::{
+    HostCpuTime, HostMemoryStats, host_cpu_time, host_mapping_limit, host_memory,
+    host_memory_stats, host_rss_bytes,
+};
 pub use wasmos_kernel::budget::{ChargeError, DEFAULT_MAX_VMAS_PER_OS, VMA_METADATA_BYTES};
 pub use wasmos_kernel::clock::{Clock, FakeClock};
 pub use wasmos_kernel::crash::{

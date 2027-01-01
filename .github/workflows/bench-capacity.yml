@@ -1,0 +1,71 @@
+# Opt-in full embedded WasmOS capacity & latency benchmark (SUB-2761): concurrency steps
+# 1, 10, 100, and 1,000 across idle shell, shell pipeline, Python JSON, Node version, and
+# Node script runs; separates remote provisioning, empty compilation cache, populated disk
+# cache, and prepared in-memory host runs; compares with native and container baselines.
+name: Capacity 1,000 OSes benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: Comma-separated concurrency steps
+        default: "1,10,100,1000"
+      admission_percent:
+        description: Host memory admission share (percent)
+        default: "80"
+      idle_hold_ms:
+        description: Idle shell steady-state hold duration (ms)
+        default: "2000"
+
+jobs:
+  bench:
+    name: Capacity benchmark (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-latest
+            target: darwin-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-capacity-${{ matrix.target }}
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build release wasmos CLI and capacity_bench harness
+        run: cargo build --release -p wasmos-cli --bin wasmos --example capacity_bench
+
+      - name: Run opt-in full capacity suite (provisioning separated)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tests/bench/capacity_1000.py \
+            --bench target/release/examples/capacity_bench \
+            --wasmos target/release/wasmos \
+            --store-dir target/capacity-store \
+            --pull \
+            --steps "${{ inputs.steps }}" \
+            --admission-percent "${{ inputs.admission_percent }}" \
+            --idle-hold-ms "${{ inputs.idle_hold_ms }}" \
+            --json bench-capacity-${{ matrix.target }}.json \
+            --report bench-capacity-${{ matrix.target }}.md
+          cat bench-capacity-${{ matrix.target }}.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-capacity-${{ matrix.target }}
+          path: |
+            bench-capacity-${{ matrix.target }}.json
+            bench-capacity-${{ matrix.target }}.md

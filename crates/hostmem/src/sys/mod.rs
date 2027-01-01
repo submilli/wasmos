@@ -48,6 +48,16 @@ pub(crate) fn rss_bytes() -> Option<u64> {
     imp::rss_bytes()
 }
 
+/// Detailed resident memory breakdown of this host process, where supported.
+pub(crate) fn memory_stats() -> Option<crate::HostMemoryStats> {
+    imp::memory_stats()
+}
+
+/// Cumulative user and system CPU time of this host process, where supported.
+pub(crate) fn cpu_time() -> Option<crate::HostCpuTime> {
+    imp::cpu_time()
+}
+
 /// The host's physical memory in bytes, where the host reports it.
 pub(crate) fn physical_memory() -> Option<u64> {
     imp::physical_memory()

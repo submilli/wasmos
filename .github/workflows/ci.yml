@@ -821,6 +821,55 @@ jobs:
           path: target/conformance-report.json
           if-no-files-found: ignore
 
+  # Embedded capacity benchmark smoke check (SUB-2761): builds the release-mode `capacity_bench`
+  # harness and runs the offline smoke suite (idle shell & shell pipeline across empty cache,
+  # populated disk cache, prepared in-memory host, concurrency 1 & 10, repeated teardown
+  # retention, and native baseline). The full 1..1,000 capacity suite is opt-in via
+  # `.github/workflows/bench-capacity.yml`.
+  capacity-smoke:
+    name: Capacity benchmark smoke (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-latest
+            target: darwin-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: capacity-smoke-${{ matrix.target }}
+
+      - name: Vendor and patch Wasmtime
+        run: python3 scripts/apply-wasmtime-patch.py
+
+      - name: Build release capacity benchmark harness
+        run: cargo build --release -p wasmos-cli --example capacity_bench
+
+      - name: Run offline capacity smoke suite
+        run: |
+          python3 tests/bench/capacity_1000.py \
+            --smoke \
+            --bench target/release/examples/capacity_bench \
+            --json target/capacity-smoke-${{ matrix.target }}.json \
+            --report target/capacity-smoke-${{ matrix.target }}.md
+
+      - name: Upload smoke benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capacity-smoke-${{ matrix.target }}
+          path: |
+            target/capacity-smoke-${{ matrix.target }}.json
+            target/capacity-smoke-${{ matrix.target }}.md
+          if-no-files-found: ignore
+
   # Python (`wasmos-client`, `wasmos`) and TypeScript/Node.js (`@submilli/wasmos-client`,
   # `@submilli/wasmos`) SDK clean-install verification (SUB-2760): builds `libwasmos` (`wasmos-ffi`)
   # and `wasmos`, packs wheels and npm tarballs, installs them offline outside the repository,

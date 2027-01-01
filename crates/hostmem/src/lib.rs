@@ -96,9 +96,60 @@ pub fn host_page_size() -> usize {
     sys::host_page_size()
 }
 
+/// Snapshot of the host process's resident memory, separating private and shared/file-backed
+/// pages where the host reports them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostMemoryStats {
+    /// Total resident set size (RSS) of this host process in bytes.
+    pub rss_bytes: u64,
+    /// Private resident/footprint bytes (`RssAnon` on Linux, `ri_phys_footprint` on macOS).
+    pub private_bytes: Option<u64>,
+    /// Shared or clean file-backed resident bytes (`RssFile + RssShmem` on Linux,
+    /// `rss_bytes.saturating_sub(ri_phys_footprint)` on macOS).
+    pub shared_bytes: Option<u64>,
+}
+
+/// Cumulative CPU time consumed by this host process (all threads combined), in nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostCpuTime {
+    pub user_ns: u64,
+    pub system_ns: u64,
+}
+
+impl HostCpuTime {
+    /// Combined user and system CPU time in nanoseconds.
+    #[must_use]
+    pub const fn total_ns(self) -> u64 {
+        self.user_ns.saturating_add(self.system_ns)
+    }
+
+    /// Saturated elapsed CPU time since `earlier`.
+    #[must_use]
+    pub const fn saturating_sub(self, earlier: Self) -> Self {
+        Self {
+            user_ns: self.user_ns.saturating_sub(earlier.user_ns),
+            system_ns: self.system_ns.saturating_sub(earlier.system_ns),
+        }
+    }
+}
+
 /// The current resident set size (RSS) of this host process in bytes, or `None` on hosts where
 /// it is not queried.
 #[must_use]
 pub fn host_rss_bytes() -> Option<u64> {
     sys::rss_bytes()
+}
+
+/// Detailed resident memory breakdown of this host process (total RSS, private/footprint, and
+/// shared/file-backed bytes), or `None` on hosts where it is not queried.
+#[must_use]
+pub fn host_memory_stats() -> Option<HostMemoryStats> {
+    sys::memory_stats()
+}
+
+/// Cumulative user and system CPU time of this host process, or `None` on hosts where it is not
+/// queried.
+#[must_use]
+pub fn host_cpu_time() -> Option<HostCpuTime> {
+    sys::cpu_time()
 }

@@ -39,6 +39,14 @@ pub(super) fn rss_bytes() -> Option<u64> {
     None
 }
 
+pub(super) fn memory_stats() -> Option<crate::HostMemoryStats> {
+    None
+}
+
+pub(super) fn cpu_time() -> Option<crate::HostCpuTime> {
+    None
+}
+
 /// The host's physical memory in bytes.
 pub(super) fn physical_memory() -> Option<u64> {
     let mut status = MEMORYSTATUSEX {
