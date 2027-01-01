@@ -121,7 +121,10 @@ mod host {
         let machine = std::ptr::from_ref(&context.uc_mcontext).cast::<u8>();
         // SAFETY: the machine context is the kernel's `struct sigcontext`, which is longer
         // than `FPSTATE + 8` bytes, and `context` borrows all of it.
-        let state = unsafe { machine.add(FPSTATE).cast::<*const u8>().read_unaligned() };
+        let slot = unsafe { machine.add(FPSTATE) };
+        // SAFETY: as above: the eight bytes at `slot` are inside the context, and hold the
+        // address the kernel wrote there or null.
+        let state = unsafe { slot.cast::<*const u8>().read_unaligned() };
         if state.is_null() || at >= 16 {
             return [0; 2];
         }
@@ -129,7 +132,9 @@ mod host {
         // SAFETY: the kernel points this at the 512 bytes of state it saved for the signal,
         // which live as long as the `ucontext_t`; sixteen registers of sixteen bytes from
         // byte 160 are inside them, and `at` is one of the sixteen.
-        unsafe { state.add(offset).cast::<[u64; 2]>().read_unaligned() }
+        let register = unsafe { state.add(offset) };
+        // SAFETY: as above: the sixteen bytes at `register` are inside the saved state.
+        unsafe { register.cast::<[u64; 2]>().read_unaligned() }
     }
 }
 
@@ -173,7 +178,9 @@ mod host {
         while at.saturating_add(FPSIMD_LEN) <= RECORDS_LEN {
             // SAFETY: `RECORDS + at + 8` is inside the 4096 bytes of records that follow
             // the registers in the kernel's `struct sigcontext`, which the caller borrows.
-            let head = unsafe { machine.add(RECORDS + at).cast::<[u32; 2]>().read_unaligned() };
+            let record = unsafe { machine.add(RECORDS.saturating_add(at)) };
+            // SAFETY: as above: the eight bytes at `record` are inside the records.
+            let head = unsafe { record.cast::<[u32; 2]>().read_unaligned() };
             let [magic, size] = head;
             if magic == FPSIMD_MAGIC {
                 return Some(at);
@@ -187,10 +194,12 @@ mod host {
     pub(super) fn vector(context: &libc::ucontext_t, at: usize) -> [u64; 2] {
         let machine = std::ptr::from_ref(&context.uc_mcontext).cast::<u8>();
         let Some(record) = fpsimd(machine).filter(|_| at < 32) else { return [0; 2] };
-        let offset = RECORDS + record + 16 + 16 * at;
+        let offset = RECORDS.saturating_add(record).saturating_add(16).saturating_add(at.saturating_mul(16));
         // SAFETY: `fpsimd` answers only for a record whose 32 registers are all inside
         // the 4096 bytes of records, and `at` is one of the 32.
-        unsafe { machine.add(offset).cast::<[u64; 2]>().read_unaligned() }
+        let register = unsafe { machine.add(offset) };
+        // SAFETY: as above: the sixteen bytes at `register` are inside the record.
+        unsafe { register.cast::<[u64; 2]>().read_unaligned() }
     }
 }
 
