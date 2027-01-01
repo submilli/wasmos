@@ -296,16 +296,18 @@ def render_markdown_report(data: dict[str, Any]) -> str:
     lines.append("")
     lines.append(
         "Distinguishes fixed **shared host baseline** (Engine, Linker, compiled `ModuleCache`, "
-        "unpacked `BaseImage` after warmup) from **incremental memory** added per simultaneously live OS "
-        "(`Peak Live` = peak booted OSes alive at once; for fast-exiting batches where earlier OSes "
-        "complete before later ones start, `Peak Live` can be smaller than `Admitted`)."
+        "unpacked `BaseImage` after warmup) from **incremental memory** added across the step. "
+        "`Peak Addr Spaces` counts simultaneously live hostmem reservations (`2` per single-process "
+        "Wasmtime OS: guest memory + GC heap); for fast-exiting batches such as `node_version` at "
+        "N>=100, earlier OSes exit while later ones wait for a boot slot, capping simultaneously "
+        "live OSes (~15 at 14 workers) and keeping `Peak Committed` flat (~980 MiB)."
     )
     lines.append("")
     lines.append(
-        "| Workload | Target N | Admitted | Peak Live | Shared Base RSS | Peak RSS | "
-        "Incremental RSS | Incr. RSS / Live OS | Incr. Private / Live OS | Committed / Live OS | Guest Budget Peak / OS |"
+        "| Workload | Target N | Admitted | Peak Addr Spaces | Shared Base RSS | Peak RSS | "
+        "Incremental RSS | Incr. RSS / OS | Incr. Private / OS | Peak Committed | Committed / OS | Guest Budget Peak / OS |"
     )
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for workload, modes in wasmos.items():
         rep = modes.get("prepared_in_memory")
         if not rep:
@@ -316,24 +318,17 @@ def render_markdown_report(data: dict[str, Any]) -> str:
             denom = m.get("concurrent_oses_denominator")
             if denom is None:
                 denom = o["idle_live"] if workload == "idle_shell" else o["admitted"]
-            peak_live = m.get("peak_live_oses") or denom
-            inc_rss_live = m.get("incremental_rss_per_live_os_bytes")
-            if inc_rss_live is None:
-                inc_rss_live = m.get("incremental_rss_per_os_bytes")
-            inc_priv_live = m.get("incremental_private_per_live_os_bytes")
-            if inc_priv_live is None:
-                inc_priv_live = m.get("incremental_private_per_os_bytes")
-            comm_live = m.get("committed_per_live_os_bytes")
-            if comm_live is None:
-                comm_live = m.get("committed_per_os_bytes")
+            peak_as = m["peak"].get("peak_live_address_spaces", 0)
+            peak_comm = m["peak"].get("peak_committed_address_space_bytes")
             lines.append(
-                f"| `{workload}` | {s['concurrency']} | {denom} | {peak_live} | "
+                f"| `{workload}` | {s['concurrency']} | {denom} | {peak_as} | "
                 f"{_mib(m.get('shared_baseline_rss_bytes'))} | "
                 f"{_mib(m['peak'].get('peak_rss_bytes'))} | "
                 f"{_mib(m.get('incremental_rss_total_bytes'))} | "
-                f"{_kib_or_mib(inc_rss_live)} | "
-                f"{_kib_or_mib(inc_priv_live)} | "
-                f"{_kib_or_mib(comm_live)} | "
+                f"{_kib_or_mib(m.get('incremental_rss_per_os_bytes'))} | "
+                f"{_kib_or_mib(m.get('incremental_private_per_os_bytes'))} | "
+                f"{_mib(peak_comm)} | "
+                f"{_kib_or_mib(m.get('committed_per_os_bytes'))} | "
                 f"{_kib_or_mib(m.get('guest_budget_peak_per_os_bytes'))} |"
             )
     lines.append("")
