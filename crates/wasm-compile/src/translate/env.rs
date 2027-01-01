@@ -295,15 +295,33 @@ impl<'m> FuncEnv<'m> {
         let addr = self.memory_addr(memory)?;
         let can_pass = self.memory.index_can_pass(addr);
         let index = self.widen(b, addr, index);
-        let end = offset.checked_add(u64::from(size));
-        let index = if end.is_some_and(|end| end <= self.memory.guard) {
+        // On arm64, atomic instructions raise an alignment fault before checking page
+        // permissions (Windows delivers `STATUS_DATATYPE_MISALIGNMENT` with no faulting
+        // address). When clamping an `i64` index to the reservation, pad the clamp so
+        // `clamp + offset` stays aligned to `size` (within `[reservation + offset,
+        // reservation + offset + size)`) for naturally-aligned widths up to 8 bytes.
+        let align = u64::from(size);
+        let pad = if can_pass && align > 1 && align <= 8 && align.is_power_of_two() {
+            let rem = offset & align.saturating_sub(1);
+            if rem == 0 { 0 } else { align.saturating_sub(rem) }
+        } else {
+            0
+        };
+        let end = offset.checked_add(align);
+        let guard_end = end.and_then(|end| end.checked_add(pad));
+        let index = if guard_end.is_some_and(|end| end <= self.memory.guard) {
             if can_pass {
-                let reservation = self.memory.reservation(addr).cast_signed();
-                let reservation = b.ins().iconst(self.ptr, reservation);
-                let outside = b.ins().icmp(IntCC::UnsignedGreaterThan, index, reservation);
+                let reservation = self.memory.reservation(addr);
+                let limit = b.ins().iconst(self.ptr, reservation.cast_signed());
+                let clamped = if pad == 0 {
+                    limit
+                } else {
+                    b.ins().iconst(self.ptr, reservation.saturating_add(pad).cast_signed())
+                };
+                let outside = b.ins().icmp(IntCC::UnsignedGreaterThan, index, limit);
                 // A conditional move, which a mispredicted branch cannot skip: the access
                 // is inside the reservation or the guard speculatively as well.
-                b.ins().select_spectre_guard(outside, reservation, index)
+                b.ins().select_spectre_guard(outside, clamped, index)
             } else {
                 index
             }
