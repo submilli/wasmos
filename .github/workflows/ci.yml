@@ -133,11 +133,73 @@ jobs:
       - name: Compare generated AArch64 code, interpreted and in regions, with every vector
         run: cargo test -p wasmos-vm --test a64_differential every_vector_matches_the_processor_in_generated_code -- --ignored
 
-  # AArch64 decoder and executor fuzzing gate: builds the `fuzz/` targets with LLVM
-  # SanitizerCoverage + AddressSanitizer on nightly Rust and fuzzes `a64_decode` and
-  # `a64_execute`.
+  # The Wasm engine (`docs/wasm-engine.md`), on every host it supports. What differs between
+  # hosts is how a fault reaches the engine, how a stack is switched and how code is made
+  # executable, so its own tests run on each: the specification's test suite (the step prints
+  # how many scripts passed, wait for a later issue, and are outside what the engine runs,
+  # with the commit of the suite), every trap, threads, and the comparison with upstream
+  # Wasmtime on generated modules.
+  wasm-engine:
+    name: Wasm engine (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            python: python3
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            python: python3
+          - os: macos-latest
+            target: darwin-arm64
+            python: python3
+          - os: macos-15-intel
+            target: darwin-x86_64
+            python: python3
+          - os: windows-latest
+            target: windows-x86_64
+            python: python
+          - os: windows-11-arm
+            target: windows-arm64
+            python: python
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+          key: wasm-engine-${{ matrix.target }}
+
+      # The engine uses nothing of it, but the workspace does not load without it.
+      - name: Vendor and patch Wasmtime
+        shell: bash
+        run: ${{ matrix.python }} scripts/apply-wasmtime-patch.py
+
+      - name: Lint the engine with clippy
+        run: cargo clippy -p wasmos-wasm-compile -p wasmos-wasm-engine --all-targets -- -D warnings
+
+      - name: Run the specification's test suite
+        run: cargo test -p wasmos-wasm-engine --test spec -- --nocapture
+
+      - name: Test every trap, threads and the embedding API
+        run: cargo test -p wasmos-wasm-compile -p wasmos-wasm-engine
+
+      - name: Compare with upstream Wasmtime on generated modules
+        run: cargo test --manifest-path fuzz/Cargo.toml --lib wasm_diff -- --nocapture
+
+  # Fuzzing gate: builds the `fuzz/` targets with LLVM SanitizerCoverage on nightly Rust and
+  # fuzzes `a64_decode` and `a64_execute` with AddressSanitizer, and `wasm_diff` (the Wasm
+  # engine against upstream Wasmtime) without.
   a64-fuzz:
-    name: AArch64 decoder & executor fuzzing (linux-x86_64)
+    name: AArch64 decoder & executor, Wasm engine fuzzing (linux-x86_64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -149,7 +211,7 @@ jobs:
           workspaces: fuzz
           key: a64-fuzz-linux-x86_64
 
-      - name: Run coverage-guided libFuzzer targets with AddressSanitizer
+      - name: Run coverage-guided libFuzzer targets
         run: python3 scripts/run-fuzz.py --seconds 20
 
   # The Go toolchain package (arch-plan.md M4-25): `wasmos pull`, then `go version`, `gofmt`,

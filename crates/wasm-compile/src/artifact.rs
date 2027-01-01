@@ -1,0 +1,88 @@
+//! What compilation produces: code that is linked but not yet at an address
+//! (`docs/wasm-engine.md` §5).
+//!
+//! The text of a [`Code`] is position independent but for the places listed in
+//! [`Code::libcalls`], each of which wants the address of a function of the runtime. Whoever
+//! publishes the code writes those, and that is all it has to know about the text.
+
+use crate::layout::InstanceLayout;
+use crate::module::ModuleDesc;
+use crate::trap::TrapCode;
+
+/// A place in the text where execution can stop with a trap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrapSite {
+    /// The offset of the instruction that faults.
+    pub offset: u32,
+    /// The trap a fault there stands for.
+    pub code: TrapCode,
+}
+
+/// A function of the runtime that generated code calls by address, where the host has no
+/// instruction for the operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Libcall {
+    /// `f32.ceil`.
+    CeilF32,
+    /// `f64.ceil`.
+    CeilF64,
+    /// `f32.floor`.
+    FloorF32,
+    /// `f64.floor`.
+    FloorF64,
+    /// `f32.trunc`.
+    TruncF32,
+    /// `f64.trunc`.
+    TruncF64,
+    /// `f32.nearest`.
+    NearestF32,
+    /// `f64.nearest`.
+    NearestF64,
+}
+
+/// A place in the text that holds the 8-byte address of a libcall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LibcallSite {
+    /// The offset of the 8 bytes.
+    pub offset: u32,
+    /// The function whose address goes there.
+    pub libcall: Libcall,
+}
+
+/// Machine code, linked within itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Code {
+    /// The bytes.
+    pub text: Vec<u8>,
+    /// Every trap site, sorted by offset.
+    pub traps: Vec<TrapSite>,
+    /// Every place that needs the address of a libcall.
+    pub libcalls: Vec<LibcallSite>,
+    /// The alignment the text has to be loaded at, a power of two.
+    pub align: u32,
+}
+
+/// A compiled module.
+#[derive(Clone, Debug)]
+pub struct Artifact {
+    /// What the module declares.
+    pub desc: ModuleDesc,
+    /// Where the parts of its instance context are.
+    pub layout: InstanceLayout,
+    /// The code of its functions.
+    pub code: Code,
+    /// The offset in the text of each function the module defines, in order.
+    pub funcs: Vec<u32>,
+}
+
+/// The two trampolines of one function type (`docs/wasm-engine.md` §3.5).
+#[derive(Clone, Debug)]
+pub struct Trampolines {
+    /// The code of both.
+    pub code: Code,
+    /// The offset of the entry trampoline, which the host calls to run a compiled function:
+    /// `fn(code, context, thread context, values) -> status` in the host's C convention.
+    pub entry: u32,
+    /// The offset of the host trampoline, which is the code of a host function's record.
+    pub host: u32,
+}

@@ -6,7 +6,7 @@ version = "0.2.14"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
-description = "Fuzz targets for the wasmos-aarch64 decoder and executor"
+description = "Fuzz targets for the wasmos-aarch64 decoder and executor, and for the Wasm engine against upstream Wasmtime"
 
 [package.metadata]
 cargo-fuzz = true
@@ -36,9 +36,24 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "wasm_diff"
+path = "fuzz_targets/wasm_diff.rs"
+test = false
+doc = false
+bench = false
+
 [dependencies]
 libfuzzer-sys = "0.4"
 wasmos-aarch64 = { path = "../crates/aarch64" }
+wasmos-wasm-engine = { path = "../crates/wasm-engine" }
+# What the Wasm engine is compared with (`docs/wasm-engine.md` section 9.2): Wasmtime as it
+# is published. This manifest has no `[patch]`, and only this harness depends on it.
+wasmtime = { version = "52.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasm-smith = { version = "0.264.0", features = ["wasmparser"] }
+wasm-encoder = "0.264.0"
+wasmparser = { version = "0.264.0", default-features = false, features = ["std", "validate", "features"] }
+arbitrary = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -5,14 +5,20 @@
 //! - [`fuzz_a64_run_vs_cached`] ([`a64_cached`]): `run`, `run_cached` and `run_profiled` do
 //!   the same, on generated programs that rewrite themselves, with the code and its
 //!   protection changed from outside (`docs/arch.md` §8.16).
+//!
+//! And one for the Wasm engine (`docs/wasm-engine.md` §9.2), in [`wasm_diff`]:
+//! - [`fuzz_wasm_diff`]: a generated module of WebAssembly 1.0 does the same in
+//!   `wasmos-wasm-engine` and in upstream Wasmtime.
 
 #![forbid(unsafe_code)]
 
 mod a64;
 mod a64_cached;
+mod wasm_diff;
 
 pub use a64::{fuzz_a64_decode, fuzz_a64_execute};
 pub use a64_cached::fuzz_a64_run_vs_cached;
+pub use wasm_diff::{compare_wasm_engines, fuzz_wasm_diff, Compared};
 
 /// Aborts immediately with `msg` if `ok` is false so both `libFuzzer` and `cargo test` fail
 /// cleanly without relying on `panic!` or `unwrap`.

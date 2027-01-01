@@ -1,0 +1,18 @@
+[package]
+name = "wasmos-wasm-compile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The compile half of the WasmOS Wasm engine: module model, validation, translation to Cranelift IR and compilation to an artifact. No unsafe code."
+
+[dependencies]
+cranelift-codegen = { version = "=0.136.6", default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = "=0.136.6"
+cranelift-native = "=0.136.6"
+wasmparser = { version = "0.258.3", default-features = false, features = ["std", "validate", "features"] }
+
+[dev-dependencies]
+wat = "1.258.3"
+
+[lints]
+workspace = true

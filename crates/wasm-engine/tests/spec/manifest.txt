@@ -1,0 +1,403 @@
+# The specification's test suite, and what the engine runs of it.
+#
+# `tests/testsuite/` is a copy of the repository below at the commit below, never edited.
+# `tests/spec/main.rs` reads this file and runs every script that needs only features the
+# engine has; every directive of such a script has to pass. A script that needs more is
+# waiting for the issue that adds the feature, or is outside the engine's profile, and the
+# modules in it that need what the engine lacks have to be refused.
+#
+#   suite <repository> <commit>
+#   feature <name> has | waits <issue> | outside
+#   file <path> <feature>...        what the script needs in order to run
+#   part <path> <feature>...        features outside the profile that some of its modules need
+#   skip <path>:<line> <reason>     a directive that does not run
+#   unreadable <path> <reason>      a script the runner's parser cannot read
+#
+# To run a script once its feature is built: change the feature's line to `has`.
+# For a new commit of the suite: `cargo test -p wasmos-wasm-engine --test spec -- --ignored
+# suggest --nocapture` prints a `file` line for each script from what its modules need, and
+# `-- --ignored parts` how much of a script is outside the profile. What a script needs
+# beyond what its modules show (the behaviour of a later version, not its syntax) is said
+# in a comment on its line.
+
+suite WebAssembly/testsuite 8e2554a5363cfc97c12b99604cde12bd04c4e11c
+
+# The MVP.
+feature mvp                      has
+
+# The small proposals.
+feature mutable-global           waits SUB-2933
+feature sign-extension           waits SUB-2933
+feature saturating-float-to-int  waits SUB-2933
+feature multi-value              waits SUB-2933
+feature extended-const           waits SUB-2933
+feature bulk-memory              waits SUB-2933
+feature reference-types          waits SUB-2933
+
+# The proposals that each change one mechanism.
+feature memory64                 waits SUB-2934
+feature tail-call                waits SUB-2934
+feature threads                  waits SUB-2934
+feature simd                     waits SUB-2935
+feature exceptions               waits SUB-2936
+
+# Memories declared shared, and `wait` and `notify` that block.
+feature shared-memory            waits SUB-2939
+
+# Outside the profile: the engine refuses a module that needs one of these.
+feature gc                       outside
+feature function-references      outside
+feature multi-memory             outside
+feature relaxed-simd             outside
+feature legacy-exceptions        outside
+feature custom-descriptors       outside
+feature custom-page-sizes        outside
+feature wide-arithmetic          outside
+feature compact-imports          outside
+
+file address.wast                                                    mvp
+file address0.wast                                                   mvp multi-memory
+file address1.wast                                                   mvp multi-memory
+file address64.wast                                                  mvp memory64
+file align.wast                                                      mvp
+file align0.wast                                                     mvp multi-memory
+file align64.wast                                                    mvp memory64
+file annotations.wast                                                mvp
+file array.wast                                                      mvp bulk-memory gc reference-types
+file array_copy.wast                                                 mvp bulk-memory gc reference-types
+file array_fill.wast                                                 mvp gc reference-types
+file array_init_data.wast                                            mvp bulk-memory gc reference-types simd
+file array_init_elem.wast                                            mvp bulk-memory gc reference-types
+file array_new_data.wast                                             mvp bulk-memory gc multi-value reference-types simd
+file array_new_elem.wast                                             mvp bulk-memory gc multi-value reference-types
+file binary-gc.wast                                                  mvp
+file binary-leb128.wast                                              mvp saturating-float-to-int
+file binary.wast                                                     mvp bulk-memory reference-types
+file binary0.wast                                                    mvp multi-memory
+file binary_leb128_64.wast                                           mvp memory64
+file block.wast                                                      mvp multi-value
+file br.wast                                                         mvp multi-value
+file br_if.wast                                                      mvp
+file br_on_cast.wast                                                 mvp bulk-memory function-references gc multi-value reference-types
+file br_on_cast_fail.wast                                            mvp bulk-memory function-references gc multi-value reference-types
+file br_on_non_null.wast                                             mvp bulk-memory function-references multi-value reference-types
+file br_on_null.wast                                                 mvp bulk-memory function-references reference-types
+file br_table.wast                                                   mvp gc reference-types
+file bulk.wast                                                       mvp bulk-memory reference-types
+file bulk64.wast                                                     mvp bulk-memory memory64
+file call.wast                                                       mvp multi-value
+file call_indirect.wast                                              mvp multi-value reference-types
+file call_indirect64.wast                                            mvp memory64
+file call_ref.wast                                                   mvp bulk-memory function-references reference-types
+file cast.wast                                                       mvp exceptions gc reference-types
+file comments.wast                                                   mvp
+file const.wast                                                      mvp
+file conversions.wast                                                mvp saturating-float-to-int
+file custom.wast                                                     mvp
+file custom/branch_hint.wast                                         mvp
+file custom/custom_annot.wast                                        mvp
+file custom/name_annot.wast                                          mvp exceptions
+file data.wast                                                       mvp bulk-memory extended-const
+file data0.wast                                                      mvp
+file data1.wast                                                      mvp bulk-memory  # a segment out of bounds traps, as it does since bulk memory
+file data_drop0.wast                                                 mvp bulk-memory multi-memory
+file elem.wast                                                       mvp bulk-memory extended-const reference-types
+file endianness.wast                                                 mvp
+file endianness64.wast                                               mvp memory64
+file exports.wast                                                    mvp reference-types
+file exports0.wast                                                   mvp
+file extern.wast                                                     mvp bulk-memory function-references gc reference-types
+file f32.wast                                                        mvp
+file f32_bitwise.wast                                                mvp
+file f32_cmp.wast                                                    mvp
+file f64.wast                                                        mvp
+file f64_bitwise.wast                                                mvp
+file f64_cmp.wast                                                    mvp
+file fac.wast                                                        mvp multi-value
+file float_exprs.wast                                                mvp
+file float_exprs0.wast                                               mvp multi-memory
+file float_exprs1.wast                                               mvp multi-memory
+file float_literals.wast                                             mvp
+file float_memory.wast                                               mvp
+file float_memory0.wast                                              mvp multi-memory
+file float_memory64.wast                                             mvp memory64
+file float_misc.wast                                                 mvp
+file forward.wast                                                    mvp
+file func.wast                                                       mvp multi-value
+file func_ptrs.wast                                                  mvp
+file global.wast                                                     mvp extended-const mutable-global reference-types
+file i16x8_relaxed_q15mulr_s.wast                                    mvp relaxed-simd simd
+file i31.wast                                                        mvp bulk-memory multi-value reference-types
+file i32.wast                                                        mvp sign-extension
+file i32x4_relaxed_trunc.wast                                        mvp relaxed-simd simd
+file i64.wast                                                        mvp sign-extension
+file i8x16_relaxed_swizzle.wast                                      mvp relaxed-simd simd
+file id.wast                                                         mvp
+file if.wast                                                         mvp multi-value
+file imports.wast                                                    mvp exceptions mutable-global
+file imports0.wast                                                   mvp mutable-global reference-types
+file imports1.wast                                                   mvp multi-memory
+file imports2.wast                                                   mvp multi-memory  # what is left without it tests nothing
+file imports3.wast                                                   mvp multi-memory mutable-global reference-types
+file imports4.wast                                                   mvp multi-memory
+file inline-module.wast                                              mvp
+file instance.wast                                                   mvp bulk-memory exceptions function-references multi-memory mutable-global reference-types
+file int_exprs.wast                                                  mvp
+file int_literals.wast                                               mvp
+file labels.wast                                                     mvp
+file left-to-right.wast                                              mvp
+file legacy/no_standard_eh.wast                                      mvp exceptions reference-types
+file legacy/rethrow.wast                                             mvp legacy-exceptions
+file legacy/throw.wast                                               mvp legacy-exceptions
+file legacy/try_catch.wast                                           mvp legacy-exceptions
+file legacy/try_delegate.wast                                        mvp legacy-exceptions
+file linking.wast                                                    mvp bulk-memory exceptions mutable-global reference-types
+file linking0.wast                                                   mvp
+file linking1.wast                                                   mvp multi-memory  # what is left without it tests nothing
+file linking2.wast                                                   mvp multi-memory  # what is left without it tests nothing
+file linking3.wast                                                   mvp
+file load.wast                                                       mvp
+file load0.wast                                                      mvp multi-memory
+file load1.wast                                                      mvp
+file load2.wast                                                      mvp multi-memory
+file load64.wast                                                     mvp memory64
+file local_get.wast                                                  mvp
+file local_init.wast                                                 mvp function-references reference-types
+file local_set.wast                                                  mvp
+file local_tee.wast                                                  mvp
+file loop.wast                                                       mvp multi-value
+file memory-multi.wast                                               mvp bulk-memory multi-memory
+file memory.wast                                                     mvp
+file memory64-imports.wast                                           mvp memory64
+file memory64.wast                                                   mvp memory64
+file memory_copy.wast                                                mvp bulk-memory
+file memory_copy0.wast                                               mvp bulk-memory multi-memory
+file memory_copy1.wast                                               mvp bulk-memory multi-memory
+file memory_copy64.wast                                              mvp bulk-memory memory64
+file memory_copy_mixed.wast                                          mvp bulk-memory memory64 multi-memory
+file memory_fill.wast                                                mvp bulk-memory
+file memory_fill0.wast                                               mvp bulk-memory multi-memory
+file memory_fill64.wast                                              mvp bulk-memory memory64
+file memory_grow.wast                                                mvp multi-memory
+file memory_grow64.wast                                              mvp memory64
+file memory_init.wast                                                mvp bulk-memory
+file memory_init0.wast                                               mvp bulk-memory multi-memory
+file memory_init64.wast                                              mvp bulk-memory memory64
+file memory_redundancy.wast                                          mvp
+file memory_redundancy64.wast                                        mvp memory64
+file memory_size.wast                                                mvp
+file memory_size0.wast                                               mvp multi-memory
+file memory_size1.wast                                               mvp multi-memory
+file memory_size2.wast                                               mvp multi-memory
+file memory_size3.wast                                               mvp
+file memory_size_import.wast                                         mvp multi-memory
+file memory_trap.wast                                                mvp
+file memory_trap0.wast                                               mvp multi-memory
+file memory_trap1.wast                                               mvp multi-memory
+file memory_trap64.wast                                              mvp memory64
+file names.wast                                                      mvp
+file nop.wast                                                        mvp
+file obsolete-keywords.wast                                          mvp
+file proposals/compact-import-section/binary-compact-imports.wast    mvp
+file proposals/compact-import-section/imports-compact.wast           mvp exceptions reference-types
+file proposals/compact-import-section/legacy/no_compact_imports.wast mvp exceptions
+file proposals/custom-descriptors/array_new_exact.wast               mvp bulk-memory custom-descriptors gc reference-types
+file proposals/custom-descriptors/binary-descriptors.wast            mvp custom-descriptors gc
+file proposals/custom-descriptors/binary.wast                        mvp bulk-memory reference-types
+file proposals/custom-descriptors/br_on_cast.wast                    mvp bulk-memory custom-descriptors function-references gc multi-value reference-types
+file proposals/custom-descriptors/br_on_cast_desc_eq.wast            mvp custom-descriptors gc multi-value reference-types
+file proposals/custom-descriptors/br_on_cast_desc_eq_fail.wast       mvp custom-descriptors gc multi-value reference-types
+file proposals/custom-descriptors/br_on_cast_fail.wast               mvp bulk-memory custom-descriptors function-references gc multi-value reference-types
+file proposals/custom-descriptors/descriptors.wast                   mvp custom-descriptors gc
+file proposals/custom-descriptors/exact-casts.wast                   mvp custom-descriptors gc reference-types
+file proposals/custom-descriptors/exact-func-import.wast             mvp bulk-memory reference-types
+file proposals/custom-descriptors/exact.wast                         mvp bulk-memory custom-descriptors function-references gc reference-types
+file proposals/custom-descriptors/ref_cast_desc_eq.wast              mvp custom-descriptors gc reference-types
+file proposals/custom-descriptors/ref_get_desc.wast                  mvp custom-descriptors gc reference-types
+file proposals/custom-descriptors/struct_new_desc.wast               mvp custom-descriptors gc reference-types
+file proposals/custom-page-sizes/binary.wast                         mvp bulk-memory reference-types
+file proposals/custom-page-sizes/custom-page-sizes-invalid.wast      mvp custom-page-sizes multi-memory
+file proposals/custom-page-sizes/custom-page-sizes.wast              mvp bulk-memory custom-page-sizes multi-memory
+file proposals/custom-page-sizes/memory_max.wast                     mvp custom-page-sizes
+file proposals/custom-page-sizes/memory_max_i64.wast                 mvp custom-page-sizes memory64
+file proposals/extended-name-section/custom/name.wast                mvp exceptions reference-types
+file proposals/extended-name-section/custom/name_annot.wast          mvp bulk-memory exceptions reference-types
+file proposals/threads/atomic.wast                                   mvp shared-memory threads
+file proposals/threads/exports.wast                                  mvp shared-memory threads
+file proposals/threads/imports.wast                                  mvp shared-memory threads
+file proposals/threads/memory.wast                                   mvp shared-memory threads
+file proposals/wide-arithmetic/legacy/no_wide_arithmetic.wast        mvp exceptions legacy-exceptions multi-value wide-arithmetic
+file proposals/wide-arithmetic/wide-arithmetic.wast                  mvp multi-value wide-arithmetic
+file ref.wast                                                        mvp function-references reference-types
+file ref_as_non_null.wast                                            mvp bulk-memory function-references reference-types
+file ref_cast.wast                                                   mvp bulk-memory function-references gc reference-types
+file ref_eq.wast                                                     mvp gc reference-types
+file ref_func.wast                                                   mvp bulk-memory reference-types
+file ref_is_null.wast                                                mvp function-references gc reference-types
+file ref_null.wast                                                   mvp exceptions gc reference-types
+file ref_test.wast                                                   mvp bulk-memory function-references gc reference-types
+file relaxed_dot_product.wast                                        mvp relaxed-simd simd
+file relaxed_laneselect.wast                                         mvp relaxed-simd simd
+file relaxed_madd_nmadd.wast                                         mvp relaxed-simd simd
+file relaxed_min_max.wast                                            mvp relaxed-simd simd
+file return.wast                                                     mvp
+file return_call.wast                                                mvp multi-value reference-types tail-call
+file return_call_indirect.wast                                       mvp multi-value reference-types tail-call
+file return_call_ref.wast                                            mvp bulk-memory function-references reference-types
+file select.wast                                                     mvp bulk-memory reference-types
+file simd_address.wast                                               mvp simd
+file simd_align.wast                                                 mvp simd
+file simd_bit_shift.wast                                             mvp simd
+file simd_bitwise.wast                                               mvp simd
+file simd_boolean.wast                                               mvp simd
+file simd_const.wast                                                 mvp simd
+file simd_conversions.wast                                           mvp simd
+file simd_f32x4.wast                                                 mvp simd
+file simd_f32x4_arith.wast                                           mvp simd
+file simd_f32x4_cmp.wast                                             mvp simd
+file simd_f32x4_pmin_pmax.wast                                       mvp simd
+file simd_f32x4_rounding.wast                                        mvp simd
+file simd_f64x2.wast                                                 mvp simd
+file simd_f64x2_arith.wast                                           mvp simd
+file simd_f64x2_cmp.wast                                             mvp simd
+file simd_f64x2_pmin_pmax.wast                                       mvp simd
+file simd_f64x2_rounding.wast                                        mvp simd
+file simd_i16x8_arith.wast                                           mvp simd
+file simd_i16x8_arith2.wast                                          mvp simd
+file simd_i16x8_cmp.wast                                             mvp simd
+file simd_i16x8_extadd_pairwise_i8x16.wast                           mvp simd
+file simd_i16x8_extmul_i8x16.wast                                    mvp simd
+file simd_i16x8_q15mulr_sat_s.wast                                   mvp simd
+file simd_i16x8_sat_arith.wast                                       mvp simd
+file simd_i32x4_arith.wast                                           mvp simd
+file simd_i32x4_arith2.wast                                          mvp simd
+file simd_i32x4_cmp.wast                                             mvp simd
+file simd_i32x4_dot_i16x8.wast                                       mvp simd
+file simd_i32x4_extadd_pairwise_i16x8.wast                           mvp simd
+file simd_i32x4_extmul_i16x8.wast                                    mvp simd
+file simd_i32x4_trunc_sat_f32x4.wast                                 mvp simd
+file simd_i32x4_trunc_sat_f64x2.wast                                 mvp simd
+file simd_i64x2_arith.wast                                           mvp simd
+file simd_i64x2_arith2.wast                                          mvp simd
+file simd_i64x2_cmp.wast                                             mvp simd
+file simd_i64x2_extmul_i32x4.wast                                    mvp simd
+file simd_i8x16_arith.wast                                           mvp simd
+file simd_i8x16_arith2.wast                                          mvp simd
+file simd_i8x16_cmp.wast                                             mvp simd
+file simd_i8x16_sat_arith.wast                                       mvp simd
+file simd_int_to_int_extend.wast                                     mvp simd
+file simd_lane.wast                                                  mvp simd
+file simd_linking.wast                                               mvp mutable-global simd
+file simd_load.wast                                                  mvp simd
+file simd_load16_lane.wast                                           mvp simd
+file simd_load32_lane.wast                                           mvp simd
+file simd_load64_lane.wast                                           mvp simd
+file simd_load8_lane.wast                                            mvp simd
+file simd_load_extend.wast                                           mvp simd
+file simd_load_splat.wast                                            mvp simd
+file simd_load_zero.wast                                             mvp simd
+file simd_memory-multi.wast                                          mvp multi-memory simd
+file simd_select.wast                                                mvp simd
+file simd_splat.wast                                                 mvp simd
+file simd_store.wast                                                 mvp simd
+file simd_store16_lane.wast                                          mvp simd
+file simd_store32_lane.wast                                          mvp simd
+file simd_store64_lane.wast                                          mvp simd
+file simd_store8_lane.wast                                           mvp simd
+file skip-stack-guard-page.wast                                      mvp
+file stack.wast                                                      mvp
+file start.wast                                                      mvp
+file start0.wast                                                     mvp multi-memory
+file store.wast                                                      mvp
+file store0.wast                                                     mvp multi-memory
+file store1.wast                                                     mvp
+file store2.wast                                                     mvp
+file struct.wast                                                     mvp gc multi-value reference-types
+file switch.wast                                                     mvp
+file table-sub.wast                                                  mvp bulk-memory gc reference-types
+file table.wast                                                      mvp reference-types
+file table64.wast                                                    mvp memory64 reference-types
+file table_copy.wast                                                 mvp bulk-memory reference-types
+file table_copy64.wast                                               mvp bulk-memory memory64 reference-types
+file table_copy_mixed.wast                                           mvp bulk-memory memory64 reference-types
+file table_fill.wast                                                 mvp reference-types
+file table_fill64.wast                                               mvp memory64 reference-types
+file table_get.wast                                                  mvp reference-types
+file table_get64.wast                                                mvp memory64 reference-types
+file table_grow.wast                                                 mvp bulk-memory reference-types
+file table_grow64.wast                                               mvp memory64 reference-types
+file table_init.wast                                                 mvp bulk-memory reference-types
+file table_init64.wast                                               mvp bulk-memory memory64 reference-types
+file table_set.wast                                                  mvp reference-types
+file table_set64.wast                                                mvp memory64 reference-types
+file table_size.wast                                                 mvp reference-types
+file table_size64.wast                                               mvp memory64 reference-types
+file tag.wast                                                        mvp exceptions
+file throw.wast                                                      mvp exceptions multi-value
+file throw_ref.wast                                                  mvp exceptions multi-value reference-types
+file token.wast                                                      mvp bulk-memory
+file traps.wast                                                      mvp
+file traps0.wast                                                     mvp multi-memory
+file try_table.wast                                                  mvp bulk-memory exceptions multi-value reference-types tail-call
+file type-canon.wast                                                 mvp gc reference-types
+file type-equivalence.wast                                           mvp reference-types
+file type-rec.wast                                                   mvp gc reference-types
+file type-subtyping.wast                                             mvp bulk-memory function-references gc multi-value reference-types
+file type.wast                                                       mvp multi-value
+file unreachable.wast                                                mvp
+file unreached-invalid.wast                                          mvp
+file unreached-valid.wast                                            mvp reference-types
+file unwind.wast                                                     mvp
+file utf8-custom-section-id.wast                                     mvp
+file utf8-import-field.wast                                          mvp
+file utf8-import-module.wast                                         mvp
+file utf8-invalid-encoding.wast                                      mvp
+
+# Scripts of which only some modules need a feature outside the profile. The script runs
+# when the engine has the features of its `file` line. Each module that needs one of the
+# features here is given to the engine, which has to refuse it, and the directives about
+# that module do not run; the run counts them. A module that needs a feature outside the
+# profile in a script that has no line here, or another than its line says, fails the test.
+part data.wast                                                       gc
+part data0.wast                                                      multi-memory
+part data1.wast                                                      multi-memory
+part elem.wast                                                       function-references gc
+part exports0.wast                                                   multi-memory
+part global.wast                                                     function-references gc
+part i31.wast                                                        function-references gc
+part imports0.wast                                                   multi-memory
+part legacy/no_standard_eh.wast                                      legacy-exceptions
+part linking.wast                                                    function-references gc
+part linking0.wast                                                   multi-memory
+part linking3.wast                                                   multi-memory
+part load1.wast                                                      multi-memory
+part proposals/compact-import-section/binary-compact-imports.wast    compact-imports
+part proposals/compact-import-section/imports-compact.wast           compact-imports multi-memory
+part proposals/compact-import-section/legacy/no_compact_imports.wast compact-imports legacy-exceptions
+part proposals/custom-descriptors/exact-func-import.wast             custom-descriptors gc
+part proposals/extended-name-section/custom/name.wast                gc multi-memory
+part proposals/extended-name-section/custom/name_annot.wast          gc multi-memory
+part return_call.wast                                                gc
+part return_call_indirect.wast                                       gc
+part store1.wast                                                     multi-memory
+part store2.wast                                                     multi-memory
+part table.wast                                                      function-references gc
+part table_init.wast                                                 gc
+part table_init64.wast                                               gc
+part tag.wast                                                        gc
+part try_table.wast                                                  gc
+part type-equivalence.wast                                           gc
+part unreached-valid.wast                                            function-references
+
+# Scripts the runner's parser cannot read: the folded form of the legacy exception
+# instructions. They are outside the profile, and hold nothing the engine could be given.
+unreadable legacy/rethrow.wast       the parser has no folded form of the legacy try
+unreadable legacy/throw.wast         the parser has no folded form of the legacy try
+unreadable legacy/try_catch.wast     the parser has no folded form of the legacy try
+unreadable legacy/try_delegate.wast  the parser has no folded form of the legacy try
+
+# Directives that do not run. Both are about the text of a module, and the parser the
+# runner reads scripts with accepts text that the specification's own parser refuses, so
+# what the engine would be given is a valid binary.
+skip custom/branch_hint.wast:85 the parser of the script accepts this annotation
+skip utf8-invalid-encoding.wast:210 the parser of the script accepts this escape

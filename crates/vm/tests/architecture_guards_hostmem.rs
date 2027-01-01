@@ -72,8 +72,8 @@ fn unsafe_code_exists_only_in_the_listed_hostmem_modules_and_the_cwasm_block() {
     let mut seen = Vec::new();
     for file in &files {
         let rel = file.strip_prefix(&root).unwrap_or(file).to_string_lossy().replace('\\', "/");
-        // The guards quote the keyword in string literals.
-        if rel.contains("/tests/architecture_guards") {
+        // The guards quote the keyword. The engine has its list in `architecture_guards_engine.rs`.
+        if rel.contains("/tests/architecture_guards") || rel.starts_with("crates/wasm-engine/") {
             continue;
         }
         let src = read_text(file);

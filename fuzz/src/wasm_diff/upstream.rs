@@ -1,0 +1,134 @@
+//! A plan, run in Wasmtime as it is published.
+
+use std::sync::OnceLock;
+
+use wasmtime::{
+    Config, Engine, Extern, Func, FuncType, Global, GlobalType, Instance, Module, Mutability,
+    Store, Val, ValType,
+};
+
+use super::{host, Host, Instantiated, Outcome, Plan, Trace, Trap, Value, K};
+
+fn engine() -> Result<&'static Engine, String> {
+    static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+    ENGINE
+        .get_or_init(|| {
+            let mut config = Config::new();
+            // Faults as signals on macOS too, so that the handlers of the two engines are of
+            // one kind and each passes on what is not its own.
+            config.macos_use_mach_ports(false);
+            Engine::new(&config).map_err(|err| err.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn value(val: &Val) -> Result<Value, String> {
+    Ok(match val {
+        Val::I32(v) => Value::I32(*v),
+        Val::I64(v) => Value::I64(*v),
+        Val::F32(bits) => Value::F32(*bits),
+        Val::F64(bits) => Value::F64(*bits),
+        other => return Err(format!("a value that is not of WebAssembly 1.0: {other:?}")),
+    })
+}
+
+fn val(value: Value) -> Val {
+    match value {
+        Value::I32(v) => Val::I32(v),
+        Value::I64(v) => Val::I64(v),
+        Value::F32(bits) => Val::F32(bits),
+        Value::F64(bits) => Val::F64(bits),
+    }
+}
+
+/// The trap an error of Wasmtime is, or the error's text if it is none.
+fn trap(err: &wasmtime::Error) -> Result<Trap, String> {
+    use wasmtime::Trap as Theirs;
+    Ok(match err.downcast_ref::<Theirs>() {
+        Some(Theirs::UnreachableCodeReached) => Trap::Unreachable,
+        Some(Theirs::MemoryOutOfBounds) => Trap::MemoryOutOfBounds,
+        Some(Theirs::IntegerDivisionByZero) => Trap::IntegerDivideByZero,
+        Some(Theirs::IntegerOverflow) => Trap::IntegerOverflow,
+        Some(Theirs::BadConversionToInteger) => Trap::InvalidConversionToInteger,
+        Some(Theirs::TableOutOfBounds) => Trap::UndefinedElement,
+        Some(Theirs::IndirectCallToNull) => Trap::UninitializedElement,
+        Some(Theirs::BadSignature) => Trap::IndirectCallTypeMismatch,
+        Some(Theirs::StackOverflow) => Trap::StackExhausted,
+        _ => return Err(format!("{err:?}")),
+    })
+}
+
+fn import(store: &mut Store<()>, which: Host) -> Result<Extern, String> {
+    let engine = store.engine().clone();
+    let ty = match which {
+        Host::Add => FuncType::new(&engine, [ValType::I32, ValType::I32], [ValType::I32]),
+        Host::Mix => FuncType::new(&engine, [ValType::I64, ValType::F64], [ValType::F64]),
+        Host::Fail => FuncType::new(&engine, [ValType::I32], []),
+        Host::K => {
+            let ty = GlobalType::new(ValType::I64, Mutability::Const);
+            let global = Global::new(store, ty, Val::I64(K)).map_err(|err| err.to_string())?;
+            return Ok(Extern::Global(global));
+        }
+    };
+    let func = Func::new(store, ty, move |_, args, results| {
+        let args = args.iter().map(value).collect::<Result<Vec<_>, _>>();
+        let args = args.map_err(wasmtime::Error::msg)?;
+        let returned = host(which, &args).ok_or(wasmtime::Trap::UnreachableCodeReached)?;
+        for (slot, value) in results.iter_mut().zip(returned) {
+            *slot = val(value);
+        }
+        Ok(())
+    });
+    Ok(Extern::Func(func))
+}
+
+pub(super) fn run(plan: &Plan) -> Result<Trace, String> {
+    let engine = engine()?;
+    let mut trace = Trace::default();
+    let module = match Module::new(engine, &plan.wasm) {
+        Ok(module) => module,
+        Err(why) => {
+            trace.refused = Some(format!("{why:?}"));
+            return Ok(trace);
+        }
+    };
+    let mut store = Store::new(engine, ());
+    let imports = plan
+        .imports
+        .iter()
+        .map(|which| import(&mut store, *which))
+        .collect::<Result<Vec<_>, _>>()?;
+    let instance = match Instance::new(&mut store, &module, &imports) {
+        Ok(instance) => instance,
+        Err(err) => {
+            // A segment out of bounds and a start function that traps both come as a trap.
+            trace.instantiated = Some(Instantiated::StartTrapped(trap(&err)?));
+            return Ok(trace);
+        }
+    };
+    trace.instantiated = Some(Instantiated::Yes);
+
+    for call in &plan.calls {
+        let func = instance.get_func(&mut store, &call.export);
+        let func = func.ok_or_else(|| format!("no export {}", call.export))?;
+        let args: Vec<Val> = call.args.iter().copied().map(val).collect();
+        let mut results = vec![Val::I32(0); func.ty(&store).results().len()];
+        trace.calls.push(match func.call(&mut store, &args, &mut results) {
+            Ok(()) => Outcome::Returned(results.iter().map(value).collect::<Result<_, _>>()?),
+            Err(err) => Outcome::Trapped(trap(&err)?),
+        });
+    }
+
+    if let Some(name) = &plan.memory {
+        let memory = instance.get_memory(&mut store, name);
+        let memory = memory.ok_or_else(|| format!("no export {name}"))?;
+        trace.memory = Some(memory.data(&store).to_vec());
+    }
+    for name in &plan.globals {
+        let global = instance.get_global(&mut store, name);
+        let global = global.ok_or_else(|| format!("no global {name}"))?;
+        trace.globals.push(value(&global.get(&mut store))?);
+    }
+    Ok(trace)
+}

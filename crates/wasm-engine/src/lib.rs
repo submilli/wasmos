@@ -1,0 +1,76 @@
+//! `wasmos-wasm-engine`: a small WebAssembly engine (`docs/wasm-engine.md`).
+//!
+//! This crate is the runtime half and the embedding API. It takes what
+//! `wasmos-wasm-compile` compiled, puts it into executable memory and runs it: instances
+//! in a [`Store`], on [`Thread`]s that each have a stack of their own.
+//!
+//! ```text
+//! Engine ── compiles ──> Module ── Instance::new ──> Instance (in a Store)
+//!                                                       │ exports
+//! Thread (of the Store) ── call ──────────────────────> Func
+//! ```
+//!
+//! It has the names of the WebAssembly specification and no others, and depends on no
+//! other crate of this workspace but its compile half.
+//!
+//! # `unsafe`
+//!
+//! Running machine code that was generated a moment ago cannot be safe Rust. The `unsafe`
+//! of this crate is in three places, and each gives the rest a safe interface that checks
+//! what it is given (`docs/wasm-engine.md` §8):
+//!
+//! | Module | Why |
+//! |---|---|
+//! | `sys` | The host's virtual memory, its signal or exception handler, the instruction cache |
+//! | `stack` | A stack of the engine's own and the switch to it |
+//! | `entry` | Calling compiled code, and being called by it |
+//!
+//! `unsafe_code` is denied for the crate and allowed for those modules by name; the list
+//! is checked by `crates/vm/tests/architecture_guards_engine.rs`. Every block has a
+//! `// SAFETY:` comment and holds one unsafe operation.
+
+mod caller;
+mod code;
+mod config;
+mod context;
+mod engine;
+#[allow(unsafe_code)]
+mod entry;
+mod error;
+mod func;
+mod global;
+mod instance;
+mod instantiate;
+mod libcalls;
+mod memory;
+mod module;
+mod registry;
+#[allow(unsafe_code)]
+mod stack;
+mod store;
+#[allow(unsafe_code)]
+mod sys;
+mod table;
+mod thread;
+mod trap;
+mod traphandler;
+mod val;
+
+pub use caller::Caller;
+pub use config::{Config, MIN_HOST_STACK};
+pub use engine::Engine;
+pub use error::Error;
+pub use func::{Func, HostFn};
+pub use global::Global;
+pub use instance::{Extern, Instance};
+pub use memory::Memory;
+pub use module::{ExportType, ImportType, Module};
+pub use store::Store;
+pub use table::Table;
+pub use thread::{Progress, Thread};
+pub use trap::Trap;
+pub use val::Val;
+pub use wasmos_wasm_compile::{
+    CompileError, ExternType, FuncType, GlobalType, Limits, MemoryType, TableType, TrapCode,
+    ValType, MAX_PAGES, PAGE_SIZE,
+};

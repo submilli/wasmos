@@ -1,0 +1,265 @@
+//! The contract between compiled code and the runtime: where things are
+//! (`docs/wasm-engine.md` §3).
+//!
+//! Compiled code is given two pointers, an instance context and a thread context. This module
+//! says what is at which offset of each. The compiler reads the offsets from here when it
+//! writes a load, and the runtime reads them from here when it fills a context in, so the two
+//! cannot disagree.
+//!
+//! Every field is 8 bytes and little-endian. A context is an array of such words.
+
+use crate::error::CompileError;
+use crate::module::ModuleDesc;
+
+/// The size of one word of a context, in bytes.
+pub const WORD: u32 = 8;
+
+/// Offsets into the thread context (`docs/wasm-engine.md` §3.2).
+pub mod thread {
+    /// The lowest address compiled code may move the stack pointer to. Every function
+    /// compares against it on entry.
+    pub const STACK_LIMIT: i32 = 0;
+    /// A counter for fuel. Nothing reads it yet; the checks will be where the safepoints are.
+    pub const FUEL: i32 = 8;
+    /// The stack pointer of the innermost entry from the host into compiled code.
+    pub const ENTRY_SP: i32 = 16;
+    /// The frame pointer of that entry.
+    pub const ENTRY_FP: i32 = 24;
+    /// Where that entry continues when the code it called traps.
+    pub const ENTRY_PC: i32 = 32;
+    /// How many words compiled code knows of. The runtime may keep more after them.
+    pub const WORDS: usize = 5;
+}
+
+/// Offsets into the context of a host function, which a host function's record has where an
+/// instance's record has its instance context.
+pub mod host {
+    /// The address of the function the trampoline calls, in the host's C convention:
+    /// `fn(host context, thread context, values) -> status`.
+    pub const SHIM: i32 = 0;
+}
+
+/// A function record: what a function reference points at (`docs/wasm-engine.md` §3.3).
+pub mod func_ref {
+    /// The address of the function's code, in the convention of compiled code.
+    pub const CODE: i32 = 0;
+    /// The context the code is called with: an instance context, or a host function's.
+    pub const CONTEXT: i32 = 8;
+    /// The engine-wide identifier of the function's type.
+    pub const TYPE_ID: i32 = 16;
+    /// The size of a record, in bytes.
+    pub const SIZE: u32 = 32;
+}
+
+/// The size in bytes of one value passed in an array between the host and compiled code: 16,
+/// so that a 128-bit value will fit without the array changing shape.
+pub const VALUE_SLOT: u32 = 16;
+
+/// The functions of the runtime that compiled code calls, by their place in the table that
+/// the instance context points at. They take the host's C convention.
+pub mod builtin {
+    /// `memory.grow`: `fn(instance context, thread context, memory: i32, delta: i64) -> i64`,
+    /// the old size in pages or -1.
+    pub const MEMORY_GROW: u32 = 0;
+    /// How many builtins there are.
+    pub const COUNT: usize = 1;
+}
+
+/// The fixed fields at the start of an instance context.
+pub mod instance {
+    /// The address of the runtime's table of builtin functions.
+    pub const BUILTINS: i32 = 0;
+    /// A word the runtime keeps for itself. Compiled code does not read it.
+    pub const RESERVED: i32 = 8;
+    /// The bytes the fixed fields take.
+    pub const HEADER: u32 = 16;
+}
+
+/// Where the parts of one module's instance context are.
+///
+/// After the header come, each as an array:
+///
+/// | Part | Entry | Holds |
+/// |---|---|---|
+/// | type identifiers | 8 bytes | the engine-wide identifier of each type of the module |
+/// | imported functions | 16 bytes | the code address and the context to call it with |
+/// | tables | 16 bytes | the address of the first element, the address of the length word |
+/// | memories | 16 bytes | the address of byte 0, the address of the length word (bytes) |
+/// | imported globals | 8 bytes | the address of the global's cell |
+/// | defined globals | 16 bytes | the cell itself |
+/// | function records | 32 bytes | one per function of [`ModuleDesc::escaping_funcs`] |
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceLayout {
+    type_ids: u32,
+    imported_funcs: u32,
+    tables: u32,
+    memories: u32,
+    imported_globals: u32,
+    defined_globals: u32,
+    func_refs: u32,
+    size: u32,
+    counts: Counts,
+    escaping: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Counts {
+    types: u32,
+    imported_funcs: u32,
+    tables: u32,
+    memories: u32,
+    imported_globals: u32,
+    globals: u32,
+}
+
+fn count(len: usize) -> Result<u32, CompileError> {
+    u32::try_from(len).map_err(|_| CompileError::TooLarge("module"))
+}
+
+fn array(start: u32, entries: u32, entry_size: u32) -> Result<u32, CompileError> {
+    entries
+        .checked_mul(entry_size)
+        .and_then(|bytes| start.checked_add(bytes))
+        .filter(|end| *end <= i32::MAX.unsigned_abs())
+        .ok_or(CompileError::TooLarge("instance context"))
+}
+
+impl InstanceLayout {
+    /// Lays out the instance context of a module.
+    pub fn new(desc: &ModuleDesc) -> Result<Self, CompileError> {
+        let counts = Counts {
+            types: count(desc.types.len())?,
+            imported_funcs: desc.imported_funcs,
+            tables: count(desc.tables.len())?,
+            memories: count(desc.memories.len())?,
+            imported_globals: desc.imported_globals,
+            globals: count(desc.globals.len())?,
+        };
+        let escaping = desc.escaping_funcs();
+        let defined_globals = counts
+            .globals
+            .checked_sub(counts.imported_globals)
+            .ok_or(CompileError::Internal("more imported globals than globals"))?;
+
+        let type_ids = instance::HEADER;
+        let imported_funcs = array(type_ids, counts.types, 8)?;
+        let tables = array(imported_funcs, counts.imported_funcs, 16)?;
+        let memories = array(tables, counts.tables, 16)?;
+        let imported_globals = array(memories, counts.memories, 16)?;
+        let defined = array(imported_globals, counts.imported_globals, 8)?;
+        // A cell is 16 bytes and starts on a multiple of 16.
+        let defined = defined.checked_next_multiple_of(16).ok_or(CompileError::TooLarge("instance context"))?;
+        let func_refs = array(defined, defined_globals, 16)?;
+        let size = array(func_refs, count(escaping.len())?, func_ref::SIZE)?;
+        Ok(Self {
+            type_ids,
+            imported_funcs,
+            tables,
+            memories,
+            imported_globals,
+            defined_globals: defined,
+            func_refs,
+            size,
+            counts,
+            escaping,
+        })
+    }
+
+    /// The size of the context in bytes, a multiple of 16.
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    fn entry(start: u32, index: u32, limit: u32, entry_size: u32) -> Option<i32> {
+        if index >= limit {
+            return None;
+        }
+        let offset = index.checked_mul(entry_size)?.checked_add(start)?;
+        i32::try_from(offset).ok()
+    }
+
+    /// Where the engine-wide identifier of the module's type `ty` is.
+    pub fn type_id(&self, ty: u32) -> Option<i32> {
+        Self::entry(self.type_ids, ty, self.counts.types, 8)
+    }
+
+    /// Where the code address of imported function `func` is; its context is 8 bytes after.
+    pub fn imported_func(&self, func: u32) -> Option<i32> {
+        Self::entry(self.imported_funcs, func, self.counts.imported_funcs, 16)
+    }
+
+    /// Where the address of table `table`'s first element is; the address of its length word
+    /// is 8 bytes after.
+    pub fn table(&self, table: u32) -> Option<i32> {
+        Self::entry(self.tables, table, self.counts.tables, 16)
+    }
+
+    /// Where the address of memory `memory`'s byte 0 is; the address of its length word is 8
+    /// bytes after.
+    pub fn memory(&self, memory: u32) -> Option<i32> {
+        Self::entry(self.memories, memory, self.counts.memories, 16)
+    }
+
+    /// Where global `global` is reached from.
+    pub fn global(&self, global: u32) -> Option<GlobalPlace> {
+        if global < self.counts.imported_globals {
+            let offset = Self::entry(self.imported_globals, global, self.counts.imported_globals, 8)?;
+            return Some(GlobalPlace::Indirect(offset));
+        }
+        let defined = global.checked_sub(self.counts.imported_globals)?;
+        let limit = self.counts.globals.checked_sub(self.counts.imported_globals)?;
+        Self::entry(self.defined_globals, defined, limit, 16).map(GlobalPlace::Inline)
+    }
+
+    /// Where the record of function `func` is, if the module keeps one for it.
+    pub fn func_ref(&self, func: u32) -> Option<i32> {
+        let slot = self.escaping.binary_search(&func).ok()?;
+        let slot = u32::try_from(slot).ok()?;
+        Self::entry(self.func_refs, slot, u32::try_from(self.escaping.len()).ok()?, func_ref::SIZE)
+    }
+
+    /// The functions that have a record, in the order of their records.
+    pub fn escaping_funcs(&self) -> &[u32] {
+        &self.escaping
+    }
+}
+
+/// How compiled code reaches a global.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalPlace {
+    /// The cell is in the instance context at this offset.
+    Inline(i32),
+    /// The address of the cell is in the instance context at this offset.
+    Indirect(i32),
+}
+
+/// What the compiler assumes of every memory (`docs/wasm-engine.md` §3.4).
+///
+/// A memory is a reservation of address space that never moves. Its first 4 GiB are what an
+/// index can name, and `guard` bytes follow that are never accessible. Whatever of the first
+/// 4 GiB is past the memory's length is not accessible either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryPlan {
+    /// The bytes after the first 4 GiB that no access can succeed in.
+    pub guard: u64,
+}
+
+impl MemoryPlan {
+    /// The bytes an index alone can name.
+    pub const ADDRESSABLE: u64 = 1 << 32;
+
+    /// A guard past which no access of this engine can land, whatever its offset: the largest
+    /// offset, the largest access, rounded up to a page of memory.
+    pub const FULL_GUARD: u64 = (1 << 32) + 65536;
+
+    /// The address space one memory takes.
+    pub fn reservation(&self) -> Option<u64> {
+        Self::ADDRESSABLE.checked_add(self.guard)
+    }
+}
+
+impl Default for MemoryPlan {
+    fn default() -> Self {
+        Self { guard: Self::FULL_GUARD }
+    }
+}

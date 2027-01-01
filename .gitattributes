@@ -3,3 +3,6 @@
 # Tests compare program output with these byte for byte, on every host.
 *.expected text eol=lf
 *.elf binary
+# The specification's test suite is a copy that is never edited: no conversion of line endings.
+crates/wasm-engine/tests/testsuite/** -text
+crates/wasm-engine/tests/testsuite-1.0/** -text

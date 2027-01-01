@@ -1,0 +1,118 @@
+# The specification's test suite as it was for WebAssembly 1.0, and what the engine runs
+# of it. See `manifest.txt` for the form of this file.
+#
+# `tests/testsuite-1.0/` is `test/core` of the repository below at the commit below, which
+# is the tag `wg-1.0`, never edited. Its scripts need nothing past the MVP but for two,
+# which import and export mutable globals: that was in the 1.0 Recommendation, and is a
+# proposal of its own in the engine's plan.
+
+suite WebAssembly/spec 977f97014c962f7bd1291fcc6d28b41a924882bf
+
+feature mvp             has
+feature mutable-global  waits SUB-2933
+
+file address.wast                mvp
+file align.wast                  mvp
+file binary-leb128.wast          mvp
+file binary.wast                 mvp
+file block.wast                  mvp
+file br.wast                     mvp
+file br_if.wast                  mvp
+file br_table.wast               mvp
+file break-drop.wast             mvp
+file call.wast                   mvp
+file call_indirect.wast          mvp
+file comments.wast               mvp
+file const.wast                  mvp
+file conversions.wast            mvp
+file custom.wast                 mvp
+file data.wast                   mvp
+file elem.wast                   mvp
+file endianness.wast             mvp
+file exports.wast                mvp
+file f32.wast                    mvp
+file f32_bitwise.wast            mvp
+file f32_cmp.wast                mvp
+file f64.wast                    mvp
+file f64_bitwise.wast            mvp
+file f64_cmp.wast                mvp
+file fac.wast                    mvp
+file float_exprs.wast            mvp
+file float_literals.wast         mvp
+file float_memory.wast           mvp
+file float_misc.wast             mvp
+file forward.wast                mvp
+file func.wast                   mvp
+file func_ptrs.wast              mvp
+file globals.wast                mvp mutable-global
+file i32.wast                    mvp
+file i64.wast                    mvp
+file if.wast                     mvp
+file imports.wast                mvp
+file inline-module.wast          mvp
+file int_exprs.wast              mvp
+file int_literals.wast           mvp
+file labels.wast                 mvp
+file left-to-right.wast          mvp
+file linking.wast                mvp mutable-global
+file load.wast                   mvp
+file local_get.wast              mvp
+file local_set.wast              mvp
+file local_tee.wast              mvp
+file loop.wast                   mvp
+file memory.wast                 mvp
+file memory_grow.wast            mvp
+file memory_redundancy.wast      mvp
+file memory_size.wast            mvp
+file memory_trap.wast            mvp
+file names.wast                  mvp
+file nop.wast                    mvp
+file return.wast                 mvp
+file select.wast                 mvp
+file skip-stack-guard-page.wast  mvp
+file stack.wast                  mvp
+file start.wast                  mvp
+file store.wast                  mvp
+file switch.wast                 mvp
+file token.wast                  mvp
+file traps.wast                  mvp
+file type.wast                   mvp
+file unreachable.wast            mvp
+file unreached-invalid.wast      mvp
+file unwind.wast                 mvp
+file utf8-custom-section-id.wast mvp
+file utf8-import-field.wast      mvp
+file utf8-import-module.wast     mvp
+file utf8-invalid-encoding.wast  mvp
+
+# Directives that do not run. Each is a place where the specification changed after 1.0
+# and the validator, with every proposal off, still reads a module as the specification
+# reads it today. None is a module the 1.0 text accepts and the engine refuses.
+
+# A limit of a memory and the offset of an access are 64-bit numbers today (memory64), so
+# six bytes of LEB128 for one are not too long.
+skip binary-leb128.wast:216 a limit is read as 64 bits, as the specification has it today
+skip binary-leb128.wast:224 a limit is read as 64 bits, as the specification has it today
+skip binary-leb128.wast:403 an offset is read as 64 bits, as the specification has it today
+skip binary-leb128.wast:460 an offset is read as 64 bits, as the specification has it today
+
+# The byte after `memory.size` and `memory.grow` is a memory index in LEB128 today, so a
+# zero written in several bytes is a zero. 1.0 had one byte that had to be zero.
+skip binary.wast:162 the byte after memory.grow is read as an index in LEB128
+skip binary.wast:182 the byte after memory.grow is read as an index in LEB128
+skip binary.wast:201 the byte after memory.grow is read as an index in LEB128
+skip binary.wast:220 the byte after memory.grow is read as an index in LEB128
+skip binary.wast:259 the byte after memory.size is read as an index in LEB128
+skip binary.wast:278 the byte after memory.size is read as an index in LEB128
+skip binary.wast:296 the byte after memory.size is read as an index in LEB128
+skip binary.wast:314 the byte after memory.size is read as an index in LEB128
+
+# `br_table` to labels of different types in code that cannot be reached is valid today
+# (`meet-bottom` in unreached-valid.wast of the suite above).
+skip unreached-invalid.wast:538 valid in the specification today
+
+# In the text of 1.0 the name after `data` or `elem` is the memory's or the table's; today
+# it is the segment's, and the runner's parser reads today's text. These two modules give
+# two segments one name that way. The other directives of both scripts run.
+skip data.wast:5 the text of 1.0 names the memory where today's names the segment
+skip elem.wast:4 the text of 1.0 names the table where today's names the segment

@@ -1,0 +1,128 @@
+//! Memory instructions: loads, stores, `memory.size` and `memory.grow`.
+//!
+//! Every load and store asks [`FuncEnv::address`](super::env::FuncEnv::address) for its
+//! address and uses nothing else. The alignment a module states is a hint and is ignored, as
+//! upstream ignores it.
+
+use cranelift_codegen::ir::{types, InstBuilder, MemFlagsData, Type};
+use wasmparser::{MemArg, Operator};
+
+use super::Cx;
+use crate::error::CompileError;
+use crate::trap::TrapCode;
+
+/// The flags of an access to guest memory: little-endian, and a fault is an access out of
+/// bounds.
+fn guest() -> MemFlagsData {
+    MemFlagsData::new()
+        .with_endianness(cranelift_codegen::ir::Endianness::Little)
+        .with_trap_code(Some(TrapCode::MemoryOutOfBounds.to_ir()))
+}
+
+/// How many bytes an access reads or writes, and how a load fills the rest of its result.
+#[derive(Clone, Copy)]
+enum Opcode {
+    /// The whole value.
+    Load,
+    Sload8,
+    Uload8,
+    Sload16,
+    Uload16,
+    Sload32,
+    Uload32,
+    /// The whole value.
+    Store,
+    Istore8,
+    Istore16,
+    Istore32,
+}
+
+fn load(
+    cx: &mut Cx<'_, '_>,
+    memarg: &MemArg,
+    opcode: Opcode,
+    ty: Type,
+    size: u8,
+) -> Result<(), CompileError> {
+    let index = cx.s.pop1()?;
+    let address = cx.env.address(&mut cx.b, memarg.memory, index, memarg.offset, size)?;
+    let ins = cx.b.ins();
+    let value = match opcode {
+        Opcode::Load => ins.load(ty, guest(), address, 0),
+        Opcode::Sload8 => ins.sload8(ty, guest(), address, 0),
+        Opcode::Uload8 => ins.uload8(ty, guest(), address, 0),
+        Opcode::Sload16 => ins.sload16(ty, guest(), address, 0),
+        Opcode::Uload16 => ins.uload16(ty, guest(), address, 0),
+        Opcode::Sload32 => ins.sload32(guest(), address, 0),
+        Opcode::Uload32 => ins.uload32(guest(), address, 0),
+        Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32 => {
+            return Err(CompileError::Internal("a store where a load was translated"));
+        }
+    };
+    cx.s.push1(value);
+    Ok(())
+}
+
+fn store(
+    cx: &mut Cx<'_, '_>,
+    memarg: &MemArg,
+    opcode: Opcode,
+    size: u8,
+) -> Result<(), CompileError> {
+    let (index, value) = cx.s.pop2()?;
+    let address = cx.env.address(&mut cx.b, memarg.memory, index, memarg.offset, size)?;
+    let ins = cx.b.ins();
+    match opcode {
+        Opcode::Store => ins.store(guest(), value, address, 0),
+        Opcode::Istore8 => ins.istore8(guest(), value, address, 0),
+        Opcode::Istore16 => ins.istore16(guest(), value, address, 0),
+        Opcode::Istore32 => ins.istore32(guest(), value, address, 0),
+        _ => return Err(CompileError::Internal("a load where a store was translated")),
+    };
+    Ok(())
+}
+
+/// One memory instruction. Returns `false`, having done nothing, if `op` is not one.
+pub(super) fn operator(cx: &mut Cx<'_, '_>, op: &Operator<'_>) -> Result<bool, CompileError> {
+    use types::{F32, F64, I32, I64};
+    match op {
+        Operator::I32Load { memarg } => load(cx, memarg, Opcode::Load, I32, 4)?,
+        Operator::I64Load { memarg } => load(cx, memarg, Opcode::Load, I64, 8)?,
+        Operator::F32Load { memarg } => load(cx, memarg, Opcode::Load, F32, 4)?,
+        Operator::F64Load { memarg } => load(cx, memarg, Opcode::Load, F64, 8)?,
+        Operator::I32Load8S { memarg } => load(cx, memarg, Opcode::Sload8, I32, 1)?,
+        Operator::I32Load8U { memarg } => load(cx, memarg, Opcode::Uload8, I32, 1)?,
+        Operator::I32Load16S { memarg } => load(cx, memarg, Opcode::Sload16, I32, 2)?,
+        Operator::I32Load16U { memarg } => load(cx, memarg, Opcode::Uload16, I32, 2)?,
+        Operator::I64Load8S { memarg } => load(cx, memarg, Opcode::Sload8, I64, 1)?,
+        Operator::I64Load8U { memarg } => load(cx, memarg, Opcode::Uload8, I64, 1)?,
+        Operator::I64Load16S { memarg } => load(cx, memarg, Opcode::Sload16, I64, 2)?,
+        Operator::I64Load16U { memarg } => load(cx, memarg, Opcode::Uload16, I64, 2)?,
+        Operator::I64Load32S { memarg } => load(cx, memarg, Opcode::Sload32, I64, 4)?,
+        Operator::I64Load32U { memarg } => load(cx, memarg, Opcode::Uload32, I64, 4)?,
+        Operator::I32Store { memarg } | Operator::F32Store { memarg } => {
+            store(cx, memarg, Opcode::Store, 4)?;
+        }
+        Operator::I64Store { memarg } | Operator::F64Store { memarg } => {
+            store(cx, memarg, Opcode::Store, 8)?;
+        }
+        Operator::I32Store8 { memarg } | Operator::I64Store8 { memarg } => {
+            store(cx, memarg, Opcode::Istore8, 1)?;
+        }
+        Operator::I32Store16 { memarg } | Operator::I64Store16 { memarg } => {
+            store(cx, memarg, Opcode::Istore16, 2)?;
+        }
+        Operator::I64Store32 { memarg } => store(cx, memarg, Opcode::Istore32, 4)?,
+        Operator::MemorySize { mem } => {
+            let pages = cx.env.memory_size(&mut cx.b, *mem)?;
+            cx.s.push1(pages);
+        }
+        Operator::MemoryGrow { mem } => {
+            let delta = cx.s.pop1()?;
+            let old = cx.env.memory_grow(&mut cx.b, *mem, delta)?;
+            cx.s.push1(old);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}

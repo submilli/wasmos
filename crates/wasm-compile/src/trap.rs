@@ -1,0 +1,76 @@
+//! The traps compiled code can raise, and the code each has in a trap site
+//! (`docs/wasm-engine.md` §3.6).
+
+use cranelift_codegen::ir;
+
+/// Why compiled code stopped. One per trap the specification defines, and one of the engine's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TrapCode {
+    /// `unreachable` was executed.
+    Unreachable = 1,
+    /// An access outside a memory.
+    MemoryOutOfBounds = 2,
+    /// An integer was divided by zero.
+    IntegerDivideByZero = 3,
+    /// The result of an integer operation does not fit: `INT_MIN / -1`, or a float too large
+    /// to convert.
+    IntegerOverflow = 4,
+    /// A NaN was converted to an integer.
+    InvalidConversionToInteger = 5,
+    /// `call_indirect` with an index outside the table.
+    UndefinedElement = 6,
+    /// `call_indirect` of an element that holds no function.
+    UninitializedElement = 7,
+    /// `call_indirect` of a function of another type.
+    IndirectCallTypeMismatch = 8,
+    /// The stack is used up.
+    StackExhausted = 9,
+    /// A host function did not return normally. What it left is in the thread, not here.
+    Host = 10,
+}
+
+const USER_BASE: u8 = 1;
+
+impl TrapCode {
+    /// Every code, for tables and tests.
+    pub const ALL: [TrapCode; 10] = [
+        TrapCode::Unreachable,
+        TrapCode::MemoryOutOfBounds,
+        TrapCode::IntegerDivideByZero,
+        TrapCode::IntegerOverflow,
+        TrapCode::InvalidConversionToInteger,
+        TrapCode::UndefinedElement,
+        TrapCode::UninitializedElement,
+        TrapCode::IndirectCallTypeMismatch,
+        TrapCode::StackExhausted,
+        TrapCode::Host,
+    ];
+
+    /// The code from its number, as an artifact or a trap record holds it.
+    pub fn from_u8(raw: u8) -> Option<Self> {
+        Self::ALL.iter().copied().find(|code| *code as u8 == raw)
+    }
+
+    /// The Cranelift code a trapping instruction carries for this trap. The ones Cranelift
+    /// raises by itself have codes of its own; the rest are user codes.
+    pub(crate) fn to_ir(self) -> ir::TrapCode {
+        match self {
+            Self::StackExhausted => ir::TrapCode::STACK_OVERFLOW,
+            Self::MemoryOutOfBounds => ir::TrapCode::HEAP_OUT_OF_BOUNDS,
+            Self::IntegerDivideByZero => ir::TrapCode::INTEGER_DIVISION_BY_ZERO,
+            Self::IntegerOverflow => ir::TrapCode::INTEGER_OVERFLOW,
+            Self::InvalidConversionToInteger => ir::TrapCode::BAD_CONVERSION_TO_INTEGER,
+            Self::Unreachable
+            | Self::UndefinedElement
+            | Self::UninitializedElement
+            | Self::IndirectCallTypeMismatch
+            | Self::Host => ir::TrapCode::unwrap_user((self as u8).saturating_add(USER_BASE)),
+        }
+    }
+
+    /// The trap a site of compiled code stands for, from the code Cranelift recorded there.
+    pub(crate) fn from_ir(code: ir::TrapCode) -> Option<Self> {
+        Self::ALL.iter().copied().find(|candidate| candidate.to_ir() == code)
+    }
+}
