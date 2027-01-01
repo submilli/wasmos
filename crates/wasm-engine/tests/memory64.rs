@@ -5,7 +5,8 @@
 
 use wasmos_wasm_engine::{
     AddrType, Config, Engine, Error, Extern, Func, FuncType, Instance, Memory, MemoryType, Module,
-    Store, Table, TableType, Thread, TrapCode, Val, ValType, MAX_PAGES, MAX_PAGES64, PAGE_SIZE,
+    RefType, Store, Table, TableType, Thread, TrapCode, Val, ValType, MAX_PAGES, MAX_PAGES64,
+    PAGE_SIZE,
 };
 
 const MODULE: &str = r#"(module
@@ -140,10 +141,10 @@ fn a_table_is_indexed_by_64_bits() {
     let Some(Extern::Table(table)) = f.instance.export(&f.store, "table").unwrap() else {
         panic!("a table");
     };
-    assert_eq!(table.ty(&f.store).unwrap(), TableType::new64(4, Some(8)));
+    assert_eq!(table.ty(&f.store).unwrap(), TableType::new64(RefType::FuncRef, 4, Some(8)));
     assert_eq!(table.size(&f.store).unwrap(), 4);
-    let seven = table.get(&f.store, 1).unwrap().unwrap();
-    table.set(&f.store, 3, Some(seven)).unwrap();
+    let seven = table.get(&f.store, 1).unwrap();
+    table.set(&f.store, 3, seven).unwrap();
     assert_eq!(f.value("call", &[3]), 7);
     assert!(table.get(&f.store, 1 << 32).is_err());
 }
@@ -157,8 +158,12 @@ fn an_import_has_the_index_type_it_asks_for() {
     let mut thread = Thread::new(&store).unwrap();
     let wide = Extern::Memory(Memory::new(&store, MemoryType::new64(1, None)).unwrap());
     let narrow = Extern::Memory(Memory::new(&store, MemoryType::new(1, None)).unwrap());
-    let wide_table = Extern::Table(Table::new(&store, TableType::new64(1, None)).unwrap());
-    let narrow_table = Extern::Table(Table::new(&store, TableType::new(1, None)).unwrap());
+    let wide_table = Extern::Table(
+        Table::new(&store, TableType::new64(RefType::FuncRef, 1, None), Val::FuncRef(None)).unwrap(),
+    );
+    let narrow_table = Extern::Table(
+        Table::new(&store, TableType::new(RefType::FuncRef, 1, None), Val::FuncRef(None)).unwrap(),
+    );
     let module = |wat: &str| Module::new(&engine, &wat::parse_str(wat).unwrap()).unwrap();
     let mut links = |wat: &str, import: Extern| {
         match Instance::new(&store, &module(wat), &[import], &mut thread) {

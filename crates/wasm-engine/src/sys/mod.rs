@@ -7,7 +7,7 @@
 
 use std::io;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 mod unix;
@@ -141,6 +141,9 @@ impl Mapping {
     /// accessible.
     pub(crate) fn write(&self, offset: usize, bytes: &[u8]) -> Option<()> {
         let dst = self.range(offset, bytes.len())?;
+        if bytes.is_empty() {
+            return Some(());
+        }
         // SAFETY: `dst..dst + bytes.len()` is accessible memory of this mapping, and `bytes`
         // is a slice of the caller's, which cannot overlap a mapping nothing borrows from.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_ptr(), bytes.len()) };
@@ -150,8 +153,70 @@ impl Mapping {
     /// Copies from `offset` into `bytes`. Refused unless the whole range is accessible.
     pub(crate) fn read(&self, offset: usize, bytes: &mut [u8]) -> Option<()> {
         let src = self.range(offset, bytes.len())?;
+        if bytes.is_empty() {
+            return Some(());
+        }
         // SAFETY: as for `write`, with the directions exchanged.
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), bytes.as_mut_ptr(), bytes.len()) };
+        Some(())
+    }
+
+    /// Copies `len` bytes from `src` in `other` to `dst` in `self`, allowing overlap when
+    /// `self` and `other` are the same mapping. Refused unless both ranges are accessible.
+    pub(crate) fn copy_from(
+        &self,
+        dst: usize,
+        other: &Mapping,
+        src: usize,
+        len: usize,
+    ) -> Option<()> {
+        let src = other.range(src, len)?;
+        let dst = self.range(dst, len)?;
+        if len == 0 {
+            return Some(());
+        }
+        // SAFETY: both ranges are accessible memory of their mappings, and `ptr::copy`
+        // handles overlapping regions when `self` and `other` are the same mapping.
+        unsafe { std::ptr::copy(src.as_ptr(), dst.as_ptr(), len) };
+        Some(())
+    }
+
+    /// Fills `len` bytes starting at `dst` with `byte`. Refused unless the whole range is
+    /// accessible.
+    pub(crate) fn fill(&self, dst: usize, byte: u8, len: usize) -> Option<()> {
+        let dst = self.range(dst, len)?;
+        if len == 0 {
+            return Some(());
+        }
+        // SAFETY: `dst..dst + len` is accessible writable memory of this mapping.
+        unsafe { std::ptr::write_bytes(dst.as_ptr(), byte, len) };
+        Some(())
+    }
+
+    /// Atomically reads an aligned 64-bit word at `offset`.
+    pub(crate) fn load_u64(&self, offset: usize) -> Option<u64> {
+        if !offset.is_multiple_of(8) {
+            return None;
+        }
+        let ptr = self.range(offset, 8)?;
+        // SAFETY: `base` is page-aligned and `offset` is a multiple of 8, so `ptr` is
+        // 8-byte aligned and points to accessible memory of this mapping for the duration
+        // of the atomic load.
+        let atom = unsafe { AtomicU64::from_ptr(ptr.as_ptr().cast::<u64>()) };
+        Some(atom.load(Ordering::Acquire))
+    }
+
+    /// Atomically writes an aligned 64-bit word at `offset`.
+    pub(crate) fn store_u64(&self, offset: usize, value: u64) -> Option<()> {
+        if !offset.is_multiple_of(8) {
+            return None;
+        }
+        let ptr = self.range(offset, 8)?;
+        // SAFETY: `base` is page-aligned and `offset` is a multiple of 8, so `ptr` is
+        // 8-byte aligned and points to accessible writable memory of this mapping for the
+        // duration of the atomic store.
+        let atom = unsafe { AtomicU64::from_ptr(ptr.as_ptr().cast::<u64>()) };
+        atom.store(value, Ordering::Release);
         Some(())
     }
 }

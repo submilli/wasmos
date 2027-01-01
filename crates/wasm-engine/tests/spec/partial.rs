@@ -112,37 +112,21 @@ fn atomics_of_the_threads_proposal_on_a_memory_that_is_not_shared() {
 }
 
 #[test]
-fn tail_calls_of_the_suite_without_two_results_and_typed_references() {
+fn tail_calls_of_the_suite_without_typed_references() {
     let cuts = [
-        // `$swizzle`, which has two results, and the function that tail-calls it.
-        Cut {
-            from: "  (func $swizzle ",
-            until: "  ;; Result subtyping",
-            invokes: &["type-f64-i64-to-i32-f32"],
-        },
         // A function that returns a typed function reference, and one that tail-calls it:
         // up to the line that closes the module.
         Cut { from: "  ;; Result subtyping", until: ")", invokes: &["type-funcref"] },
     ];
-    part("return_call.wast", &cuts, 2, 50);
+    part("return_call.wast", &cuts, 1, 52);
 }
 
 #[test]
-fn indirect_tail_calls_of_the_suite_without_two_results_and_more_tables() {
+fn indirect_tail_calls_of_the_suite_without_typed_references() {
     let cuts = [
-        // `$swizzle`, which has two results, and the function that tail-calls it.
-        Cut { from: "  (func $swizzle ", until: "  (table funcref", invokes: &[] },
-        // The second and third table, and the function that calls through each.
-        Cut { from: "  ;; Multiple tables", until: "  ;; Recursion", invokes: &["call-tab"] },
-        // A fourth table, which holds the function with two results.
-        Cut {
-            from: "  ;; Multiple parameters / multiple results",
-            until: "  ;; Result subtyping",
-            invokes: &["call_tailprint", "call_mpmr"],
-        },
-        // A fifth, for a function that returns a typed function reference: up to the line
+        // A table for a function that returns a typed function reference: up to the line
         // that closes the module.
         Cut { from: "  ;; Result subtyping", until: ")", invokes: &["type-funcref"] },
     ];
-    part("return_call_indirect.wast", &cuts, 6, 75);
+    part("return_call_indirect.wast", &cuts, 1, 80);
 }

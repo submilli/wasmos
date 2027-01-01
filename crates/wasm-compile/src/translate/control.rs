@@ -72,7 +72,7 @@ pub(super) fn operator(cx: &mut Cx<'_, '_>, op: &Operator<'_>) -> Result<(), Com
         Operator::Return => {
             let results = cx.s.function_frame()?.results();
             let values = cx.s.peekn(results)?.to_vec();
-            cx.b.ins().return_(&values);
+            cx.env.emit_return(&mut cx.b, &values)?;
             cx.s.popn(results)?;
             cx.s.reachable = false;
         }

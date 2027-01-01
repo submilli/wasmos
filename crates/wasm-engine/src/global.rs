@@ -30,10 +30,10 @@ enum Cell {
 }
 
 impl GlobalData {
-    pub(crate) fn own(ty: GlobalType, value: &Val) -> Self {
+    pub(crate) fn own(ty: GlobalType, bits: u64) -> Self {
         let cell = Box::new(Pair::default());
         let [word, _] = &cell.0;
-        word.store(value.to_bits(), std::sync::atomic::Ordering::Release);
+        word.store(bits, std::sync::atomic::Ordering::Release);
         Self { ty, cell: Cell::Own(cell) }
     }
 
@@ -53,27 +53,24 @@ impl GlobalData {
         }
     }
 
-    pub(crate) fn get(&self) -> Option<Val> {
-        let bits = match &self.cell {
-            Cell::Own(cell) => {
-                let [word, _] = &cell.0;
-                word.load(std::sync::atomic::Ordering::Acquire)
-            }
-            Cell::Inline { instance, offset } => instance.upgrade()?.context().get(*offset)?,
-        };
-        Some(Val::from_bits(self.ty.content, bits))
-    }
-
-    pub(crate) fn set(&self, value: &Val) -> Option<()> {
+    pub(crate) fn get_bits(&self) -> Option<u64> {
         match &self.cell {
             Cell::Own(cell) => {
                 let [word, _] = &cell.0;
-                word.store(value.to_bits(), std::sync::atomic::Ordering::Release);
+                Some(word.load(std::sync::atomic::Ordering::Acquire))
+            }
+            Cell::Inline { instance, offset } => instance.upgrade()?.context().get(*offset),
+        }
+    }
+
+    pub(crate) fn set_bits(&self, bits: u64) -> Option<()> {
+        match &self.cell {
+            Cell::Own(cell) => {
+                let [word, _] = &cell.0;
+                word.store(bits, std::sync::atomic::Ordering::Release);
                 Some(())
             }
-            Cell::Inline { instance, offset } => {
-                instance.upgrade()?.context().set(*offset, value.to_bits())
-            }
+            Cell::Inline { instance, offset } => instance.upgrade()?.context().set(*offset, bits),
         }
     }
 }
@@ -88,7 +85,8 @@ impl Global {
         if value.ty() != ty.content {
             return Err(Error::Arguments(format!("a {} for a global of {}", value.ty(), ty.content)));
         }
-        store.add_global(Arc::new(GlobalData::own(ty, &value))).map(Self)
+        let bits = value.to_bits_in(store)?;
+        store.add_global(Arc::new(GlobalData::own(ty, bits))).map(Self)
     }
 
     /// The type of the global.
@@ -98,7 +96,9 @@ impl Global {
 
     /// The value.
     pub fn get(&self, store: &Store) -> Result<Val, Error> {
-        store.global(self.0)?.get().ok_or(Error::Internal("a global without its instance"))
+        let data = store.global(self.0)?;
+        let bits = data.get_bits().ok_or(Error::Internal("a global without its instance"))?;
+        Val::from_bits_in(store, data.ty().content, bits)
     }
 
     /// Changes the value of a mutable global.
@@ -111,6 +111,7 @@ impl Global {
         if value.ty() != ty.content {
             return Err(Error::Arguments(format!("a {} for a global of {}", value.ty(), ty.content)));
         }
-        data.set(&value).ok_or(Error::Internal("a global without its instance"))
+        let bits = value.to_bits_in(store)?;
+        data.set_bits(bits).ok_or(Error::Internal("a global without its instance"))
     }
 }

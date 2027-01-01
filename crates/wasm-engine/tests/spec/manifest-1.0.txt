@@ -9,7 +9,7 @@
 suite WebAssembly/spec 977f97014c962f7bd1291fcc6d28b41a924882bf
 
 feature mvp             has
-feature mutable-global  waits SUB-2933
+feature mutable-global  has
 
 file address.wast                mvp
 file align.wast                  mvp
@@ -116,3 +116,50 @@ skip unreached-invalid.wast:538 valid in the specification today
 # two segments one name that way. The other directives of both scripts run.
 skip data.wast:5 the text of 1.0 names the memory where today's names the segment
 skip elem.wast:4 the text of 1.0 names the table where today's names the segment
+
+# Multi-value and reference types (multiple tables) are now enabled, so 1.0 assertions
+# rejecting multiple results or multiple tables no longer fail validation.
+skip func.wast:492 multiple results are valid with multi-value
+skip func.wast:496 multiple results are valid with multi-value
+skip imports.wast:309 multiple tables are valid with reference types
+skip imports.wast:313 multiple tables are valid with reference types
+skip imports.wast:317 multiple tables are valid with reference types
+skip type.wast:52 multiple results are valid with multi-value
+skip type.wast:56 multiple results are valid with multi-value
+
+# Bulk memory changed active segment out-of-bounds from a link error (rolling back prior
+# segments) to a trap (leaving prior segments applied).
+skip data.wast:161 out-of-bounds active data segment traps since bulk memory
+skip data.wast:169 out-of-bounds active data segment traps since bulk memory
+skip data.wast:177 out-of-bounds active data segment traps since bulk memory
+skip data.wast:185 out-of-bounds active data segment traps since bulk memory
+skip data.wast:193 out-of-bounds active data segment traps since bulk memory
+skip data.wast:210 out-of-bounds active data segment traps since bulk memory
+skip data.wast:219 out-of-bounds active data segment traps since bulk memory
+skip data.wast:226 out-of-bounds active data segment traps since bulk memory
+skip data.wast:234 out-of-bounds active data segment traps since bulk memory
+skip data.wast:242 out-of-bounds active data segment traps since bulk memory
+skip data.wast:250 out-of-bounds active data segment traps since bulk memory
+skip data.wast:257 out-of-bounds active data segment traps since bulk memory
+skip data.wast:265 out-of-bounds active data segment traps since bulk memory
+skip data.wast:272 out-of-bounds active data segment traps since bulk memory
+skip elem.wast:142 out-of-bounds active elem segment traps since bulk memory
+skip elem.wast:151 out-of-bounds active elem segment traps since bulk memory
+skip elem.wast:160 out-of-bounds active elem segment traps since bulk memory
+skip elem.wast:169 out-of-bounds active elem segment traps since bulk memory
+skip elem.wast:177 out-of-bounds active elem segment traps since bulk memory
+skip elem.wast:185 out-of-bounds active elem segment traps since bulk memory
+skip elem.wast:194 out-of-bounds active elem segment traps since bulk memory
+skip elem.wast:202 out-of-bounds active elem segment traps since bulk memory
+skip elem.wast:211 out-of-bounds active elem segment traps since bulk memory
+skip elem.wast:219 out-of-bounds active elem segment traps since bulk memory
+skip elem.wast:228 out-of-bounds active elem segment traps since bulk memory
+skip elem.wast:236 out-of-bounds active elem segment traps since bulk memory
+skip linking.wast:206 out-of-bounds active elem segment traps since bulk memory
+skip linking.wast:227 out-of-bounds active elem segment traps since bulk memory
+skip linking.wast:238 out-of-bounds active data segment traps since bulk memory
+skip linking.wast:298 out-of-bounds active data segment traps since bulk memory
+skip linking.wast:334 out-of-bounds active data segment traps since bulk memory
+skip linking.wast:342 earlier active data segment stays written when a later one traps
+skip linking.wast:344 out-of-bounds active elem segment traps since bulk memory
+skip linking.wast:354 earlier active data segment stays written when a later one traps

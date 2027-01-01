@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::engine::Engine;
 use crate::error::Error;
-use crate::func::FuncData;
+use crate::func::{Func, FuncData};
 use crate::global::GlobalData;
 use crate::instance::InstanceData;
 use crate::memory::MemoryData;
@@ -128,6 +128,18 @@ impl Store {
     /// The handle of the function whose record is at `record`, if it has one.
     pub(crate) fn func_by_record(&self, record: usize) -> Option<Handle> {
         self.objects().by_record.get(&record).copied()
+    }
+
+    /// The function of this store whose record is at `record`, making a handle for an
+    /// instance's function if nothing has asked for one yet.
+    pub(crate) fn func_from_record(&self, record: usize) -> Result<Func, Error> {
+        if let Some(handle) = self.func_by_record(record) {
+            return Ok(Func(handle));
+        }
+        let instance = self
+            .instance_with_record(record)
+            .ok_or(Error::Internal("a reference that is no function of the store"))?;
+        instance.func_at_record(self, record)
     }
 
     pub(crate) fn add_table(&self, data: Arc<TableData>) -> Result<Handle, Error> {

@@ -26,11 +26,12 @@ pub use artifact::{Artifact, Code, Libcall, LibcallSite, Trampolines, TrapSite};
 pub use compiler::{Compiler, Options};
 pub use error::CompileError;
 pub use module::{
-    ConstExpr, DataSegment, ElementSegment, Export, ExternKind, Import, ImportKind, ModuleDesc,
+    ConstExpr, ConstOp, DataKind, DataSegment, ElementItems, ElementKind, ElementSegment, Export,
+    ExternKind, Import, ImportKind, ModuleDesc,
 };
 pub use parse::FEATURES;
 pub use trap::TrapCode;
 pub use types::{
-    AddrType, ExternType, FuncType, GlobalType, Limits, MemoryType, TableType, ValType, MAX_PAGES,
-    MAX_PAGES64, PAGE_SIZE,
+    AddrType, ExternType, FuncType, GlobalType, Limits, MemoryType, RefType, TableType, ValType,
+    MAX_PAGES, MAX_PAGES64, PAGE_SIZE,
 };

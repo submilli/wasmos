@@ -1,12 +1,17 @@
 //! Instantiation, in the order the specification gives it (`docs/wasm-engine.md` §4.4):
-//! match the imports, make the tables and memories, fill in the context, check that every
-//! segment fits, write the segments, run the start function.
+//! match the imports, make the tables and memories, fill in the context, evaluate element
+//! segments, apply active element and data segments in order (dropping each after), and run
+//! the start function.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use wasmos_wasm_compile::layout::{func_ref, instance, GlobalPlace, InstanceLayout};
-use wasmos_wasm_compile::{AddrType, ConstExpr, ImportKind, ModuleDesc};
+use wasmos_wasm_compile::layout::{func_ref, imported_func, instance, GlobalPlace, InstanceLayout};
+use wasmos_wasm_compile::{
+    AddrType, ConstExpr, ConstOp, DataKind, ElementItems, ElementKind, ImportKind, ModuleDesc,
+    TrapCode,
+};
 
 use crate::context::Context;
 use crate::entry;
@@ -19,6 +24,7 @@ use crate::module::Module;
 use crate::store::{Handle, Store};
 use crate::table::{Table, TableData};
 use crate::thread::{self, Thread};
+use crate::trap::Trap;
 
 const LAYOUT: Error = Error::Internal("the instance layout does not match the module");
 
@@ -97,20 +103,77 @@ fn index(at: usize) -> Result<u32, Error> {
     u32::try_from(at).map_err(|_| LAYOUT)
 }
 
-/// The value of a constant expression, as the bits of a cell.
-fn constant(expr: &ConstExpr, globals: &[(Global, Arc<GlobalData>)]) -> Result<u64, Error> {
-    Ok(match *expr {
-        ConstExpr::I32(value) => u64::from(value.cast_unsigned()),
-        ConstExpr::I64(value) => value.cast_unsigned(),
-        ConstExpr::F32(bits) => u64::from(bits),
-        ConstExpr::F64(bits) => bits,
-        ConstExpr::GlobalGet(global) => {
-            // The validator allows only an imported global here.
-            let global = usize::try_from(global).ok().and_then(|global| globals.get(global));
-            let value = global.and_then(|(_, data)| data.get());
-            value.ok_or(Error::Internal("a constant that reads a global it cannot"))?.to_bits()
+/// Evaluates a constant expression to its raw 64-bit representation.
+fn eval_const(
+    expr: &ConstExpr,
+    global_bits: &impl Fn(u32) -> Option<u64>,
+    record_of: &impl Fn(u32) -> Option<usize>,
+) -> Result<u64, Error> {
+    let bad = || Error::Internal("a constant expression did not produce a value");
+    let mut stack: Vec<u64> = Vec::new();
+    for op in &expr.ops {
+        match *op {
+            ConstOp::I32Const(value) => stack.push(u64::from(value.cast_unsigned())),
+            ConstOp::I64Const(value) => stack.push(value.cast_unsigned()),
+            ConstOp::F32Const(bits) => stack.push(u64::from(bits)),
+            ConstOp::F64Const(bits) => stack.push(bits),
+            ConstOp::GlobalGet(global) => {
+                let bits = global_bits(global)
+                    .ok_or(Error::Internal("a constant that reads a global it cannot"))?;
+                stack.push(bits);
+            }
+            ConstOp::RefNull(_) => stack.push(0),
+            ConstOp::RefFunc(func) => {
+                let record = record_of(func).ok_or(LAYOUT)?;
+                stack.push(u64::try_from(record).map_err(|_| LAYOUT)?);
+            }
+            ConstOp::I32Add | ConstOp::I32Sub | ConstOp::I32Mul => {
+                let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) else {
+                    return Err(bad());
+                };
+                let (a, b) = ((lhs & 0xffff_ffff) as u32, (rhs & 0xffff_ffff) as u32);
+                let res = match op {
+                    ConstOp::I32Add => a.wrapping_add(b),
+                    ConstOp::I32Sub => a.wrapping_sub(b),
+                    _ => a.wrapping_mul(b),
+                };
+                stack.push(u64::from(res));
+            }
+            ConstOp::I64Add | ConstOp::I64Sub | ConstOp::I64Mul => {
+                let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) else {
+                    return Err(bad());
+                };
+                let res = match op {
+                    ConstOp::I64Add => lhs.wrapping_add(rhs),
+                    ConstOp::I64Sub => lhs.wrapping_sub(rhs),
+                    _ => lhs.wrapping_mul(rhs),
+                };
+                stack.push(res);
+            }
         }
-    })
+    }
+    let result = stack.pop().ok_or_else(bad)?;
+    if !stack.is_empty() {
+        return Err(bad());
+    }
+    Ok(result)
+}
+
+fn record_in(context: &Context, layout: &InstanceLayout, imports: &Imports, func: u32) -> Option<usize> {
+    if let Some((_, data)) = usize::try_from(func).ok().and_then(|i| imports.funcs.get(i)) {
+        return Some(data.record);
+    }
+    context.address_of(layout.func_ref(func)?)
+}
+
+fn global_in(context: &Context, layout: &InstanceLayout, imports: &Imports, global: u32) -> Option<u64> {
+    if let Some((_, data)) = usize::try_from(global).ok().and_then(|i| imports.globals.get(i)) {
+        return data.get_bits();
+    }
+    match layout.global(global)? {
+        GlobalPlace::Inline(offset) => context.get(offset),
+        GlobalPlace::Indirect(_) => None,
+    }
 }
 
 /// Fills in everything of the context but the word that names its owner.
@@ -129,8 +192,9 @@ fn fill(
     }
     for (at, (_, func)) in imports.funcs.iter().enumerate() {
         let offset = layout.imported_func(index(at)?);
-        put(context, offset, func.code)?;
-        put(context, after(offset, 8), func.context)?;
+        put(context, after(offset, imported_func::CODE), func.code)?;
+        put(context, after(offset, imported_func::CONTEXT), func.context)?;
+        put(context, after(offset, imported_func::RECORD), func.record)?;
     }
     for (at, table) in tables.iter().enumerate() {
         let offset = layout.table(index(at)?);
@@ -142,23 +206,30 @@ fn fill(
         put(context, offset, memory.base())?;
         put(context, after(offset, 8), memory.length_address())?;
     }
-    for (at, init) in (0..desc.globals.len()).zip(imported_then(&imports.globals, &desc.global_inits)) {
-        match (layout.global(index(at)?).ok_or(LAYOUT)?, init) {
-            (GlobalPlace::Indirect(offset), Init::Imported(data)) => {
-                put(context, Some(offset), data.address().ok_or(LAYOUT)?)?;
-            }
-            (GlobalPlace::Inline(offset), Init::Defined(expr)) => {
-                context.set(offset, constant(expr, &imports.globals)?).ok_or(LAYOUT)?;
-            }
-            _ => return Err(LAYOUT),
-        }
-    }
+    // Function records are filled before defined globals so `ref.func` in a global
+    // initializer sees them populated.
     for func in layout.escaping_funcs() {
         let record = layout.func_ref(*func);
         let ty = module.func_type_info(*func).ok_or(LAYOUT)?;
         put(context, after(record, func_ref::CODE), module.func_address(*func).ok_or(LAYOUT)?)?;
         put(context, after(record, func_ref::CONTEXT), context.address())?;
         context.set(after(record, func_ref::TYPE_ID).ok_or(LAYOUT)?, ty.id).ok_or(LAYOUT)?;
+    }
+    let global_bits = |g| global_in(context, layout, imports, g);
+    let record_of = |f| record_in(context, layout, imports, f);
+    for (at, init) in
+        (0..desc.globals.len()).zip(imported_then(&imports.globals, &desc.global_inits))
+    {
+        match (layout.global(index(at)?).ok_or(LAYOUT)?, init) {
+            (GlobalPlace::Indirect(offset), Init::Imported(data)) => {
+                put(context, Some(offset), data.address().ok_or(LAYOUT)?)?;
+            }
+            (GlobalPlace::Inline(offset), Init::Defined(expr)) => {
+                let bits = eval_const(expr, &global_bits, &record_of)?;
+                context.set(offset, bits).ok_or(LAYOUT)?;
+            }
+            _ => return Err(LAYOUT),
+        }
     }
     Ok(())
 }
@@ -178,35 +249,17 @@ fn imported_then<'a>(
     imported.iter().map(|(_, data)| Init::Imported(data)).chain(inits.iter().map(Init::Defined))
 }
 
-/// A segment with its offset evaluated: where it goes.
-struct Placed<'a, T> {
-    into: &'a Arc<T>,
-    offset: u64,
-}
-
-/// Evaluates a segment's offset and checks that `len` items fit at it. `room` gives the
-/// size of what the segment goes into and the type of its indices.
-fn place<'a, T>(
-    targets: &'a [Arc<T>],
-    target: u32,
-    offset: &ConstExpr,
-    len: usize,
-    room: impl Fn(&T) -> (u64, AddrType),
-    globals: &[(Global, Arc<GlobalData>)],
-    what: &str,
-) -> Result<Placed<'a, T>, Error> {
-    let into = usize::try_from(target).ok().and_then(|target| targets.get(target)).ok_or(LAYOUT)?;
-    let (room, addr) = room(into);
-    // An offset is a value of the index type, read as unsigned.
-    let offset = match addr {
-        AddrType::I32 => constant(offset, globals)? & 0xffff_ffff,
-        AddrType::I64 => constant(offset, globals)?,
-    };
-    let end = u64::try_from(len).ok().and_then(|len| offset.checked_add(len));
-    if end.is_none_or(|end| end > room) {
-        return Err(Error::Link(format!("{what} segment does not fit")));
-    }
-    Ok(Placed { into, offset })
+fn eval_offset(
+    expr: &ConstExpr,
+    addr: AddrType,
+    global_bits: &impl Fn(u32) -> Option<u64>,
+    record_of: &impl Fn(u32) -> Option<usize>,
+) -> Result<u64, Error> {
+    let raw = eval_const(expr, global_bits, record_of)?;
+    Ok(match addr {
+        AddrType::I32 => raw & 0xffff_ffff,
+        AddrType::I64 => raw,
+    })
 }
 
 pub(crate) fn instantiate(
@@ -219,48 +272,89 @@ pub(crate) fn instantiate(
         return Err(Error::WrongStore);
     }
     let desc = module.desc();
+    let layout = module.layout();
     let imports = resolve(store, module, given)?;
 
-    // Made but not yet the store's: if a segment does not fit, they go with this call.
-    let mut tables: Vec<Arc<TableData>> = imports.tables.iter().map(|(_, t)| Arc::clone(t)).collect();
+    // Made before putting anything in the store: allocation failures leave the store intact.
+    let mut tables: Vec<Arc<TableData>> =
+        imports.tables.iter().map(|(_, t)| Arc::clone(t)).collect();
     let mut memories: Vec<Arc<MemoryData>> =
         imports.memories.iter().map(|(_, m)| Arc::clone(m)).collect();
     for ty in desc.tables.iter().skip(imports.tables.len()) {
-        tables.push(Arc::new(TableData::new(ty)?));
+        tables.push(Arc::new(TableData::new(ty, 0)?));
     }
     let plan = store.engine().compiler().memory_plan();
     for ty in desc.memories.iter().skip(imports.memories.len()) {
         memories.push(Arc::new(MemoryData::new(ty, plan)?));
     }
 
-    let context = Context::new(module.layout().size());
+    let context = Context::new(layout.size());
     fill(&context, module, &imports, &tables, &memories)?;
 
-    // Every segment is checked before any is written.
-    let mut elements = Vec::with_capacity(desc.elements.len());
-    for segment in &desc.elements {
-        let room = |table: &TableData| (table.len(), table.ty().addr);
-        let len = segment.funcs.len();
-        let placed =
-            place(&tables, segment.table, &segment.offset, len, room, &imports.globals, "elements")?;
-        elements.push((placed, &segment.funcs));
+    // Evaluate element segments (active and passive; declarative segments stay empty and dropped).
+    let mut elems = Vec::with_capacity(desc.elements.len());
+    let mut elem_dropped = Vec::with_capacity(desc.elements.len());
+    {
+        let global_bits = |g| global_in(&context, layout, &imports, g);
+        let record_of = |f| record_in(&context, layout, &imports, f);
+        for segment in &desc.elements {
+            if matches!(segment.kind, ElementKind::Declared) {
+                elems.push(Vec::new().into_boxed_slice());
+                elem_dropped.push(AtomicBool::new(true));
+                continue;
+            }
+            let values = match &segment.items {
+                ElementItems::Funcs(funcs) => funcs
+                    .iter()
+                    .map(|func| {
+                        let record = record_of(*func).ok_or(LAYOUT)?;
+                        u64::try_from(record).map_err(|_| LAYOUT)
+                    })
+                    .collect::<Result<Vec<u64>, Error>>()?,
+                ElementItems::Exprs(exprs) => exprs
+                    .iter()
+                    .map(|expr| eval_const(expr, &global_bits, &record_of))
+                    .collect::<Result<Vec<u64>, Error>>()?,
+            };
+            elems.push(values.into_boxed_slice());
+            elem_dropped.push(AtomicBool::new(false));
+        }
     }
-    let mut data = Vec::with_capacity(desc.data.len());
-    for segment in &desc.data {
-        let len = segment.bytes.len();
-        let placed = place(
-            &memories,
-            segment.memory,
-            &segment.offset,
-            len,
-            |memory: &MemoryData| (memory.len(), memory.ty().addr),
-            &imports.globals,
-            "data",
-        )?;
-        data.push((placed, &segment.bytes));
+    let data_dropped: Box<[AtomicBool]> =
+        (0..desc.data.len()).map(|_| AtomicBool::new(false)).collect();
+
+    // Evaluate active segment offsets before moving `imports` into the instance.
+    let mut active_elems = Vec::new();
+    let mut active_data = Vec::new();
+    {
+        let global_bits = |g| global_in(&context, layout, &imports, g);
+        let record_of = |f| record_in(&context, layout, &imports, f);
+        for (seg_idx, segment) in desc.elements.iter().enumerate() {
+            if let ElementKind::Active { table, offset } = &segment.kind {
+                let table_data = usize::try_from(*table)
+                    .ok()
+                    .and_then(|i| tables.get(i))
+                    .ok_or(LAYOUT)?;
+                let at = eval_offset(offset, table_data.ty().addr, &global_bits, &record_of)?;
+                let len = elems.get(seg_idx).map_or(0, |e| e.len());
+                active_elems.push((*table, index(seg_idx)?, at, index(len)?));
+            }
+        }
+        for (seg_idx, segment) in desc.data.iter().enumerate() {
+            if let DataKind::Active { memory, offset } = &segment.kind {
+                let mem_data = usize::try_from(*memory)
+                    .ok()
+                    .and_then(|i| memories.get(i))
+                    .ok_or(LAYOUT)?;
+                let at = eval_offset(offset, mem_data.ty().addr, &global_bits, &record_of)?;
+                active_data.push((*memory, index(seg_idx)?, at, index(segment.bytes.len())?));
+            }
+        }
     }
 
-    // From here on the instance is the store's, whatever its start function does.
+    // Put the instance into the store before applying segments, because an earlier active
+    // element segment may place one of this instance's functions into an imported table even
+    // if a later segment or the start function traps.
     let mut table_handles = imports.tables.clone();
     for table in tables.iter().skip(imports.tables.len()) {
         table_handles.push((Table(store.add_table(Arc::clone(table))?), Arc::clone(table)));
@@ -276,21 +370,27 @@ pub(crate) fn instantiate(
         memories: memory_handles,
         imported_funcs: imports.funcs,
         imported_globals: imports.globals,
+        elems: elems.into_boxed_slice(),
+        elem_dropped: elem_dropped.into_boxed_slice(),
+        data_dropped,
         made: Mutex::new(HashMap::new()),
     });
     put(&instance.context, Some(instance::RESERVED), Arc::as_ptr(&instance) as usize)?;
     let handle = store.add_instance(Arc::clone(&instance))?;
 
-    for (placed, funcs) in elements {
-        for (at, func) in funcs.iter().enumerate() {
-            let element = u64::try_from(at).ok().and_then(|at| at.checked_add(placed.offset));
-            let element = element.ok_or(LAYOUT)?;
-            let record = instance.record_of(*func).ok_or(LAYOUT)?;
-            placed.into.set(element, record).ok_or(LAYOUT)?;
+    // Apply active element segments in order, then active data segments in order, dropping
+    // each segment immediately after it succeeds (WebAssembly 2.0 bulk-memory semantics).
+    for (table, seg, offset, len) in active_elems {
+        if !instance.init_table(table, seg, offset, 0, len) {
+            return Err(Error::Trap(Trap::new(TrapCode::TableOutOfBounds)));
         }
+        instance.drop_elem(seg);
     }
-    for (placed, bytes) in data {
-        placed.into.write(placed.offset, bytes).ok_or(LAYOUT)?;
+    for (memory, seg, offset, len) in active_data {
+        if !instance.init_memory(memory, seg, offset, 0, len) {
+            return Err(Error::Trap(Trap::new(TrapCode::MemoryOutOfBounds)));
+        }
+        instance.drop_data(seg);
     }
 
     if let Some(start) = desc.start {

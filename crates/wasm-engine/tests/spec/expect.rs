@@ -1,8 +1,8 @@
 //! What a script expects of a call: values, with patterns for NaNs, or a trap by its
 //! message.
 
-use wasmos_wasm_engine::{Error, TrapCode, Val};
-use wast::core::{NanPattern, WastArgCore, WastRetCore};
+use wasmos_wasm_engine::{Error, ExternRef, TrapCode, Val};
+use wast::core::{AbstractHeapType, HeapType, NanPattern, WastArgCore, WastRetCore};
 use wast::{WastArg, WastRet};
 
 /// The trap a message of the suite stands for.
@@ -10,12 +10,16 @@ fn trap_of(message: &str) -> Option<TrapCode> {
     let known = [
         ("unreachable", TrapCode::Unreachable),
         ("out of bounds memory access", TrapCode::MemoryOutOfBounds),
+        ("out of bounds table access", TrapCode::TableOutOfBounds),
         ("integer divide by zero", TrapCode::IntegerDivideByZero),
         ("integer overflow", TrapCode::IntegerOverflow),
         ("invalid conversion to integer", TrapCode::InvalidConversionToInteger),
         ("undefined element", TrapCode::UndefinedElement),
+        ("undefined", TrapCode::UndefinedElement),
         ("uninitialized element", TrapCode::UninitializedElement),
+        ("uninitialized", TrapCode::UninitializedElement),
         ("indirect call type mismatch", TrapCode::IndirectCallTypeMismatch),
+        ("indirect call", TrapCode::IndirectCallTypeMismatch),
         ("call stack exhausted", TrapCode::StackExhausted),
         ("unaligned atomic", TrapCode::UnalignedAtomic),
         ("expected shared memory", TrapCode::ExpectedSharedMemory),
@@ -31,6 +35,12 @@ pub fn expect_trap(result: Result<impl std::fmt::Debug, Error>, message: &str) -
     }
 }
 
+/// Encodes a `.wast` `(ref.extern n)` number as a non-zero `ExternRef` (adding 1 so
+/// `(ref.extern 0)` is distinct from `(ref.null extern)`).
+fn extern_ref(n: u32) -> ExternRef {
+    ExternRef::new(u64::from(n) + 1).expect("u64::from(u32) + 1 is non-zero")
+}
+
 pub fn arg(arg: &WastArg<'_>) -> Result<Val, String> {
     #[allow(unreachable_patterns)]
     match arg {
@@ -38,6 +48,15 @@ pub fn arg(arg: &WastArg<'_>) -> Result<Val, String> {
         WastArg::Core(WastArgCore::I64(value)) => Ok(Val::I64(*value)),
         WastArg::Core(WastArgCore::F32(value)) => Ok(Val::F32(value.bits)),
         WastArg::Core(WastArgCore::F64(value)) => Ok(Val::F64(value.bits)),
+        WastArg::Core(WastArgCore::RefNull(HeapType::Abstract {
+            ty: AbstractHeapType::Func,
+            ..
+        })) => Ok(Val::FuncRef(None)),
+        WastArg::Core(WastArgCore::RefNull(HeapType::Abstract {
+            ty: AbstractHeapType::Extern,
+            ..
+        })) => Ok(Val::ExternRef(None)),
+        WastArg::Core(WastArgCore::RefExtern(n)) => Ok(Val::ExternRef(Some(extern_ref(*n)))),
         other => Err(format!("an argument the engine has no value for: {other:?}")),
     }
 }
@@ -71,6 +90,21 @@ fn matches(actual: &Val, expected: &WastRetCore<'_>) -> bool {
         (Val::F32(bits), WastRetCore::F64(pattern)) => nan32(*bits, pattern),
         (Val::F64(bits), WastRetCore::F32(pattern)) => nan64(*bits, pattern),
         (Val::F64(bits), WastRetCore::F64(pattern)) => nan64(*bits, pattern),
+        (Val::FuncRef(None), WastRetCore::RefNull(None))
+        | (Val::ExternRef(None), WastRetCore::RefNull(None)) => true,
+        (
+            Val::FuncRef(None),
+            WastRetCore::RefNull(Some(HeapType::Abstract { ty: AbstractHeapType::Func, .. })),
+        ) => true,
+        (
+            Val::ExternRef(None),
+            WastRetCore::RefNull(Some(HeapType::Abstract { ty: AbstractHeapType::Extern, .. })),
+        ) => true,
+        (Val::FuncRef(Some(_)), WastRetCore::RefFunc(_)) => true,
+        (Val::ExternRef(Some(_)), WastRetCore::RefExtern(None)) => true,
+        (Val::ExternRef(Some(actual)), WastRetCore::RefExtern(Some(expected))) => {
+            *actual == extern_ref(*expected)
+        }
         (actual, WastRetCore::Either(any)) => any.iter().any(|expected| matches(actual, expected)),
         _ => false,
     }

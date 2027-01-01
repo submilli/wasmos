@@ -266,7 +266,7 @@ impl Worker {
             module,
             &mut validator,
             &body.body,
-            ty.params(),
+            ty,
             func,
         );
         self.allocations = validator.into_allocations();

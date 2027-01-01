@@ -153,10 +153,12 @@ pub(crate) fn call(thread: &ThreadState, func: &FuncData, args: &[Val]) -> Resul
     {
         return Err(Error::Arguments(format!("arguments that do not match {ty}")));
     }
-    let mut slots: Vec<Slot> = args.iter().map(Slot::of).collect();
+    let store = thread.store();
+    let mut slots =
+        args.iter().map(|arg| Slot::of_in(store, arg)).collect::<Result<Vec<_>, _>>()?;
     slots.resize(ty.params().len().max(ty.results().len()).max(1), Slot::default());
     entry::invoke(thread, func, &mut slots)?;
-    Ok(ty.results().iter().zip(&slots).map(|(ty, slot)| slot.get(*ty)).collect())
+    ty.results().iter().zip(&slots).map(|(ty, slot)| slot.get_in(store, *ty)).collect()
 }
 
 /// What a thread runs next.

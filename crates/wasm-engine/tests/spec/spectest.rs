@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use wasmos_wasm_engine::{
-    Error, Extern, Func, FuncType, Global, GlobalType, Memory, MemoryType, Store, Table,
+    Error, Extern, Func, FuncType, Global, GlobalType, Memory, MemoryType, RefType, Store, Table,
     TableType, Val, ValType,
 };
 
@@ -35,8 +35,13 @@ pub fn exports(store: &Store) -> Result<HashMap<String, Extern>, Error> {
         let ty = GlobalType { content: value.ty(), mutable: false };
         exports.insert(name.to_string(), Extern::Global(Global::new(store, ty, value)?));
     }
-    let table = TableType::new(10, Some(20));
-    exports.insert("table".to_string(), Extern::Table(Table::new(store, table)?));
+    let table = TableType::new(RefType::FuncRef, 10, Some(20));
+    exports.insert("table".to_string(), Extern::Table(Table::new(store, table, Val::FuncRef(None))?));
+    let table64 = TableType::new64(RefType::FuncRef, 10, Some(20));
+    exports.insert(
+        "table64".to_string(),
+        Extern::Table(Table::new(store, table64, Val::FuncRef(None))?),
+    );
     let memory = MemoryType::new(1, Some(2));
     exports.insert("memory".to_string(), Extern::Memory(Memory::new(store, memory)?));
     Ok(exports)

@@ -2,6 +2,7 @@
 //! (`docs/wasm-engine.md` §4.4).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wasmos_wasm_compile::layout::{func_ref, GlobalPlace};
@@ -42,6 +43,12 @@ pub(crate) struct InstanceData {
     pub(crate) memories: Vec<(Memory, Arc<MemoryData>)>,
     pub(crate) imported_funcs: Vec<(Func, Arc<FuncData>)>,
     pub(crate) imported_globals: Vec<(Global, Arc<GlobalData>)>,
+    /// Evaluated element segments (empty for declarative segments).
+    pub(crate) elems: Box<[Box<[u64]>]>,
+    /// Whether each element segment has been dropped (starts `true` for declarative ones).
+    pub(crate) elem_dropped: Box<[AtomicBool]>,
+    /// Whether each data segment has been dropped.
+    pub(crate) data_dropped: Box<[AtomicBool]>,
     /// The handles made so far for functions and globals the instance defines.
     pub(crate) made: Mutex<HashMap<(ExternKind, u32), Handle>>,
 }
@@ -61,6 +68,110 @@ impl InstanceData {
     pub(crate) fn grow_memory(&self, memory: u32, delta: u64) -> u64 {
         let memory = usize::try_from(memory).ok().and_then(|index| self.memories.get(index));
         memory.and_then(|(_, memory)| memory.grow(delta)).unwrap_or(u64::MAX)
+    }
+
+    /// `memory.copy` of compiled code. Returns `true` on success, `false` to trap.
+    pub(crate) fn copy_memory(
+        &self,
+        dst_mem: u32,
+        src_mem: u32,
+        dst: u64,
+        src: u64,
+        len: u64,
+    ) -> bool {
+        let dst_mem = usize::try_from(dst_mem).ok().and_then(|i| self.memories.get(i));
+        let src_mem = usize::try_from(src_mem).ok().and_then(|i| self.memories.get(i));
+        let (Some((_, dst_mem)), Some((_, src_mem))) = (dst_mem, src_mem) else {
+            return false;
+        };
+        dst_mem.copy_from(dst, src_mem, src, len)
+    }
+
+    /// `memory.fill` of compiled code. Returns `true` on success, `false` to trap.
+    pub(crate) fn fill_memory(&self, mem: u32, dst: u64, val: u32, len: u64) -> bool {
+        let Some((_, memory)) = usize::try_from(mem).ok().and_then(|i| self.memories.get(i)) else {
+            return false;
+        };
+        memory.fill(dst, (val & 0xff) as u8, len)
+    }
+
+    /// `memory.init` of compiled code and active data initialization.
+    pub(crate) fn init_memory(&self, mem: u32, seg: u32, dst: u64, src: u32, len: u32) -> bool {
+        let Some((_, memory)) = usize::try_from(mem).ok().and_then(|i| self.memories.get(i)) else {
+            return false;
+        };
+        let Some(seg_idx) = usize::try_from(seg).ok() else {
+            return false;
+        };
+        let dropped = self.data_dropped.get(seg_idx).is_none_or(|flag| flag.load(Ordering::Acquire));
+        let bytes: &[u8] = if dropped {
+            &[]
+        } else {
+            self.module.desc().data.get(seg_idx).map_or(&[], |d| d.bytes.as_slice())
+        };
+        memory.init(dst, bytes, src, len)
+    }
+
+    /// `data.drop` of compiled code and after active data initialization.
+    pub(crate) fn drop_data(&self, seg: u32) {
+        if let Some(flag) = usize::try_from(seg).ok().and_then(|i| self.data_dropped.get(i)) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// `table.grow` of compiled code: the size before in elements, or all ones.
+    pub(crate) fn grow_table(&self, table: u32, delta: u64, init: u64) -> u64 {
+        let table = usize::try_from(table).ok().and_then(|index| self.tables.get(index));
+        table.and_then(|(_, table)| table.grow(delta, init)).unwrap_or(u64::MAX)
+    }
+
+    /// `table.fill` of compiled code. Returns `true` on success, `false` to trap.
+    pub(crate) fn fill_table(&self, table: u32, dst: u64, val: u64, len: u64) -> bool {
+        let Some((_, table)) = usize::try_from(table).ok().and_then(|i| self.tables.get(i)) else {
+            return false;
+        };
+        table.fill(dst, val, len)
+    }
+
+    /// `table.copy` of compiled code. Returns `true` on success, `false` to trap.
+    pub(crate) fn copy_table(
+        &self,
+        dst_table: u32,
+        src_table: u32,
+        dst: u64,
+        src: u64,
+        len: u64,
+    ) -> bool {
+        let dst_table = usize::try_from(dst_table).ok().and_then(|i| self.tables.get(i));
+        let src_table = usize::try_from(src_table).ok().and_then(|i| self.tables.get(i));
+        let (Some((_, dst_table)), Some((_, src_table))) = (dst_table, src_table) else {
+            return false;
+        };
+        dst_table.copy(dst, src_table, src, len)
+    }
+
+    /// `table.init` of compiled code and active element initialization.
+    pub(crate) fn init_table(&self, table: u32, seg: u32, dst: u64, src: u32, len: u32) -> bool {
+        let Some((_, table)) = usize::try_from(table).ok().and_then(|i| self.tables.get(i)) else {
+            return false;
+        };
+        let Some(seg_idx) = usize::try_from(seg).ok() else {
+            return false;
+        };
+        let dropped = self.elem_dropped.get(seg_idx).is_none_or(|flag| flag.load(Ordering::Acquire));
+        let elems: &[u64] = if dropped {
+            &[]
+        } else {
+            self.elems.get(seg_idx).map_or(&[], Box::as_ref)
+        };
+        table.init(dst, elems, src, len)
+    }
+
+    /// `elem.drop` of compiled code and after active element initialization.
+    pub(crate) fn drop_elem(&self, seg: u32) {
+        if let Some(flag) = usize::try_from(seg).ok().and_then(|i| self.elem_dropped.get(i)) {
+            flag.store(true, Ordering::Release);
+        }
     }
 
     /// The address of the record of function `func`: what a table element that refers to
@@ -205,6 +316,14 @@ impl Instance {
     pub fn memory(&self, store: &Store, name: &str) -> Result<Option<Memory>, Error> {
         Ok(match self.export(store, name)? {
             Some(Extern::Memory(memory)) => Some(memory),
+            _ => None,
+        })
+    }
+
+    /// The exported table called `name`.
+    pub fn table(&self, store: &Store, name: &str) -> Result<Option<Table>, Error> {
+        Ok(match self.export(store, name)? {
+            Some(Extern::Table(table)) => Some(table),
             _ => None,
         })
     }

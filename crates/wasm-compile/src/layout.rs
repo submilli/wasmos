@@ -63,8 +63,45 @@ pub mod builtin {
     /// the old size in pages or -1. The delta of a memory indexed by `i32` is extended with
     /// zeros, and its result is the low half.
     pub const MEMORY_GROW: u32 = 0;
+    /// `memory.copy`: `fn(instance, thread, dst_mem: u32, src_mem: u32, dst: u64, src: u64, len: u64) -> i32`.
+    /// Non-zero means `MemoryOutOfBounds`.
+    pub const MEMORY_COPY: u32 = 1;
+    /// `memory.fill`: `fn(instance, thread, mem: u32, dst: u64, val: u32, len: u64) -> i32`.
+    /// Non-zero means `MemoryOutOfBounds`.
+    pub const MEMORY_FILL: u32 = 2;
+    /// `memory.init`: `fn(instance, thread, mem: u32, seg: u32, dst: u64, src: u32, len: u32) -> i32`.
+    /// Non-zero means `MemoryOutOfBounds`.
+    pub const MEMORY_INIT: u32 = 3;
+    /// `data.drop`: `fn(instance, thread, seg: u32)`.
+    pub const DATA_DROP: u32 = 4;
+    /// `table.grow`: `fn(instance, thread, table: u32, delta: u64, init: u64) -> u64`,
+    /// the old size in elements or all ones (-1).
+    pub const TABLE_GROW: u32 = 5;
+    /// `table.fill`: `fn(instance, thread, table: u32, dst: u64, val: u64, len: u64) -> i32`.
+    /// Non-zero means `TableOutOfBounds`.
+    pub const TABLE_FILL: u32 = 6;
+    /// `table.copy`: `fn(instance, thread, dst_table: u32, src_table: u32, dst: u64, src: u64, len: u64) -> i32`.
+    /// Non-zero means `TableOutOfBounds`.
+    pub const TABLE_COPY: u32 = 7;
+    /// `table.init`: `fn(instance, thread, table: u32, seg: u32, dst: u64, src: u32, len: u32) -> i32`.
+    /// Non-zero means `TableOutOfBounds`.
+    pub const TABLE_INIT: u32 = 8;
+    /// `elem.drop`: `fn(instance, thread, seg: u32)`.
+    pub const ELEM_DROP: u32 = 9;
     /// How many builtins there are.
-    pub const COUNT: usize = 1;
+    pub const COUNT: usize = 10;
+}
+
+/// Offsets within one entry of the imported-functions array of an instance context.
+pub mod imported_func {
+    /// The code address.
+    pub const CODE: i32 = 0;
+    /// The context the code is called with.
+    pub const CONTEXT: i32 = 8;
+    /// The address of the function's record (for `ref.func`).
+    pub const RECORD: i32 = 16;
+    /// The size of an entry, in bytes.
+    pub const SIZE: u32 = 24;
 }
 
 /// The fixed fields at the start of an instance context.
@@ -84,7 +121,7 @@ pub mod instance {
 /// | Part | Entry | Holds |
 /// |---|---|---|
 /// | type identifiers | 8 bytes | the engine-wide identifier of each type of the module |
-/// | imported functions | 16 bytes | the code address and the context to call it with |
+/// | imported functions | 24 bytes | the code address, context, and function record address |
 /// | tables | 16 bytes | the address of the first element, the address of the length word |
 /// | memories | 16 bytes | the address of byte 0, the address of the length word (bytes) |
 /// | imported globals | 8 bytes | the address of the global's cell |
@@ -145,7 +182,7 @@ impl InstanceLayout {
 
         let type_ids = instance::HEADER;
         let imported_funcs = array(type_ids, counts.types, 8)?;
-        let tables = array(imported_funcs, counts.imported_funcs, 16)?;
+        let tables = array(imported_funcs, counts.imported_funcs, imported_func::SIZE)?;
         let memories = array(tables, counts.tables, 16)?;
         let imported_globals = array(memories, counts.memories, 16)?;
         let defined = array(imported_globals, counts.imported_globals, 8)?;
@@ -185,9 +222,10 @@ impl InstanceLayout {
         Self::entry(self.type_ids, ty, self.counts.types, 8)
     }
 
-    /// Where the code address of imported function `func` is; its context is 8 bytes after.
+    /// Where the code address of imported function `func` is; its context is 8 bytes after
+    /// and its function record address is 16 bytes after.
     pub fn imported_func(&self, func: u32) -> Option<i32> {
-        Self::entry(self.imported_funcs, func, self.counts.imported_funcs, 16)
+        Self::entry(self.imported_funcs, func, self.counts.imported_funcs, imported_func::SIZE)
     }
 
     /// Where the address of table `table`'s first element is; the address of its length word

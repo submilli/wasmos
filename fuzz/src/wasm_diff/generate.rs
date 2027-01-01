@@ -52,7 +52,9 @@ pub(crate) struct Plan {
     pub(crate) calls: Vec<Call>,
     /// The export of the memory, if the module has one.
     pub(crate) memory: Option<String>,
-    /// The exports of its immutable globals.
+    /// The exports of its tables.
+    pub(crate) tables: Vec<String>,
+    /// The exports of all its globals (mutable and immutable).
     pub(crate) globals: Vec<String>,
 }
 
@@ -77,24 +79,24 @@ fn available_imports() -> Vec<u8> {
 /// The flag of a memory's limits that declares it shared.
 const SHARED: u8 = 0x02;
 
-/// WebAssembly 1.0 and the proposals the engine has (`memory64`, tail calls, the atomic
-/// instructions of threads), small enough to run thousands of.
+/// WebAssembly 1.0 and the proposals the engine has (the small proposals, `memory64`, tail
+/// calls, the atomic instructions of threads), small enough to run thousands of.
 fn config() -> wasm_smith::Config {
     wasm_smith::Config {
         available_imports: Some(available_imports()),
-        bulk_memory_enabled: false,
+        bulk_memory_enabled: true,
         compact_imports_enabled: false,
         custom_page_sizes_enabled: false,
         exceptions_enabled: false,
-        extended_const_enabled: false,
+        extended_const_enabled: true,
         gc_enabled: false,
         memory64_enabled: true,
-        multi_value_enabled: false,
-        reference_types_enabled: false,
+        multi_value_enabled: true,
+        reference_types_enabled: true,
         relaxed_simd_enabled: false,
-        saturating_float_to_int_enabled: false,
+        saturating_float_to_int_enabled: true,
         shared_everything_threads_enabled: false,
-        sign_extension_ops_enabled: false,
+        sign_extension_ops_enabled: true,
         simd_enabled: false,
         tail_call_enabled: true,
         threads_enabled: true,
@@ -104,8 +106,8 @@ fn config() -> wasm_smith::Config {
         canonicalize_nans: true,
         generate_custom_sections: false,
         allow_start_export: true,
-        // The exports are exactly those of this module, which has none. Without it
-        // `wasm-smith` exports the mutable globals it adds for the values a function drops.
+        // Generated without exports so we append one export section covering every function,
+        // memory, table and global under predictable names.
         exports: Some(wasm_encoder::Module::new().finish()),
         export_everything: false,
         max_exports: 0,
@@ -114,7 +116,7 @@ fn config() -> wasm_smith::Config {
         max_imports: 6,
         max_globals: 12,
         max_memories: 1,
-        max_tables: 1,
+        max_tables: 4,
         max_tags: 0,
         max_memory32_bytes: 4 * 65536,
         // A memory indexed by `i64` has a bound of its own, and no more room than the other.
@@ -136,9 +138,10 @@ struct Shape {
     /// The type of each function, imported ones first.
     funcs: Vec<u32>,
     imports: Vec<Host>,
+    tables: u32,
     memories: u32,
-    /// Whether each global is mutable, imported ones first.
-    globals: Vec<bool>,
+    /// Total globals, imported ones first.
+    globals: u32,
     /// Where in the module the limits of each memory declared `shared` start.
     shared: Vec<usize>,
 }
@@ -165,7 +168,7 @@ fn shape(wasm: &[u8]) -> Option<Shape> {
                     shape.imports.push(host.0);
                     match host.1 {
                         Some(ty) => shape.funcs.push(ty),
-                        None => shape.globals.push(false),
+                        None => shape.globals = shape.globals.checked_add(1)?,
                     }
                 }
             }
@@ -173,6 +176,9 @@ fn shape(wasm: &[u8]) -> Option<Shape> {
                 for ty in reader {
                     shape.funcs.push(ty.ok()?);
                 }
+            }
+            Payload::TableSection(reader) => {
+                shape.tables = shape.tables.checked_add(reader.count())?;
             }
             Payload::MemorySection(reader) => {
                 shape.memories = reader.count();
@@ -184,9 +190,7 @@ fn shape(wasm: &[u8]) -> Option<Shape> {
                 }
             }
             Payload::GlobalSection(reader) => {
-                for global in reader {
-                    shape.globals.push(global.ok()?.ty.mutable);
-                }
+                shape.globals = shape.globals.checked_add(reader.count())?;
             }
             _ => {}
         }
@@ -208,11 +212,12 @@ fn leb(bytes: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Where an export section goes in a module that has none: before the first section that
-/// comes after it in the order of sections (start, element, code, data), or at the end.
+/// comes after it in the order of sections (start=8, element=9, code=10, data=11,
+/// data_count=12), or at the end.
 fn export_position(wasm: &[u8]) -> Option<usize> {
     let mut at = 8usize;
     while let Some(id) = wasm.get(at) {
-        if (8..=11).contains(id) {
+        if (8..=12).contains(id) {
             return Some(at);
         }
         let (size, took) = leb(wasm.get(at.checked_add(1)?..)?)?;
@@ -227,6 +232,8 @@ fn value(u: &mut Unstructured<'_>, ty: ValType) -> Option<Value> {
         ValType::I64 => Value::I64(u.arbitrary().ok()?),
         ValType::F32 => Value::F32(u.arbitrary().ok()?),
         ValType::F64 => Value::F64(u.arbitrary().ok()?),
+        ValType::Ref(r) if r.is_func_ref() => Value::FuncRef(false),
+        ValType::Ref(r) if r.is_extern_ref() => Value::ExternRef(false),
         ValType::V128 | ValType::Ref(_) => return None,
     })
 }
@@ -259,18 +266,22 @@ pub(crate) fn plan(data: &[u8]) -> Option<Plan> {
     if let Some(name) = &memory {
         exports.export(name, ExportKind::Memory, 0);
     }
+    let mut tables = Vec::new();
+    for index in 0..shape.tables {
+        let name = format!("t{index}");
+        exports.export(&name, ExportKind::Table, index);
+        tables.push(name);
+    }
     let mut globals = Vec::new();
-    for (index, mutable) in shape.globals.iter().enumerate() {
-        if !mutable {
-            let name = format!("g{index}");
-            exports.export(&name, ExportKind::Global, u32::try_from(index).ok()?);
-            globals.push(name);
-        }
+    for index in 0..shape.globals {
+        let name = format!("g{index}");
+        exports.export(&name, ExportKind::Global, index);
+        globals.push(name);
     }
 
     let at = export_position(&bare)?;
     let mut wasm = bare.get(..at)?.to_vec();
     exports.append_to(&mut wasm);
     wasm.extend_from_slice(bare.get(at..)?);
-    Some(Plan { wasm, imports: shape.imports, calls, memory, globals })
+    Some(Plan { wasm, imports: shape.imports, calls, memory, tables, globals })
 }

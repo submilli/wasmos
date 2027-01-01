@@ -23,6 +23,8 @@ fn value(val: Val) -> Value {
         Val::I64(v) => Value::I64(v),
         Val::F32(bits) => Value::F32(bits),
         Val::F64(bits) => Value::F64(bits),
+        Val::FuncRef(opt) => Value::FuncRef(opt.is_some()),
+        Val::ExternRef(opt) => Value::ExternRef(opt.is_some()),
     }
 }
 
@@ -32,6 +34,8 @@ fn val(value: Value) -> Val {
         Value::I64(v) => Val::I64(v),
         Value::F32(bits) => Val::F32(bits),
         Value::F64(bits) => Val::F64(bits),
+        Value::FuncRef(_) => Val::FuncRef(None),
+        Value::ExternRef(_) => Val::ExternRef(None),
     }
 }
 
@@ -42,7 +46,7 @@ fn trap(code: TrapCode) -> Result<Trap, String> {
         TrapCode::IntegerDivideByZero => Trap::IntegerDivideByZero,
         TrapCode::IntegerOverflow => Trap::IntegerOverflow,
         TrapCode::InvalidConversionToInteger => Trap::InvalidConversionToInteger,
-        TrapCode::UndefinedElement => Trap::UndefinedElement,
+        TrapCode::UndefinedElement | TrapCode::TableOutOfBounds => Trap::UndefinedElement,
         TrapCode::UninitializedElement => Trap::UninitializedElement,
         TrapCode::IndirectCallTypeMismatch => Trap::IndirectCallTypeMismatch,
         TrapCode::StackExhausted => Trap::StackExhausted,
@@ -97,10 +101,6 @@ pub(super) fn run(plan: &Plan) -> Result<Trace, String> {
         .map_err(unexpected)?;
     let instance = match Instance::new(&store, &module, &imports, &mut thread) {
         Ok(instance) => instance,
-        Err(Error::Link(_)) => {
-            trace.instantiated = Some(Instantiated::SegmentOutOfBounds);
-            return Ok(trace);
-        }
         Err(Error::Trap(raised)) => {
             trace.instantiated = Some(Instantiated::StartTrapped(trap(raised.code())?));
             return Ok(trace);
@@ -127,6 +127,17 @@ pub(super) fn run(plan: &Plan) -> Result<Trace, String> {
         let mut bytes = vec![0u8; pages.saturating_mul(65536)];
         memory.read(&store, 0, &mut bytes).map_err(unexpected)?;
         trace.memory = Some(bytes);
+    }
+    for name in &plan.tables {
+        let table = instance.table(&store, name).map_err(unexpected)?;
+        let table = table.ok_or_else(|| format!("no table {name}"))?;
+        let size = table.size(&store).map_err(unexpected)?;
+        let mut slots = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        for index in 0..size {
+            let slot = table.get(&store, index).map_err(unexpected)?;
+            slots.push(matches!(slot, Val::FuncRef(Some(_)) | Val::ExternRef(Some(_))));
+        }
+        trace.tables.push(slots);
     }
     for name in &plan.globals {
         match instance.export(&store, name).map_err(unexpected)? {

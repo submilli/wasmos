@@ -5,7 +5,7 @@
 //! fills one in from a Wasm binary ([`crate::parse`]); nothing in the compiler or the runtime
 //! reads the binary after that.
 
-use crate::types::{ExternType, FuncType, GlobalType, MemoryType, TableType};
+use crate::types::{ExternType, FuncType, GlobalType, MemoryType, RefType, TableType};
 
 /// What kind of thing an import or export is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -55,39 +55,111 @@ pub struct Export {
     pub index: u32,
 }
 
-/// A constant expression: the initial value of a global or the offset of a segment.
+/// One instruction of a constant expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConstExpr {
+pub enum ConstOp {
     /// `i32.const`.
-    I32(i32),
+    I32Const(i32),
     /// `i64.const`.
-    I64(i64),
+    I64Const(i64),
     /// `f32.const`, as its bits.
-    F32(u32),
+    F32Const(u32),
     /// `f64.const`, as its bits.
-    F64(u64),
-    /// `global.get` of an imported global.
+    F64Const(u64),
+    /// `global.get` of an imported immutable global.
     GlobalGet(u32),
+    /// `ref.null`.
+    RefNull(RefType),
+    /// `ref.func`.
+    RefFunc(u32),
+    /// `i32.add`.
+    I32Add,
+    /// `i32.sub`.
+    I32Sub,
+    /// `i32.mul`.
+    I32Mul,
+    /// `i64.add`.
+    I64Add,
+    /// `i64.sub`.
+    I64Sub,
+    /// `i64.mul`.
+    I64Mul,
 }
 
-/// An active element segment: function references written to a table at instantiation.
+/// A constant expression: the initial value of a global, the offset of a segment, or an item
+/// of an element segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstExpr {
+    /// The instructions, in evaluation order, without the terminating `end`.
+    pub ops: Vec<ConstOp>,
+}
+
+impl ConstExpr {
+    /// Every function referenced by `ref.func` in this expression.
+    pub fn ref_funcs(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ops.iter().filter_map(|op| match *op {
+            ConstOp::RefFunc(func) => Some(func),
+            _ => None,
+        })
+    }
+}
+
+/// How an element segment behaves at instantiation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ElementKind {
+    /// Copied into `table` at `offset` during instantiation, then dropped.
+    Active {
+        /// The table written to.
+        table: u32,
+        /// Where in the table the first element goes.
+        offset: ConstExpr,
+    },
+    /// Kept by the instance for `table.init` until `elem.drop`.
+    Passive,
+    /// Declares function references only; dropped immediately.
+    Declared,
+}
+
+/// The elements of an element segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ElementItems {
+    /// Function indices.
+    Funcs(Vec<u32>),
+    /// Constant expressions evaluating to reference values.
+    Exprs(Vec<ConstExpr>),
+}
+
+/// An element segment: references written to a table at instantiation or by `table.init`,
+/// or declared for `ref.func`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElementSegment {
-    /// The table written to.
-    pub table: u32,
-    /// Where in the table the first reference goes.
-    pub offset: ConstExpr,
-    /// The functions referred to, by index.
-    pub funcs: Vec<u32>,
+    /// Active, passive, or declarative.
+    pub kind: ElementKind,
+    /// The element reference type.
+    pub ty: RefType,
+    /// The items.
+    pub items: ElementItems,
 }
 
-/// An active data segment: bytes written to a memory at instantiation.
+/// How a data segment behaves at instantiation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataKind {
+    /// Copied into `memory` at `offset` during instantiation, then dropped.
+    Active {
+        /// The memory written to.
+        memory: u32,
+        /// Where in the memory the first byte goes.
+        offset: ConstExpr,
+    },
+    /// Kept by the instance for `memory.init` until `data.drop`.
+    Passive,
+}
+
+/// A data segment: bytes written to a memory at instantiation or by `memory.init`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataSegment {
-    /// The memory written to.
-    pub memory: u32,
-    /// Where in the memory the first byte goes.
-    pub offset: ConstExpr,
+    /// Active or passive.
+    pub kind: DataKind,
     /// The bytes.
     pub bytes: Vec<u8>,
 }
@@ -148,22 +220,34 @@ impl ModuleDesc {
     }
 
     /// The functions this module defines that something other than a direct call can reach:
-    /// the exported ones and the ones an element segment names. Sorted, each once.
+    /// the exported ones, the start function, the ones named in a global initializer, and the
+    /// ones an element segment (active, passive, or declarative) names. Sorted, each once.
     ///
     /// An instance keeps a function record for each of these and for no other, so a reference
     /// to a function is the address of its record (`docs/wasm-engine.md` §3.3).
     pub fn escaping_funcs(&self) -> Vec<u32> {
-        let exported = self
-            .exports
-            .iter()
-            .filter(|export| export.kind == ExternKind::Func)
-            .map(|export| export.index);
-        let in_tables = self.elements.iter().flat_map(|segment| segment.funcs.iter().copied());
-        let mut funcs: Vec<u32> = exported
-            .chain(in_tables)
-            .chain(self.start)
-            .filter(|func| !self.is_imported_func(*func))
-            .collect();
+        let mut funcs: Vec<u32> = Vec::new();
+        funcs.extend(
+            self.exports
+                .iter()
+                .filter(|export| export.kind == ExternKind::Func)
+                .map(|export| export.index),
+        );
+        funcs.extend(self.start);
+        for init in &self.global_inits {
+            funcs.extend(init.ref_funcs());
+        }
+        for segment in &self.elements {
+            match &segment.items {
+                ElementItems::Funcs(list) => funcs.extend(list.iter().copied()),
+                ElementItems::Exprs(exprs) => {
+                    for expr in exprs {
+                        funcs.extend(expr.ref_funcs());
+                    }
+                }
+            }
+        }
+        funcs.retain(|func| !self.is_imported_func(*func));
         funcs.sort_unstable();
         funcs.dedup();
         funcs

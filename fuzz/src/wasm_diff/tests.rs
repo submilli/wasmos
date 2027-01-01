@@ -28,11 +28,18 @@ fn input(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// What a generated module has of the proposals: a memory indexed by `i64`, a tail call, an
-/// atomic instruction. `None` if one of its memories is shared.
-fn proposals(wasm: &[u8]) -> Option<[bool; 3]> {
-    let mut has = [false; 3];
+/// atomic instruction, a bulk-memory or table instruction, a sign-extension or saturating
+/// conversion, a multi-value type, a reference instruction. `None` if a memory is shared.
+fn proposals(wasm: &[u8]) -> Option<[bool; 7]> {
+    let mut has = [false; 7];
     for payload in Parser::new(0).parse_all(wasm) {
         match payload.ok()? {
+            Payload::TypeSection(reader) => {
+                for ty in reader.into_iter_err_on_gc_types() {
+                    let ty = ty.ok()?;
+                    has[5] |= ty.results().len() > 1;
+                }
+            }
             Payload::MemorySection(reader) => {
                 for memory in reader {
                     let memory = memory.ok()?;
@@ -42,11 +49,40 @@ fn proposals(wasm: &[u8]) -> Option<[bool; 3]> {
                     has[0] |= memory.memory64;
                 }
             }
+            Payload::ElementSection(reader) => {
+                for elem in reader {
+                    let elem = elem.ok()?;
+                    has[3] |= !matches!(elem.kind, wasmparser::ElementKind::Active { .. });
+                }
+            }
+            Payload::DataSection(reader) => {
+                for data in reader {
+                    let data = data.ok()?;
+                    has[3] |= !matches!(data.kind, wasmparser::DataKind::Active { .. });
+                }
+            }
             Payload::CodeSectionEntry(body) => {
                 for op in body.get_operators_reader().ok()? {
                     let name = format!("{:?}", op.ok()?);
                     has[1] |= name.starts_with("ReturnCall");
                     has[2] |= name.contains("Atomic");
+                    has[3] |= name.starts_with("MemoryCopy")
+                        || name.starts_with("MemoryFill")
+                        || name.starts_with("MemoryInit")
+                        || name.starts_with("DataDrop")
+                        || name.starts_with("TableCopy")
+                        || name.starts_with("TableFill")
+                        || name.starts_with("TableInit")
+                        || name.starts_with("ElemDrop");
+                    has[4] |= name.contains("Extend8S")
+                        || name.contains("Extend16S")
+                        || name.contains("Extend32S")
+                        || name.contains("TruncSat");
+                    has[6] |= name.starts_with("Ref")
+                        || name.starts_with("TableGet")
+                        || name.starts_with("TableSet")
+                        || name.starts_with("TableGrow")
+                        || name.starts_with("TableSize");
                 }
             }
             _ => {}
@@ -58,11 +94,18 @@ fn proposals(wasm: &[u8]) -> Option<[bool; 3]> {
 #[test]
 fn a_generated_module_is_of_what_the_engine_has_and_exports_what_is_compared() {
     let features = WasmFeatures::MVP
+        | WasmFeatures::MUTABLE_GLOBAL
+        | WasmFeatures::SIGN_EXTENSION
+        | WasmFeatures::SATURATING_FLOAT_TO_INT
+        | WasmFeatures::MULTI_VALUE
+        | WasmFeatures::EXTENDED_CONST
+        | WasmFeatures::BULK_MEMORY
+        | WasmFeatures::REFERENCE_TYPES
         | WasmFeatures::MEMORY64
         | WasmFeatures::TAIL_CALL
         | WasmFeatures::THREADS;
     let mut made = 0usize;
-    let mut with = [0usize; 3];
+    let mut with = [0usize; 7];
     for seed in 0..200 {
         let Some(plan) = plan(&input(seed, 2048)) else { continue };
         let valid = Validator::new_with_features(features).validate_all(&plan.wasm);
@@ -77,9 +120,9 @@ fn a_generated_module_is_of_what_the_engine_has_and_exports_what_is_compared() {
         made = made.saturating_add(1);
     }
     assert!(made >= 150, "only {made} of 200 inputs made a module");
-    // Each proposal is in what is compared: `wasm-smith` puts atomic instructions on a
-    // memory that is not shared, so they are too.
-    println!("of {made} modules: {with:?} with a 64-bit memory, a tail call, an atomic instruction");
+    println!(
+        "of {made} modules: {with:?} (memory64, tail-call, atomics, bulk, ext/sat, multi-value, refs)"
+    );
     assert!(with.iter().all(|count| *count >= 10), "{with:?}");
 }
 
@@ -90,7 +133,14 @@ fn by_hand(wat: &str, calls: &[(&str, &[Value])]) -> (Trace, Trace) {
         .iter()
         .map(|(export, args)| Call { export: (*export).to_string(), args: args.to_vec() })
         .collect();
-    let plan = Plan { wasm, imports: Vec::new(), calls, memory: Some("m".to_string()), globals: Vec::new() };
+    let plan = Plan {
+        wasm,
+        imports: Vec::new(),
+        calls,
+        memory: Some("m".to_string()),
+        tables: Vec::new(),
+        globals: Vec::new(),
+    };
     let ours = ours::run(&plan).unwrap_or_else(|why| panic!("this engine: {why}"));
     let upstream = upstream::run(&plan).unwrap_or_else(|why| panic!("upstream: {why}"));
     (ours, upstream)
@@ -266,6 +316,7 @@ fn trace(calls: Vec<Outcome>, memory: &[u8]) -> Trace {
         instantiated: Some(Instantiated::Yes),
         calls,
         memory: Some(memory.to_vec()),
+        tables: vec![vec![false, true]],
         globals: vec![Value::I64(1)],
     }
 }
@@ -278,7 +329,9 @@ fn a_difference_is_seen() {
     let same = compare(&trace(vec![returned(1)], b"ab"), &trace(vec![returned(1)], b"ab"));
     assert_eq!(same.map(|c| (c.instantiated, c.calls, c.traps)), Ok((true, 1, 0)));
 
-    // One bit of a float, a different trap, a trap against a value, a byte of memory.
+    // One bit of a float, a different trap, a trap against a value, a byte of memory, a table slot.
+    let mut diff_table = trace(vec![returned(1)], b"ab");
+    diff_table.tables = vec![vec![true, true]];
     let pairs = [
         (trace(vec![returned(1)], b"ab"), trace(vec![returned(0x8000_0001)], b"ab")),
         (
@@ -289,6 +342,7 @@ fn a_difference_is_seen() {
         (trace(vec![returned(1)], b"ab"), trace(vec![returned(1)], b"ac")),
         (trace(vec![returned(1)], b"ab"), trace(vec![returned(1)], b"abc")),
         (trace(vec![returned(1)], b"ab"), trace(vec![returned(1), returned(1)], b"ab")),
+        (trace(vec![returned(1)], b"ab"), diff_table),
     ];
     for (ours, upstream) in &pairs {
         assert!(compare(ours, upstream).is_err(), "{ours:?} and {upstream:?} compare equal");
@@ -301,11 +355,11 @@ fn a_difference_is_seen() {
     let mut failed = trace(Vec::new(), b"");
     failed.instantiated = Some(Instantiated::StartTrapped(Trap::Unreachable));
     assert!(compare(&failed, &trace(Vec::new(), b"")).is_err());
-    // A segment out of bounds is a refusal here and a trap upstream.
-    let mut unlinked = trace(Vec::new(), b"");
-    unlinked.instantiated = Some(Instantiated::SegmentOutOfBounds);
-    failed.instantiated = Some(Instantiated::StartTrapped(Trap::MemoryOutOfBounds));
-    assert_eq!(compare(&unlinked, &failed).map(|c| c.instantiated), Ok(false));
+    // Both trapping identically during instantiation is agreement.
+    let mut failed_mem = trace(Vec::new(), b"");
+    failed_mem.instantiated = Some(Instantiated::StartTrapped(Trap::MemoryOutOfBounds));
+    assert_eq!(compare(&failed_mem, &failed_mem).map(|c| c.instantiated), Ok(false));
+    assert!(compare(&failed, &failed_mem).is_err());
 
     // What follows a call that exhausted the stack in either is not compared.
     let deep = trace(vec![returned(1), trapped(Trap::StackExhausted), returned(2)], b"ab");

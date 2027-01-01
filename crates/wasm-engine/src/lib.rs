@@ -69,8 +69,8 @@ pub use store::Store;
 pub use table::Table;
 pub use thread::{Progress, Thread};
 pub use trap::Trap;
-pub use val::Val;
+pub use val::{ExternRef, Val};
 pub use wasmos_wasm_compile::{
-    AddrType, CompileError, ExternType, FuncType, GlobalType, Limits, MemoryType, TableType,
-    TrapCode, ValType, MAX_PAGES, MAX_PAGES64, PAGE_SIZE,
+    AddrType, CompileError, ExternType, FuncType, GlobalType, Limits, MemoryType, RefType,
+    TableType, TrapCode, ValType, MAX_PAGES, MAX_PAGES64, PAGE_SIZE,
 };

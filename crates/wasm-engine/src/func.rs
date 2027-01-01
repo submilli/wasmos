@@ -68,8 +68,14 @@ impl HostFunc {
         if thread.cancelled() {
             return Err(Error::Cancelled);
         }
-        let args: Vec<Val> =
-            self.ty.params().iter().zip(slots.iter()).map(|(ty, slot)| slot.get(*ty)).collect();
+        let store = thread.store();
+        let args = self
+            .ty
+            .params()
+            .iter()
+            .zip(slots.iter())
+            .map(|(ty, slot)| slot.get_in(store, *ty))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut results: Vec<Val> = self.ty.results().iter().map(|ty| Val::zero(*ty)).collect();
         (self.call)(&mut Caller::new(thread), &args, &mut results)?;
         for ((ty, value), slot) in self.ty.results().iter().zip(&results).zip(slots.iter_mut()) {
@@ -77,7 +83,7 @@ impl HostFunc {
                 let why = format!("a host function returned a {} for a {ty}", value.ty());
                 return Err(Error::Arguments(why));
             }
-            *slot = Slot::of(value);
+            *slot = Slot::of_in(store, value)?;
         }
         Ok(())
     }

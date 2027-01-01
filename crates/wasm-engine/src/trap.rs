@@ -53,6 +53,7 @@ impl fmt::Display for Trap {
             TrapCode::Host => "a host function did not return",
             TrapCode::UnalignedAtomic => "unaligned atomic",
             TrapCode::ExpectedSharedMemory => "expected shared memory",
+            TrapCode::TableOutOfBounds => "out of bounds table access",
         })?;
         match self.fault_address {
             Some(address) => write!(f, " at {address:#x}"),

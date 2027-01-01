@@ -1,11 +1,11 @@
 //! The Wasm engine against upstream Wasmtime (`docs/wasm-engine.md` §9.2).
 //!
-//! Bytes become a module of what the engine has ([`generate`]: WebAssembly 1.0, `memory64`,
-//! tail calls and the atomic instructions), which is compiled, instantiated and called in
-//! `wasmos-wasm-engine` ([`ours`]) and in Wasmtime as it is published ([`upstream`]). The
-//! two have to agree on everything an embedder can see: whether the module compiles and
-//! instantiates, what each call returns bit for bit or which trap it ends in, and
-//! afterwards the memory and the globals.
+//! Bytes become a module of what the engine has ([`generate`]: WebAssembly 1.0, the small
+//! proposals, `memory64`, tail calls and the atomic instructions), which is compiled,
+//! instantiated and called in `wasmos-wasm-engine` ([`ours`]) and in Wasmtime as it is
+//! published ([`upstream`]). The two have to agree on everything an embedder can see:
+//! whether the module compiles and instantiates, what each call returns bit for bit or which
+//! trap it ends in, and afterwards the memory, the tables and the globals.
 //!
 //! Where the two may differ without either being wrong is how deep a stack is. A call that
 //! exhausts the stack in either ends the comparison of that module, because what the module
@@ -20,13 +20,15 @@ mod upstream;
 
 pub(crate) use generate::{plan, Host, Plan};
 
-/// A value, with a float as its bits.
+/// A value, with a float as its bits and a reference as whether it is non-null.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Value {
     I32(i32),
     I64(i64),
     F32(u32),
     F64(u64),
+    FuncRef(bool),
+    ExternRef(bool),
 }
 
 /// A trap, by the specification's name for it.
@@ -56,9 +58,7 @@ pub(crate) enum Outcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Instantiated {
     Yes,
-    /// An element or data segment was outside its table or memory.
-    SegmentOutOfBounds,
-    /// The start function trapped.
+    /// An active segment or the start function trapped.
     StartTrapped(Trap),
 }
 
@@ -71,6 +71,8 @@ pub(crate) struct Trace {
     pub(crate) calls: Vec<Outcome>,
     /// The bytes of the memory after the calls, if there is one.
     pub(crate) memory: Option<Vec<u8>>,
+    /// For each exported table, whether each slot is non-null after the calls.
+    pub(crate) tables: Vec<Vec<bool>>,
     /// The exported globals after the calls, in the plan's order.
     pub(crate) globals: Vec<Value>,
 }
@@ -109,17 +111,6 @@ fn differ<T: std::fmt::Debug>(what: &str, ours: &T, upstream: &T) -> String {
     format!("{what}: this engine {ours:?}, upstream {upstream:?}")
 }
 
-/// Whether instantiation ended the same way. Upstream writes segments in order and traps at
-/// the first that is out of bounds, as later versions of WebAssembly say; this engine checks
-/// them all first, as 1.0 says. No state of a module that failed either way can be seen.
-fn same_instantiation(ours: Instantiated, upstream: Instantiated) -> bool {
-    let bounds = |trap| matches!(trap, Trap::MemoryOutOfBounds | Trap::UndefinedElement);
-    match (ours, upstream) {
-        (Instantiated::SegmentOutOfBounds, Instantiated::StartTrapped(trap)) => bounds(trap),
-        (ours, upstream) => ours == upstream,
-    }
-}
-
 /// Whether a call ended the same way. A `memory.atomic.wait` or `notify` whose index and
 /// offset together pass the end of what the index type holds, and are not aligned, is the
 /// one place they may not: the specification tests the alignment of the sum before anything
@@ -147,7 +138,7 @@ fn compare(ours: &Trace, upstream: &Trace) -> Result<Compared, String> {
     }
     match (ours.instantiated, upstream.instantiated) {
         (Some(Instantiated::Yes), Some(Instantiated::Yes)) => compared.instantiated = true,
-        (Some(a), Some(b)) if same_instantiation(a, b) => return Ok(compared),
+        (Some(a), Some(b)) if a == b => return Ok(compared),
         (a, b) => return Err(differ("instantiating", &a, &b)),
     }
     if ours.calls.len() != upstream.calls.len() {
@@ -172,6 +163,9 @@ fn compare(ours: &Trace, upstream: &Trace) -> Result<Compared, String> {
     }
     if ours.globals != upstream.globals {
         return Err(differ("the globals", &ours.globals, &upstream.globals));
+    }
+    if ours.tables != upstream.tables {
+        return Err(differ("the tables", &ours.tables, &upstream.tables));
     }
     if ours.memory != upstream.memory {
         let sizes = (ours.memory.as_ref().map(Vec::len), upstream.memory.as_ref().map(Vec::len));

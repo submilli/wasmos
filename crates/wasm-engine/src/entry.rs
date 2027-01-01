@@ -1,13 +1,16 @@
 //! Where the host calls compiled code and compiled code calls the host
 //! (`docs/wasm-engine.md` §3.5, §8).
 //!
-//! One function calls out: [`invoke`], through a type's entry trampoline. Two are called:
-//! the shim of every host function, and the builtin for `memory.grow`. Each receives
-//! addresses from compiled code and turns them back into what the runtime put there, which
-//! is the `unsafe` of this file.
+//! One function calls out: [`invoke`], through a type's entry trampoline. Compiled code calls
+//! back into the shim of every host function and the runtime builtins (`layout::builtin`).
+//! Each receives addresses from compiled code and turns them back into what the runtime put
+//! there, which is the `unsafe` of this file.
 
+use std::mem::offset_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
+
+use wasmos_wasm_compile::layout::builtin;
 
 use crate::context::Pair;
 use crate::error::Error;
@@ -93,30 +96,176 @@ extern "C" fn host_shim(host: *const HostFunc, thread: *const ThreadState, value
 #[repr(C)]
 pub(crate) struct Builtins {
     memory_grow: extern "C" fn(*const Pair, *const ThreadState, u32, u64) -> u64,
+    memory_copy: extern "C" fn(*const Pair, *const ThreadState, u32, u32, u64, u64, u64) -> i32,
+    memory_fill: extern "C" fn(*const Pair, *const ThreadState, u32, u64, u32, u64) -> i32,
+    memory_init: extern "C" fn(*const Pair, *const ThreadState, u32, u32, u64, u32, u32) -> i32,
+    data_drop: extern "C" fn(*const Pair, *const ThreadState, u32),
+    table_grow: extern "C" fn(*const Pair, *const ThreadState, u32, u64, u64) -> u64,
+    table_fill: extern "C" fn(*const Pair, *const ThreadState, u32, u64, u64, u64) -> i32,
+    table_copy: extern "C" fn(*const Pair, *const ThreadState, u32, u32, u64, u64, u64) -> i32,
+    table_init: extern "C" fn(*const Pair, *const ThreadState, u32, u32, u64, u32, u32) -> i32,
+    elem_drop: extern "C" fn(*const Pair, *const ThreadState, u32),
 }
 
-static BUILTINS: Builtins = Builtins { memory_grow };
+const _: () = assert!(size_of::<Builtins>() == builtin::COUNT * size_of::<usize>());
+const _: () = assert!(offset_of!(Builtins, memory_grow) == builtin::MEMORY_GROW as usize * 8);
+const _: () = assert!(offset_of!(Builtins, memory_copy) == builtin::MEMORY_COPY as usize * 8);
+const _: () = assert!(offset_of!(Builtins, memory_fill) == builtin::MEMORY_FILL as usize * 8);
+const _: () = assert!(offset_of!(Builtins, memory_init) == builtin::MEMORY_INIT as usize * 8);
+const _: () = assert!(offset_of!(Builtins, data_drop) == builtin::DATA_DROP as usize * 8);
+const _: () = assert!(offset_of!(Builtins, table_grow) == builtin::TABLE_GROW as usize * 8);
+const _: () = assert!(offset_of!(Builtins, table_fill) == builtin::TABLE_FILL as usize * 8);
+const _: () = assert!(offset_of!(Builtins, table_copy) == builtin::TABLE_COPY as usize * 8);
+const _: () = assert!(offset_of!(Builtins, table_init) == builtin::TABLE_INIT as usize * 8);
+const _: () = assert!(offset_of!(Builtins, elem_drop) == builtin::ELEM_DROP as usize * 8);
+
+static BUILTINS: Builtins = Builtins {
+    memory_grow,
+    memory_copy,
+    memory_fill,
+    memory_init,
+    data_drop,
+    table_grow,
+    table_fill,
+    table_copy,
+    table_init,
+    elem_drop,
+};
 
 /// The address of the table of builtins.
 pub(crate) fn builtins_address() -> usize {
     (&raw const BUILTINS) as usize
 }
 
-/// `memory.grow`: the size before in pages, or all ones.
+/// Recovers the owning `InstanceData` from the instance context header passed by compiled
+/// code.
+///
+/// # Safety
+///
+/// `context` must be the instance context of a live instance in the running store, whose
+/// `layout::instance::RESERVED` word holds the address of its `InstanceData`.
+unsafe fn instance_of<'a>(context: *const Pair) -> &'a InstanceData {
+    // SAFETY: caller guarantees `context` points to the live instance context header.
+    let header = unsafe { &*context };
+    let [_, owner] = &header.0;
+    let owner = owner.load(Ordering::Acquire) as usize as *const InstanceData;
+    // SAFETY: instantiation wrote the address of the owning `InstanceData` into
+    // `layout::instance::RESERVED` before any code of the instance ran, and the store keeps
+    // it alive while any code of the store runs.
+    unsafe { &*owner }
+}
+
+fn status(ok: bool) -> i32 {
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
 extern "C" fn memory_grow(
     context: *const Pair,
     _thread: *const ThreadState,
     memory: u32,
     delta: u64,
 ) -> u64 {
-    // SAFETY: compiled code passes the instance context it runs with, which starts with
-    // the two words of the header and is kept by the store while its code runs.
-    let header = unsafe { &*context };
-    let [_, owner] = &header.0;
-    let owner = owner.load(Ordering::Acquire) as usize as *const InstanceData;
-    // SAFETY: instantiation wrote the address of the `InstanceData` that owns the context
-    // into this word (`layout::instance::RESERVED`) before any code of the instance ran,
-    // and the store keeps that instance until the store is dropped.
-    let instance = unsafe { &*owner };
-    instance.grow_memory(memory, delta)
+    // SAFETY: compiled code passes its live instance context.
+    unsafe { instance_of(context) }.grow_memory(memory, delta)
+}
+
+extern "C" fn memory_copy(
+    context: *const Pair,
+    _thread: *const ThreadState,
+    dst_mem: u32,
+    src_mem: u32,
+    dst: u64,
+    src: u64,
+    len: u64,
+) -> i32 {
+    // SAFETY: compiled code passes its live instance context.
+    status(unsafe { instance_of(context) }.copy_memory(dst_mem, src_mem, dst, src, len))
+}
+
+extern "C" fn memory_fill(
+    context: *const Pair,
+    _thread: *const ThreadState,
+    mem: u32,
+    dst: u64,
+    val: u32,
+    len: u64,
+) -> i32 {
+    // SAFETY: compiled code passes its live instance context.
+    status(unsafe { instance_of(context) }.fill_memory(mem, dst, val, len))
+}
+
+extern "C" fn memory_init(
+    context: *const Pair,
+    _thread: *const ThreadState,
+    mem: u32,
+    seg: u32,
+    dst: u64,
+    src: u32,
+    len: u32,
+) -> i32 {
+    // SAFETY: compiled code passes its live instance context.
+    status(unsafe { instance_of(context) }.init_memory(mem, seg, dst, src, len))
+}
+
+extern "C" fn data_drop(context: *const Pair, _thread: *const ThreadState, seg: u32) {
+    // SAFETY: compiled code passes its live instance context.
+    unsafe { instance_of(context) }.drop_data(seg);
+}
+
+extern "C" fn table_grow(
+    context: *const Pair,
+    _thread: *const ThreadState,
+    table: u32,
+    delta: u64,
+    init: u64,
+) -> u64 {
+    // SAFETY: compiled code passes its live instance context.
+    unsafe { instance_of(context) }.grow_table(table, delta, init)
+}
+
+extern "C" fn table_fill(
+    context: *const Pair,
+    _thread: *const ThreadState,
+    table: u32,
+    dst: u64,
+    val: u64,
+    len: u64,
+) -> i32 {
+    // SAFETY: compiled code passes its live instance context.
+    status(unsafe { instance_of(context) }.fill_table(table, dst, val, len))
+}
+
+extern "C" fn table_copy(
+    context: *const Pair,
+    _thread: *const ThreadState,
+    dst_table: u32,
+    src_table: u32,
+    dst: u64,
+    src: u64,
+    len: u64,
+) -> i32 {
+    // SAFETY: compiled code passes its live instance context.
+    status(unsafe { instance_of(context) }.copy_table(dst_table, src_table, dst, src, len))
+}
+
+extern "C" fn table_init(
+    context: *const Pair,
+    _thread: *const ThreadState,
+    table: u32,
+    seg: u32,
+    dst: u64,
+    src: u32,
+    len: u32,
+) -> i32 {
+    // SAFETY: compiled code passes its live instance context.
+    status(unsafe { instance_of(context) }.init_table(table, seg, dst, src, len))
+}
+
+extern "C" fn elem_drop(context: *const Pair, _thread: *const ThreadState, seg: u32) {
+    // SAFETY: compiled code passes its live instance context.
+    unsafe { instance_of(context) }.drop_elem(seg);
 }

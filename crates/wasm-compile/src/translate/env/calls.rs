@@ -8,15 +8,19 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    types, ExtFuncData, ExternalName, FuncRef, InstBuilder, MemFlagsData, SigRef,
-    UserExternalName, Value,
+    types, ExtFuncData, ExternalName, FuncRef, InstBuilder, MemFlagsData, SigRef, StackSlotData,
+    StackSlotKind, UserExternalName, Value,
 };
 use cranelift_frontend::FunctionBuilder;
 
-use super::{fixed, plain, wasm_signature, FuncEnv, FUNC_NAMESPACE, LAYOUT};
+use super::{
+    fixed, plain, slot_mem, slot_offset, uses_ret_ptr, value_type, wasm_signature, FuncEnv,
+    FUNC_NAMESPACE, LAYOUT,
+};
 use crate::error::CompileError;
-use crate::layout::func_ref;
+use crate::layout::{func_ref, VALUE_SLOT};
 use crate::trap::TrapCode;
+use crate::types::FuncType;
 
 /// What a call goes to.
 enum Callee {
@@ -36,11 +40,15 @@ impl FuncEnv<'_> {
         Ok(sig)
     }
 
-    fn call_args(&self, context: Value, args: &[Value]) -> Vec<Value> {
-        let mut all = Vec::with_capacity(args.len().saturating_add(2));
+    fn call_args(&self, context: Value, args: &[Value], ret_ptr: Option<Value>) -> Vec<Value> {
+        let extra = 2usize.saturating_add(usize::from(ret_ptr.is_some()));
+        let mut all = Vec::with_capacity(args.len().saturating_add(extra));
         all.push(context);
         all.push(self.thread);
         all.extend_from_slice(args);
+        if let Some(ret_ptr) = ret_ptr {
+            all.push(ret_ptr);
+        }
         all
     }
 
@@ -113,25 +121,66 @@ impl FuncEnv<'_> {
     }
 
     /// A call that comes back. Either way the callee runs on the caller's thread.
-    fn emit(&self, b: &mut FunctionBuilder<'_>, callee: &Callee, args: &[Value]) -> Vec<Value> {
+    fn emit(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        callee: &Callee,
+        ty: &FuncType,
+        args: &[Value],
+    ) -> Result<Vec<Value>, CompileError> {
+        let ret_ptr = if uses_ret_ptr(ty) {
+            let bytes = u32::try_from(ty.results().len())
+                .ok()
+                .and_then(|n| n.checked_mul(VALUE_SLOT))
+                .ok_or(CompileError::TooLarge("a function type"))?;
+            let slot =
+                b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 4));
+            Some(b.ins().stack_addr(self.ptr, slot, 0))
+        } else {
+            None
+        };
         let inst = match *callee {
-            Callee::Own(func) => b.ins().call(func, &self.call_args(self.vmctx, args)),
+            Callee::Own(func) => b.ins().call(func, &self.call_args(self.vmctx, args, ret_ptr)),
             Callee::Other { sig, code, context } => {
-                b.ins().call_indirect(sig, code, &self.call_args(context, args))
+                b.ins().call_indirect(sig, code, &self.call_args(context, args, ret_ptr))
             }
         };
-        b.inst_results(inst).to_vec()
+        let Some(ret_ptr) = ret_ptr else {
+            return Ok(b.inst_results(inst).to_vec());
+        };
+        let mut results = Vec::with_capacity(ty.results().len());
+        for (index, ty) in ty.results().iter().enumerate() {
+            results.push(b.ins().load(value_type(*ty), slot_mem(), ret_ptr, slot_offset(index)?));
+        }
+        Ok(results)
     }
 
     /// A call that does not come back: the callee takes this function's frame, and returns
     /// to this function's caller. The block ends here.
-    fn emit_tail(&self, b: &mut FunctionBuilder<'_>, callee: &Callee, args: &[Value]) {
-        match *callee {
-            Callee::Own(func) => b.ins().return_call(func, &self.call_args(self.vmctx, args)),
-            Callee::Other { sig, code, context } => {
-                b.ins().return_call_indirect(sig, code, &self.call_args(context, args))
-            }
+    fn emit_tail(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        callee: &Callee,
+        ty: &FuncType,
+        args: &[Value],
+    ) -> Result<(), CompileError> {
+        let ret_ptr = if uses_ret_ptr(ty) {
+            Some(
+                self.ret_ptr
+                    .ok_or(CompileError::Internal("a multi-value tail call without return area"))?,
+            )
+        } else {
+            None
         };
+        match *callee {
+            Callee::Own(func) => {
+                b.ins().return_call(func, &self.call_args(self.vmctx, args, ret_ptr));
+            }
+            Callee::Other { sig, code, context } => {
+                b.ins().return_call_indirect(sig, code, &self.call_args(context, args, ret_ptr));
+            }
+        }
+        Ok(())
     }
 
     /// `call`.
@@ -142,7 +191,11 @@ impl FuncEnv<'_> {
         args: &[Value],
     ) -> Result<Vec<Value>, CompileError> {
         let callee = self.function(b, func)?;
-        Ok(self.emit(b, &callee, args))
+        let ty = self
+            .desc
+            .func_type(func)
+            .ok_or(CompileError::Internal("a call of an unknown function"))?;
+        self.emit(b, &callee, ty, args)
     }
 
     /// `call_indirect`.
@@ -155,7 +208,8 @@ impl FuncEnv<'_> {
         args: &[Value],
     ) -> Result<Vec<Value>, CompileError> {
         let callee = self.element(b, table, ty, index)?;
-        Ok(self.emit(b, &callee, args))
+        let ty = self.func_type(ty)?;
+        self.emit(b, &callee, ty, args)
     }
 
     /// `return_call`.
@@ -166,8 +220,11 @@ impl FuncEnv<'_> {
         args: &[Value],
     ) -> Result<(), CompileError> {
         let callee = self.function(b, func)?;
-        self.emit_tail(b, &callee, args);
-        Ok(())
+        let ty = self
+            .desc
+            .func_type(func)
+            .ok_or(CompileError::Internal("a call of an unknown function"))?;
+        self.emit_tail(b, &callee, ty, args)
     }
 
     /// `return_call_indirect`. The checks of the table element trap in this function, before
@@ -181,7 +238,7 @@ impl FuncEnv<'_> {
         args: &[Value],
     ) -> Result<(), CompileError> {
         let callee = self.element(b, table, ty, index)?;
-        self.emit_tail(b, &callee, args);
-        Ok(())
+        let ty = self.func_type(ty)?;
+        self.emit_tail(b, &callee, ty, args)
     }
 }

@@ -5,6 +5,7 @@
 //! as Cranelift IR, and it is the only place that knows the contract. Calls are in
 //! [`calls`]; memories and globals are here.
 
+mod bulk;
 mod calls;
 
 use std::collections::HashMap;
@@ -18,7 +19,7 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::FunctionBuilder;
 
 use crate::error::CompileError;
-use crate::layout::{builtin, instance, GlobalPlace, InstanceLayout, MemoryPlan};
+use crate::layout::{builtin, instance, GlobalPlace, InstanceLayout, MemoryPlan, VALUE_SLOT};
 use crate::module::ModuleDesc;
 use crate::trap::TrapCode;
 use crate::types::{AddrType, FuncType, ValType};
@@ -31,15 +32,23 @@ pub(crate) const FUNC_NAMESPACE: u32 = 0;
 pub(crate) fn value_type(ty: ValType) -> ir::Type {
     match ty {
         ValType::I32 => types::I32,
-        ValType::I64 => types::I64,
+        ValType::I64 | ValType::FuncRef | ValType::ExternRef => types::I64,
         ValType::F32 => types::F32,
         ValType::F64 => types::F64,
     }
 }
 
+/// Whether a function type returns its results through a hidden return-area pointer parameter
+/// rather than in registers. Cranelift's `tail` calling convention does not spill excess
+/// returns to the stack, so any type with more than one result uses a caller-provided buffer
+/// of `VALUE_SLOT`-byte slots (which a tail call forwards without allocating a new frame).
+pub(crate) fn uses_ret_ptr(ty: &FuncType) -> bool {
+    ty.results().len() > 1
+}
+
 /// The signature of a compiled function of type `ty` (`docs/wasm-engine.md` §3.5): the
-/// instance context, the thread context, then the parameters, in Cranelift's `tail`
-/// convention.
+/// instance context, the thread context, then the parameters (plus a return-area pointer when
+/// [`uses_ret_ptr`] is true), in Cranelift's `tail` convention.
 ///
 /// The thread context is the parameter Cranelift calls the "VM context". Cranelift gives that
 /// name no meaning of its own; it is the one parameter a function's stack limit can be read
@@ -49,8 +58,26 @@ pub(crate) fn wasm_signature(ptr: ir::Type, ty: &FuncType) -> Signature {
     sig.params.push(AbiParam::new(ptr));
     sig.params.push(AbiParam::special(ptr, ArgumentPurpose::VMContext));
     sig.params.extend(ty.params().iter().map(|ty| AbiParam::new(value_type(*ty))));
-    sig.returns.extend(ty.results().iter().map(|ty| AbiParam::new(value_type(*ty))));
+    if uses_ret_ptr(ty) {
+        sig.params.push(AbiParam::new(ptr));
+    } else {
+        sig.returns.extend(ty.results().iter().map(|ty| AbiParam::new(value_type(*ty))));
+    }
     sig
+}
+
+/// An access to a return-area buffer owned by the caller or entry trampoline.
+pub(super) fn slot_mem() -> MemFlagsData {
+    MemFlagsData::trusted().with_endianness(ir::Endianness::Little)
+}
+
+/// Byte offset of slot `index` inside a return-area buffer.
+pub(super) fn slot_offset(index: usize) -> Result<i32, CompileError> {
+    u32::try_from(index)
+        .ok()
+        .and_then(|index| index.checked_mul(VALUE_SLOT))
+        .and_then(|offset| i32::try_from(offset).ok())
+        .ok_or(CompileError::TooLarge("a function type"))
 }
 
 /// A load or store of a field that holds the same value for as long as the instance lives.
@@ -76,12 +103,15 @@ pub(crate) struct FuncEnv<'m> {
     pub(crate) vmctx: Value,
     /// The thread context this function was called with.
     pub(crate) thread: Value,
+    /// The caller's return-area pointer when this function has more than one result.
+    pub(crate) ret_ptr: Option<Value>,
     sigs: HashMap<u32, SigRef>,
     funcs: HashMap<u32, FuncRef>,
-    grow_sig: Option<SigRef>,
+    builtin_sigs: HashMap<u32, SigRef>,
 }
 
 impl<'m> FuncEnv<'m> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         desc: &'m ModuleDesc,
         layout: &'m InstanceLayout,
@@ -90,6 +120,7 @@ impl<'m> FuncEnv<'m> {
         host_call_conv: CallConv,
         vmctx: Value,
         thread: Value,
+        ret_ptr: Option<Value>,
     ) -> Self {
         Self {
             desc,
@@ -99,10 +130,29 @@ impl<'m> FuncEnv<'m> {
             host_call_conv,
             vmctx,
             thread,
+            ret_ptr,
             sigs: HashMap::new(),
             funcs: HashMap::new(),
-            grow_sig: None,
+            builtin_sigs: HashMap::new(),
         }
+    }
+
+    /// Emits a return from the current function, storing results into `ret_ptr` when the
+    /// function returns more than one value.
+    pub(crate) fn emit_return(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        values: &[Value],
+    ) -> Result<(), CompileError> {
+        if let Some(ret_ptr) = self.ret_ptr {
+            for (index, value) in values.iter().enumerate() {
+                b.ins().store(slot_mem(), *value, ret_ptr, slot_offset(index)?);
+            }
+            b.ins().return_(&[]);
+        } else {
+            b.ins().return_(values);
+        }
+        Ok(())
     }
 
     /// The module's type with this index.
@@ -126,6 +176,12 @@ impl<'m> FuncEnv<'m> {
                     wasmparser::ValType::I64 => ValType::I64,
                     wasmparser::ValType::F32 => ValType::F32,
                     wasmparser::ValType::F64 => ValType::F64,
+                    wasmparser::ValType::Ref(r) if r == wasmparser::RefType::FUNCREF => {
+                        ValType::FuncRef
+                    }
+                    wasmparser::ValType::Ref(r) if r == wasmparser::RefType::EXTERNREF => {
+                        ValType::ExternRef
+                    }
                     _ => return Err(CompileError::Internal("a block of an unsupported type")),
                 };
                 (Vec::new(), vec![ty])
@@ -146,6 +202,45 @@ impl<'m> FuncEnv<'m> {
     pub(crate) fn memory_addr(&self, memory: u32) -> Result<AddrType, CompileError> {
         let ty = usize::try_from(memory).ok().and_then(|memory| self.desc.memories.get(memory));
         Ok(ty.ok_or(CompileError::Internal("a memory the module does not have"))?.addr)
+    }
+
+    /// The type of the indices of a table.
+    pub(crate) fn table_addr(&self, table: u32) -> Result<AddrType, CompileError> {
+        let ty = usize::try_from(table).ok().and_then(|table| self.desc.tables.get(table));
+        Ok(ty.ok_or(CompileError::Internal("a table the module does not have"))?.addr)
+    }
+
+    /// Calls a runtime builtin from `layout::builtin`, passing `vmctx` and `thread` first.
+    pub(crate) fn call_builtin(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        index: u32,
+        params: &[ir::Type],
+        returns: &[ir::Type],
+        args: &[Value],
+    ) -> Result<Vec<Value>, CompileError> {
+        let sig = match self.builtin_sigs.get(&index) {
+            Some(sig) => *sig,
+            None => {
+                let mut sig = Signature::new(self.host_call_conv);
+                sig.params.push(AbiParam::new(self.ptr));
+                sig.params.push(AbiParam::new(self.ptr));
+                sig.params.extend(params.iter().map(|ty| AbiParam::new(*ty)));
+                sig.returns.extend(returns.iter().map(|ty| AbiParam::new(*ty)));
+                let sig = b.import_signature(sig);
+                self.builtin_sigs.insert(index, sig);
+                sig
+            }
+        };
+        let builtins = self.field(b, instance::BUILTINS);
+        let offset = i32::try_from(index.saturating_mul(8)).map_err(|_| LAYOUT)?;
+        let target = b.ins().load(self.ptr, fixed(), builtins, offset);
+        let mut all = Vec::with_capacity(args.len().saturating_add(2));
+        all.push(self.vmctx);
+        all.push(self.thread);
+        all.extend_from_slice(args);
+        let inst = b.ins().call_indirect(sig, target, &all);
+        Ok(b.inst_results(inst).to_vec())
     }
 
     /// An index of a memory or a table as a value of the host's address width: one of 32
@@ -254,27 +349,16 @@ impl<'m> FuncEnv<'m> {
         delta: Value,
     ) -> Result<Value, CompileError> {
         let addr = self.memory_addr(memory)?;
-        let sig = match self.grow_sig {
-            Some(sig) => sig,
-            None => {
-                let mut sig = Signature::new(self.host_call_conv);
-                sig.params.push(AbiParam::new(self.ptr));
-                sig.params.push(AbiParam::new(self.ptr));
-                sig.params.push(AbiParam::new(types::I32));
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                let sig = b.import_signature(sig);
-                self.grow_sig = Some(sig);
-                sig
-            }
-        };
-        let builtins = self.field(b, instance::BUILTINS);
-        let offset = i32::try_from(builtin::MEMORY_GROW.saturating_mul(8)).map_err(|_| LAYOUT)?;
-        let grow = b.ins().load(self.ptr, fixed(), builtins, offset);
         let memory = b.ins().iconst(types::I32, i64::from(memory));
         let delta = self.widen(b, addr, delta);
-        let inst = b.ins().call_indirect(sig, grow, &[self.vmctx, self.thread, memory, delta]);
-        let old = b.inst_results(inst).first().copied().ok_or(LAYOUT)?;
+        let results = self.call_builtin(
+            b,
+            builtin::MEMORY_GROW,
+            &[types::I32, types::I64],
+            &[types::I64],
+            &[memory, delta],
+        )?;
+        let old = results.first().copied().ok_or(LAYOUT)?;
         // All ones for a memory that did not grow, which is -1 in either width.
         Ok(match addr {
             AddrType::I32 => b.ins().ireduce(types::I32, old),

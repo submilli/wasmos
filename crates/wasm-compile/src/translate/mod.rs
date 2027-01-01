@@ -19,12 +19,12 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use wasmparser::{FuncValidator, FunctionBody, Operator, ValidatorResources};
 
-pub(crate) use env::{value_type, wasm_signature, FUNC_NAMESPACE};
+pub(crate) use env::{uses_ret_ptr, value_type, wasm_signature, FUNC_NAMESPACE};
 
 use crate::error::CompileError;
 use crate::layout::{InstanceLayout, MemoryPlan};
 use crate::module::ModuleDesc;
-use crate::types::ValType;
+use crate::types::{FuncType, ValType};
 use env::FuncEnv;
 use stack::Stacks;
 
@@ -144,10 +144,57 @@ impl Cx<'_, '_> {
                 self.s.pop1()?;
             }
             Operator::Nop => {}
-            Operator::Select => {
+            Operator::Select | Operator::TypedSelect { .. } => {
                 let (first, second, cond) = self.s.pop3()?;
                 let value = self.b.ins().select(cond, first, second);
                 self.s.push1(value);
+            }
+            Operator::RefNull { .. } => {
+                let null = self.b.ins().iconst(self.env.ptr, 0);
+                self.s.push1(null);
+            }
+            Operator::RefIsNull => {
+                let value = self.s.pop1()?;
+                let flag = self.b.ins().icmp_imm_s(cranelift_codegen::ir::condcodes::IntCC::Equal, value, 0);
+                let result = self.b.ins().uextend(ir::types::I32, flag);
+                self.s.push1(result);
+            }
+            Operator::RefFunc { function_index } => {
+                let record = self.env.ref_func(&mut self.b, *function_index)?;
+                self.s.push1(record);
+            }
+            Operator::TableGet { table } => {
+                let index = self.s.pop1()?;
+                let value = self.env.table_get(&mut self.b, *table, index)?;
+                self.s.push1(value);
+            }
+            Operator::TableSet { table } => {
+                let (index, value) = self.s.pop2()?;
+                self.env.table_set(&mut self.b, *table, index, value)?;
+            }
+            Operator::TableSize { table } => {
+                let size = self.env.table_size(&mut self.b, *table)?;
+                self.s.push1(size);
+            }
+            Operator::TableGrow { table } => {
+                let (init, delta) = self.s.pop2()?;
+                let old = self.env.table_grow(&mut self.b, *table, init, delta)?;
+                self.s.push1(old);
+            }
+            Operator::TableFill { table } => {
+                let (dst, val, len) = self.s.pop3()?;
+                self.env.table_fill(&mut self.b, *table, dst, val, len)?;
+            }
+            Operator::TableCopy { dst_table, src_table } => {
+                let (dst, src, len) = self.s.pop3()?;
+                self.env.table_copy(&mut self.b, *dst_table, *src_table, dst, src, len)?;
+            }
+            Operator::TableInit { elem_index, table } => {
+                let (dst, src, len) = self.s.pop3()?;
+                self.env.table_init(&mut self.b, *table, *elem_index, dst, src, len)?;
+            }
+            Operator::ElemDrop { elem_index } => {
+                self.env.elem_drop(&mut self.b, *elem_index)?;
             }
             Operator::Call { function_index } => {
                 let params = self
@@ -224,14 +271,14 @@ impl Translator {
         module: &ModuleEnv<'_>,
         validator: &mut FuncValidator<ValidatorResources>,
         body: &FunctionBody<'_>,
-        params: &[ValType],
+        ty: &FuncType,
         func: &mut ir::Function,
     ) -> Result<(), CompileError> {
         let invalid = |e: wasmparser::BinaryReaderError| CompileError::invalid(&e);
         let malformed = |e: wasmparser::BinaryReaderError| CompileError::malformed(&e);
-        let results = func.signature.returns.len();
-        let return_types: Vec<ir::Type> =
-            func.signature.returns.iter().map(|ret| ret.value_type).collect();
+        let params = ty.params();
+        let results = ty.results().len();
+        let return_types: Vec<ir::Type> = ty.results().iter().map(|t| value_type(*t)).collect();
 
         let mut b = FunctionBuilder::new(func, &mut self.builder_ctx);
         let entry = b.create_block();
@@ -240,20 +287,25 @@ impl Translator {
         b.seal_block(entry);
         b.ensure_inserted_block();
 
-        // The two contexts, then the function's own parameters, which are its first locals.
+        // The two contexts, then the function's own parameters, then the return-area pointer
+        // if the function returns more than one value.
         let entry_params = b.block_params(entry).to_vec();
         let mut entry_params = entry_params.into_iter();
-        let missing = CompileError::Internal("a function without its context parameters");
-        let vmctx = entry_params.next().ok_or(missing)?;
-        let thread = entry_params
-            .next()
-            .ok_or(CompileError::Internal("a function without its context parameters"))?;
+        let missing = || CompileError::Internal("a function without its context parameters");
+        let vmctx = entry_params.next().ok_or_else(missing)?;
+        let thread = entry_params.next().ok_or_else(missing)?;
         let mut locals = Vec::new();
-        for (ty, value) in params.iter().zip(entry_params) {
+        for ty in params {
+            let value = entry_params.next().ok_or_else(missing)?;
             let var = b.declare_var(value_type(*ty));
             b.def_var(var, value);
             locals.push(var);
         }
+        let ret_ptr = if uses_ret_ptr(ty) {
+            Some(entry_params.next().ok_or_else(missing)?)
+        } else {
+            None
+        };
 
         let exit = b.create_block();
         self.stacks.initialize(exit, results);
@@ -272,6 +324,7 @@ impl Translator {
                 wasmparser::ValType::I64 => (ir::types::I64, b.ins().iconst(ir::types::I64, 0)),
                 wasmparser::ValType::F32 => (ir::types::F32, b.ins().f32const(ir::immediates::Ieee32::with_bits(0))),
                 wasmparser::ValType::F64 => (ir::types::F64, b.ins().f64const(ir::immediates::Ieee64::with_bits(0))),
+                wasmparser::ValType::Ref(_) => (module.ptr, b.ins().iconst(module.ptr, 0)),
                 _ => return Err(CompileError::Internal("a local of an unsupported type")),
             };
             for _ in 0..count {
@@ -289,6 +342,7 @@ impl Translator {
             module.host_call_conv,
             vmctx,
             thread,
+            ret_ptr,
         );
         let mut cx = Cx { b, s: &mut self.stacks, env, locals };
         cx.env.safepoint(&mut cx.b);
@@ -305,7 +359,7 @@ impl Translator {
         // The function's final `end` switched to the exit block and pushed the results.
         if cx.s.reachable && !cx.b.is_unreachable() {
             let returns = std::mem::take(&mut cx.s.values);
-            cx.b.ins().return_(&returns);
+            cx.env.emit_return(&mut cx.b, &returns)?;
         }
         cx.s.values.clear();
         cx.b.finalize(module.frontend);

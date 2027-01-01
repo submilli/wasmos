@@ -78,12 +78,12 @@ fn an_instance_context_is_laid_out_in_the_documented_order() {
     let layout = &artifact.layout;
     // Header, then 8 bytes per type.
     assert_eq!((layout.type_id(0), layout.type_id(1), layout.type_id(2)), (Some(16), Some(24), None));
-    // 16 bytes per imported function, table and memory.
+    // 24 bytes per imported function (code, context, record), 16 per table and memory.
     assert_eq!((layout.imported_func(0), layout.imported_func(1)), (Some(32), None));
-    assert_eq!((layout.table(0), layout.table(1)), (Some(48), None));
-    assert_eq!((layout.memory(0), layout.memory(1)), (Some(64), None));
+    assert_eq!((layout.table(0), layout.table(1)), (Some(56), None));
+    assert_eq!((layout.memory(0), layout.memory(1)), (Some(72), None));
     // The imported global is an address; the module's own are 16-byte cells on a multiple of 16.
-    assert_eq!(layout.global(0), Some(GlobalPlace::Indirect(80)));
+    assert_eq!(layout.global(0), Some(GlobalPlace::Indirect(88)));
     assert_eq!(layout.global(1), Some(GlobalPlace::Inline(96)));
     assert_eq!(layout.global(2), Some(GlobalPlace::Inline(112)));
     assert_eq!(layout.global(3), None);
@@ -222,20 +222,47 @@ fn the_baseline_processor_calls_the_runtime_to_round_where_it_must() {
 }
 
 #[test]
+fn the_small_proposals_compile() {
+    let module = wasm(
+        r#"(module
+          (global (export "g") (mut i32) (i32.add (i32.const 1) (i32.mul (i32.const 2) (i32.const 3))))
+          (memory 1)
+          (table $t0 2 funcref)
+          (table $t1 2 externref)
+          (data "hello")
+          (elem func $f)
+          (elem declare func $f)
+          (func $f (param i32 f64 externref) (result i32 i64 funcref)
+            (memory.init 0 (i32.const 0) (i32.const 0) (i32.const 5))
+            (memory.copy (i32.const 8) (i32.const 0) (i32.const 5))
+            (memory.fill (i32.const 16) (i32.const 42) (i32.const 4))
+            (data.drop 0)
+            (table.init $t0 0 (i32.const 0) (i32.const 0) (i32.const 1))
+            (table.copy $t0 $t0 (i32.const 1) (i32.const 0) (i32.const 1))
+            (table.fill $t1 (i32.const 0) (local.get 2) (i32.const 2))
+            (elem.drop 0)
+            (drop (table.grow $t1 (ref.null extern) (i32.const 1)))
+            (drop (table.size $t1))
+            (drop (ref.is_null (table.get $t1 (i32.const 0))))
+            (table.set $t1 (i32.const 0) (local.get 2))
+            (i32.extend8_s (local.get 0))
+            (i64.trunc_sat_f64_s (local.get 1))
+            (ref.func $f)))"#,
+    );
+    let artifact = compiler().compile(&module).unwrap();
+    assert_eq!(artifact.layout.escaping_funcs(), [0]);
+}
+
+#[test]
 fn a_module_of_a_later_proposal_is_refused() {
     let later = [
-        ("sign extension", "(module (func (result i32) (i32.extend8_s (i32.const 0))))"),
-        ("saturating conversion", "(module (func (result i32) (i32.trunc_sat_f32_s (f32.const 0))))"),
-        ("multi-value", "(module (func (result i32 i32) (i32.const 0) (i32.const 0)))"),
-        ("bulk memory", "(module (memory 1) (func (memory.fill (i32.const 0) (i32.const 0) (i32.const 0))))"),
-        ("reference types", "(module (func (param externref)))"),
-        ("a second table", "(module (table 1 funcref) (table 1 funcref))"),
         ("a second memory", "(module (memory 1) (memory 1))"),
         ("a shared memory", "(module (memory 1 1 shared))"),
         ("SIMD", "(module (func (result v128) (v128.const i64x2 0 0)))"),
         ("a memory of other pages", "(module (memory 1 (pagesize 1)))"),
-        ("an exported mutable global", r#"(module (global (export "g") (mut i32) (i32.const 0)))"#),
-        ("an extended constant", "(module (global i32 (i32.add (i32.const 1) (i32.const 2))))"),
+        ("typed function reference", "(module (type $t (func)) (func (param (ref null $t))))"),
+        ("exceptions", "(module (tag (param i32)))"),
+        ("GC struct", "(module (type (struct (field i32))))"),
     ];
     for (what, wat) in later {
         match compiler().compile(&wasm(wat)) {

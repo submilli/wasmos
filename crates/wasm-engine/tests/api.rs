@@ -4,7 +4,8 @@
 
 use wasmos_wasm_engine::{
     Config, Engine, Error, Extern, ExternType, Func, FuncType, Global, GlobalType, Instance,
-    Limits, Memory, MemoryType, Module, Store, Table, TableType, Thread, TrapCode, Val, ValType,
+    Limits, Memory, MemoryType, Module, RefType, Store, Table, TableType, Thread, TrapCode, Val,
+    ValType,
 };
 
 fn module(engine: &Engine, wat: &str) -> Module {
@@ -51,11 +52,11 @@ fn a_module_says_what_it_imports_and_exports() {
 fn a_module_that_is_not_one_is_refused() {
     let engine = engine();
     assert!(matches!(Module::new(&engine, b"\0asm\x02\0\0\0"), Err(Error::Compile(_))));
-    // Valid in a later WebAssembly, not in this engine: every proposal is off.
-    let later = wat::parse_str("(module (func (result i32) (i32.extend8_s (i32.const 0))))");
-    assert!(matches!(Module::new(&engine, &later.unwrap()), Err(Error::Compile(_))));
-    let mutable = wat::parse_str(r#"(module (global (export "g") (mut i32) (i32.const 0)))"#);
-    assert!(matches!(Module::new(&engine, &mutable.unwrap()), Err(Error::Compile(_))));
+    // Valid in a proposal not yet enabled in this engine.
+    let simd = wat::parse_str("(module (func (result v128) (v128.const i64x2 0 0)))");
+    assert!(matches!(Module::new(&engine, &simd.unwrap()), Err(Error::Compile(_))));
+    let shared = wat::parse_str("(module (memory 1 1 shared))");
+    assert!(matches!(Module::new(&engine, &shared.unwrap()), Err(Error::Compile(_))));
 }
 
 #[test]
@@ -89,8 +90,10 @@ fn exports_are_reached_by_handle() {
         panic!("no table");
     };
     assert_eq!(table.size(&store).unwrap(), 3);
-    assert_eq!(table.get(&store, 0).unwrap(), None);
-    let in_table = table.get(&store, 1).unwrap().unwrap();
+    assert_eq!(table.get(&store, 0).unwrap(), Val::FuncRef(None));
+    let Val::FuncRef(Some(in_table)) = table.get(&store, 1).unwrap() else {
+        panic!("expected function in slot 1");
+    };
     assert_eq!(thread.call(in_table, &[]).unwrap(), vec![Val::I32(1)]);
     let bump = instance.func(&store, "bump").unwrap().unwrap();
     assert_eq!(in_table, bump);
@@ -164,14 +167,15 @@ fn imports_are_matched_by_type() {
     small.grow(&store, 1).unwrap();
     Instance::new(&store, &bounded, &[Extern::Memory(small)], &mut thread).unwrap();
 
-    let table = Table::new(&store, TableType::new(1, None)).unwrap();
+    let table =
+        Table::new(&store, TableType::new(RefType::FuncRef, 1, None), Val::FuncRef(None)).unwrap();
     let with_table = module(&engine, r#"(module (import "m" "t" (table 1 2 funcref)))"#);
     let unlinkable = Instance::new(&store, &with_table, &[Extern::Table(table)], &mut thread);
     assert!(matches!(unlinkable, Err(Error::Link(_))));
 }
 
 #[test]
-fn a_segment_that_does_not_fit_changes_nothing() {
+fn a_segment_that_does_not_fit_traps_after_earlier_segments() {
     let engine = engine();
     let store = Store::new(&engine);
     let mut thread = Thread::new(&store).unwrap();
@@ -180,11 +184,16 @@ fn a_segment_that_does_not_fit_changes_nothing() {
       (import "m" "mem" (memory 1))
       (data (i32.const 0) "written")
       (data (i32.const 65530) "does not fit"))"#;
-    let unlinkable = Instance::new(&store, &module(&engine, wat), &[Extern::Memory(memory)], &mut thread);
-    assert!(matches!(unlinkable, Err(Error::Link(why)) if why == "data segment does not fit"));
-    let mut bytes = [0xffu8; 7];
+    let err = Instance::new(&store, &module(&engine, wat), &[Extern::Memory(memory)], &mut thread);
+    assert!(matches!(err, Err(Error::Trap(trap)) if trap.code() == TrapCode::MemoryOutOfBounds));
+    // WebAssembly 2.0 bulk-memory semantics: earlier segments remain written, while the
+    // out-of-bounds segment traps before writing any byte of itself.
+    let mut bytes = [0u8; 7];
     memory.read(&store, 0, &mut bytes).unwrap();
-    assert_eq!(bytes, [0; 7]);
+    assert_eq!(&bytes, b"written");
+    let mut tail = [0xffu8; 6];
+    memory.read(&store, 65530, &mut tail).unwrap();
+    assert_eq!(tail, [0; 6]);
 }
 
 #[test]

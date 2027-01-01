@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use wasmtime::{
-    Config, Engine, Extern, Func, FuncType, Global, GlobalType, Instance, Module, Mutability,
+    Config, Engine, Extern, Func, FuncType, Global, GlobalType, Instance, Module, Mutability, Ref,
     Store, Val, ValType,
 };
 
@@ -18,6 +18,10 @@ fn engine() -> Result<&'static Engine, String> {
             // one kind and each passes on what is not its own.
             config.macos_use_mach_ports(false);
             // What the engine has beyond WebAssembly 1.0, said and not left to a default.
+            config.wasm_bulk_memory(true);
+            config.wasm_extended_const(true);
+            config.wasm_multi_value(true);
+            config.wasm_reference_types(true);
             config.wasm_memory64(true);
             config.wasm_tail_call(true);
             config.wasm_threads(true);
@@ -33,7 +37,9 @@ fn value(val: &Val) -> Result<Value, String> {
         Val::I64(v) => Value::I64(*v),
         Val::F32(bits) => Value::F32(*bits),
         Val::F64(bits) => Value::F64(*bits),
-        other => return Err(format!("a value that is not of WebAssembly 1.0: {other:?}")),
+        Val::FuncRef(opt) => Value::FuncRef(opt.is_some()),
+        Val::ExternRef(opt) => Value::ExternRef(opt.is_some()),
+        other => return Err(format!("a value the engine does not support: {other:?}")),
     })
 }
 
@@ -43,6 +49,8 @@ fn val(value: Value) -> Val {
         Value::I64(v) => Val::I64(v),
         Value::F32(bits) => Val::F32(bits),
         Value::F64(bits) => Val::F64(bits),
+        Value::FuncRef(_) => Val::FuncRef(None),
+        Value::ExternRef(_) => Val::ExternRef(None),
     }
 }
 
@@ -130,6 +138,22 @@ pub(super) fn run(plan: &Plan) -> Result<Trace, String> {
         let memory = instance.get_memory(&mut store, name);
         let memory = memory.ok_or_else(|| format!("no export {name}"))?;
         trace.memory = Some(memory.data(&store).to_vec());
+    }
+    for name in &plan.tables {
+        let table = instance.get_table(&mut store, name);
+        let table = table.ok_or_else(|| format!("no table {name}"))?;
+        let size = table.size(&store);
+        let mut slots = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        for index in 0..size {
+            let slot = table.get(&mut store, index);
+            let non_null = match slot {
+                Some(Ref::Func(opt)) => opt.is_some(),
+                Some(Ref::Extern(opt)) => opt.is_some(),
+                other => return Err(format!("unexpected table slot {other:?}")),
+            };
+            slots.push(non_null);
+        }
+        trace.tables.push(slots);
     }
     for name in &plan.globals {
         let global = instance.get_global(&mut store, name);

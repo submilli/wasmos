@@ -86,6 +86,26 @@ pub(super) fn operator(cx: &mut Cx<'_, '_>, op: &Operator<'_>) -> Result<(), Com
         Operator::I64ExtendI32S => convert(cx, |cx, ty, a| cx.b.ins().sextend(ty, a), I64)?,
         Operator::I64ExtendI32U => convert(cx, |cx, ty, a| cx.b.ins().uextend(ty, a), I64)?,
         Operator::I32WrapI64 => convert(cx, |cx, ty, a| cx.b.ins().ireduce(ty, a), I32)?,
+        Operator::I32Extend8S => unary(cx, |cx, a| {
+            let low = cx.b.ins().ireduce(types::I8, a);
+            cx.b.ins().sextend(I32, low)
+        })?,
+        Operator::I32Extend16S => unary(cx, |cx, a| {
+            let low = cx.b.ins().ireduce(types::I16, a);
+            cx.b.ins().sextend(I32, low)
+        })?,
+        Operator::I64Extend8S => unary(cx, |cx, a| {
+            let low = cx.b.ins().ireduce(types::I8, a);
+            cx.b.ins().sextend(I64, low)
+        })?,
+        Operator::I64Extend16S => unary(cx, |cx, a| {
+            let low = cx.b.ins().ireduce(types::I16, a);
+            cx.b.ins().sextend(I64, low)
+        })?,
+        Operator::I64Extend32S => unary(cx, |cx, a| {
+            let low = cx.b.ins().ireduce(I32, a);
+            cx.b.ins().sextend(I64, low)
+        })?,
         Operator::F32Sqrt | Operator::F64Sqrt => unary(cx, |cx, a| cx.b.ins().sqrt(a))?,
         Operator::F32Ceil | Operator::F64Ceil => unary(cx, |cx, a| cx.b.ins().ceil(a))?,
         Operator::F32Floor | Operator::F64Floor => unary(cx, |cx, a| cx.b.ins().floor(a))?,
@@ -119,6 +139,18 @@ pub(super) fn operator(cx: &mut Cx<'_, '_>, op: &Operator<'_>) -> Result<(), Com
         }
         Operator::I32TruncF64U | Operator::I32TruncF32U => {
             convert(cx, |cx, ty, a| cx.b.ins().fcvt_to_uint(ty, a), I32)?;
+        }
+        Operator::I32TruncSatF32S | Operator::I32TruncSatF64S => {
+            convert(cx, |cx, ty, a| cx.b.ins().fcvt_to_sint_sat(ty, a), I32)?;
+        }
+        Operator::I32TruncSatF32U | Operator::I32TruncSatF64U => {
+            convert(cx, |cx, ty, a| cx.b.ins().fcvt_to_uint_sat(ty, a), I32)?;
+        }
+        Operator::I64TruncSatF32S | Operator::I64TruncSatF64S => {
+            convert(cx, |cx, ty, a| cx.b.ins().fcvt_to_sint_sat(ty, a), I64)?;
+        }
+        Operator::I64TruncSatF32U | Operator::I64TruncSatF64U => {
+            convert(cx, |cx, ty, a| cx.b.ins().fcvt_to_uint_sat(ty, a), I64)?;
         }
         Operator::F32ReinterpretI32 => {
             convert(cx, |cx, ty, a| cx.b.ins().bitcast(ty, MemFlagsData::new(), a), F32)?;

@@ -122,6 +122,21 @@ pub(super) fn operator(cx: &mut Cx<'_, '_>, op: &Operator<'_>) -> Result<bool, C
             let old = cx.env.memory_grow(&mut cx.b, *mem, delta)?;
             cx.s.push1(old);
         }
+        Operator::MemoryCopy { dst_mem, src_mem } => {
+            let (dst, src, len) = cx.s.pop3()?;
+            cx.env.memory_copy(&mut cx.b, *dst_mem, *src_mem, dst, src, len)?;
+        }
+        Operator::MemoryFill { mem } => {
+            let (dst, val, len) = cx.s.pop3()?;
+            cx.env.memory_fill(&mut cx.b, *mem, dst, val, len)?;
+        }
+        Operator::MemoryInit { data_index, mem } => {
+            let (dst, src, len) = cx.s.pop3()?;
+            cx.env.memory_init(&mut cx.b, *mem, *data_index, dst, src, len)?;
+        }
+        Operator::DataDrop { data_index } => {
+            cx.env.data_drop(&mut cx.b, *data_index)?;
+        }
         _ => return Ok(false),
     }
     Ok(true)

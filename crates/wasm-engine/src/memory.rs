@@ -119,6 +119,18 @@ impl MemoryData {
         Some(old)
     }
 
+    /// Whether every byte of `offset..offset + len` can be read without faulting. The
+    /// engine's own memory answers from its length; a memory whose pages the embedder
+    /// protects will ask its provider here.
+    pub(crate) fn may_read(&self, offset: u64, len: u64) -> bool {
+        offset.checked_add(len).is_some_and(|end| end <= self.len())
+    }
+
+    /// Whether every byte of `offset..offset + len` can be written without faulting.
+    pub(crate) fn may_write(&self, offset: u64, len: u64) -> bool {
+        offset.checked_add(len).is_some_and(|end| end <= self.len())
+    }
+
     /// Copies out of the memory. `None` unless the whole range is inside it.
     pub(crate) fn read(&self, offset: u64, bytes: &mut [u8]) -> Option<()> {
         self.mapping.read(usize::try_from(offset).ok()?, bytes)
@@ -128,6 +140,61 @@ impl MemoryData {
     /// inside it.
     pub(crate) fn write(&self, offset: u64, bytes: &[u8]) -> Option<()> {
         self.mapping.write(usize::try_from(offset).ok()?, bytes)
+    }
+
+    /// `memory.copy`: checks both ranges before touching memory, then copies with overlap
+    /// handled when `self` and `src_mem` are the same memory.
+    pub(crate) fn copy_from(&self, dst: u64, src_mem: &MemoryData, src: u64, len: u64) -> bool {
+        if !src_mem.may_read(src, len) || !self.may_write(dst, len) {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let (Ok(dst), Ok(src), Ok(len)) =
+            (usize::try_from(dst), usize::try_from(src), usize::try_from(len))
+        else {
+            return false;
+        };
+        self.mapping.copy_from(dst, &src_mem.mapping, src, len).is_some()
+    }
+
+    /// `memory.fill`: checks the range before touching memory, then fills with `byte`.
+    pub(crate) fn fill(&self, dst: u64, byte: u8, len: u64) -> bool {
+        if !self.may_write(dst, len) {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let (Ok(dst), Ok(len)) = (usize::try_from(dst), usize::try_from(len)) else {
+            return false;
+        };
+        self.mapping.fill(dst, byte, len).is_some()
+    }
+
+    /// `memory.init`: checks both ranges before touching memory, then copies from `data`.
+    pub(crate) fn init(&self, dst: u64, data: &[u8], src: u32, len: u32) -> bool {
+        let Some(src_end) = u64::from(src).checked_add(u64::from(len)) else {
+            return false;
+        };
+        if src_end > u64::try_from(data.len()).unwrap_or(u64::MAX)
+            || !self.may_write(dst, u64::from(len))
+        {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let (Ok(dst), Ok(src), Ok(end)) =
+            (usize::try_from(dst), usize::try_from(src), usize::try_from(src_end))
+        else {
+            return false;
+        };
+        let Some(slice) = data.get(src..end) else {
+            return false;
+        };
+        self.mapping.write(dst, slice).is_some()
     }
 }
 

@@ -1,9 +1,36 @@
 //! The types of the module model (`docs/wasm-engine.md` §2).
 //!
-//! These are the specification's types for the part of Wasm the engine accepts. A table holds
-//! function references and nothing else, so its type does not say so.
+//! These are the specification's types for the part of Wasm the engine accepts.
 
 use std::fmt;
+
+/// The type of a reference value (`funcref` or `externref`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RefType {
+    /// A reference to a function, or null.
+    FuncRef,
+    /// An opaque host reference, or null.
+    ExternRef,
+}
+
+impl RefType {
+    /// This reference type as a value type.
+    pub fn val_type(self) -> ValType {
+        match self {
+            Self::FuncRef => ValType::FuncRef,
+            Self::ExternRef => ValType::ExternRef,
+        }
+    }
+}
+
+impl fmt::Display for RefType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::FuncRef => "funcref",
+            Self::ExternRef => "externref",
+        })
+    }
+}
 
 /// The type of a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -16,6 +43,10 @@ pub enum ValType {
     F32,
     /// A 64-bit float.
     F64,
+    /// A reference to a function, or null.
+    FuncRef,
+    /// An opaque host reference, or null.
+    ExternRef,
 }
 
 impl fmt::Display for ValType {
@@ -25,6 +56,8 @@ impl fmt::Display for ValType {
             ValType::I64 => "i64",
             ValType::F32 => "f32",
             ValType::F64 => "f64",
+            ValType::FuncRef => "funcref",
+            ValType::ExternRef => "externref",
         })
     }
 }
@@ -118,9 +151,11 @@ impl Limits {
     }
 }
 
-/// The type of a table of function references. Sizes are in elements.
+/// The type of a table of references. Sizes are in elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TableType {
+    /// The type of elements the table holds.
+    pub element: RefType,
     /// The table's size limits.
     pub limits: Limits,
     /// The type of its indices.
@@ -129,18 +164,28 @@ pub struct TableType {
 
 impl TableType {
     /// The type of a table indexed by `i32`.
-    pub fn new(min: u64, max: Option<u64>) -> Self {
-        Self { limits: Limits { min, max }, addr: AddrType::I32 }
+    pub fn new(element: RefType, min: u64, max: Option<u64>) -> Self {
+        Self { element, limits: Limits { min, max }, addr: AddrType::I32 }
     }
 
     /// The type of a table indexed by `i64`.
-    pub fn new64(min: u64, max: Option<u64>) -> Self {
-        Self { limits: Limits { min, max }, addr: AddrType::I64 }
+    pub fn new64(element: RefType, min: u64, max: Option<u64>) -> Self {
+        Self { element, limits: Limits { min, max }, addr: AddrType::I64 }
+    }
+
+    /// The most elements a table with indices of this type can declare.
+    pub fn max_elements(&self) -> u64 {
+        match self.addr {
+            AddrType::I32 => u64::from(u32::MAX),
+            AddrType::I64 => u64::MAX,
+        }
     }
 
     /// Whether a table of this type can stand in where one of type `wanted` is imported.
     pub fn satisfies(&self, wanted: &TableType) -> bool {
-        self.addr == wanted.addr && self.limits.satisfies(&wanted.limits)
+        self.element == wanted.element
+            && self.addr == wanted.addr
+            && self.limits.satisfies(&wanted.limits)
     }
 }
 

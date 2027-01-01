@@ -37,6 +37,12 @@ const MODULE: &str = r#"(module
     (i32.atomic.rmw.add (local.get 0) (i32.const 1)))
   (func (export "wait") (param i32) (result i32)
     (memory.atomic.wait32 (local.get 0) (i32.const 0) (i64.const 0)))
+  (func (export "table-get") (param i32) (result funcref)
+    (table.get (local.get 0)))
+  (func (export "table-fill") (param i32 i32)
+    (table.fill (local.get 0) (ref.null func) (local.get 1)))
+  (func (export "memory-copy") (param i32 i32 i32)
+    (memory.copy (local.get 0) (local.get 1) (local.get 2)))
 )"#;
 
 struct Fixture {
@@ -207,6 +213,17 @@ fn indirect_calls() {
     assert_eq!(f.code("indirect", &[Val::I32(2)]), TrapCode::UninitializedElement);
     assert_eq!(f.code("indirect", &[Val::I32(4)]), TrapCode::UndefinedElement);
     assert_eq!(f.code("indirect", &[Val::I32(-1)]), TrapCode::UndefinedElement);
+}
+
+#[test]
+fn table_and_bulk_memory_out_of_bounds() {
+    let mut f = fixture();
+    let trap = f.trap("table-get", &[Val::I32(4)]);
+    assert_eq!((trap.code(), trap.fault_address()), (TrapCode::TableOutOfBounds, None));
+    assert_eq!(trap.to_string(), "out of bounds table access");
+    assert_eq!(f.code("table-fill", &[Val::I32(2), Val::I32(3)]), TrapCode::TableOutOfBounds);
+    let trap = f.trap("memory-copy", &[Val::I32(0xfff0), Val::I32(0), Val::I32(0x20)]);
+    assert_eq!((trap.code(), trap.fault_address()), (TrapCode::MemoryOutOfBounds, None));
 }
 
 #[test]

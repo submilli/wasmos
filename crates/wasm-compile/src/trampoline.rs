@@ -19,7 +19,7 @@ use crate::compiler::Compiler;
 use crate::error::CompileError;
 use crate::layout::{host, thread, VALUE_SLOT};
 use crate::link;
-use crate::translate::{value_type, wasm_signature};
+use crate::translate::{uses_ret_ptr, value_type, wasm_signature};
 use crate::trap::TrapCode;
 use crate::types::{FuncType, ValType};
 
@@ -110,8 +110,14 @@ impl Compiler {
         b.switch_to_block(calling);
         b.seal_block(calling);
 
+        let multi = uses_ret_ptr(ty);
         let mut args = vec![context, thread_ctx];
         args.extend(load_values(&mut b, ty.params(), values)?);
+        if multi {
+            // All arguments are already in SSA values, so the callee can write its results
+            // directly into `values`.
+            args.push(values);
+        }
 
         // Where a trap comes back to: this frame, at the handler of the call below. The
         // runtime restores what was here before when the trampoline returns.
@@ -143,7 +149,9 @@ impl Compiler {
         b.seal_block(trapped);
 
         b.switch_to_block(returned);
-        store_values(&mut b, &results, values)?;
+        if !multi {
+            store_values(&mut b, &results, values)?;
+        }
         let ok = b.ins().iconst(types::I32, 0);
         b.ins().return_(&[ok]);
 
@@ -178,12 +186,15 @@ impl Compiler {
         b.append_block_params_for_function_params(block0);
         b.switch_to_block(block0);
         b.seal_block(block0);
+        let multi = uses_ret_ptr(ty);
         let params = b.block_params(block0).to_vec();
         let (Some(context), Some(thread_ctx)) = (params.first().copied(), params.get(1).copied())
         else {
             return Err(BROKEN);
         };
-        let wasm_params = params.get(2..).ok_or(BROKEN)?;
+        let wasm_end = 2usize.saturating_add(ty.params().len());
+        let wasm_params = params.get(2..wasm_end).ok_or(BROKEN)?;
+        let ret_ptr = if multi { Some(params.get(wasm_end).copied().ok_or(BROKEN)?) } else { None };
 
         let slots = ty.params().len().max(ty.results().len()).max(1);
         let bytes = u32::try_from(slots)
@@ -202,7 +213,12 @@ impl Compiler {
         b.ins().trapnz(status, TrapCode::Host.to_ir());
 
         let results = load_values(&mut b, ty.results(), values)?;
-        b.ins().return_(&results);
+        if let Some(ret_ptr) = ret_ptr {
+            store_values(&mut b, &results, ret_ptr)?;
+            b.ins().return_(&[]);
+        } else {
+            b.ins().return_(&results);
+        }
         b.finalize(self.isa().frontend_config());
         Ok(())
     }

@@ -5,24 +5,33 @@
 //! bodies stay as ranges of the binary, each with the validator that will check it.
 
 use wasmparser::{
-    DataKind, ElementItems, ElementKind, ExternalKind, FuncToValidate, FunctionBody, Imports, Parser,
-    Payload, TypeRef, ValidPayload, Validator, ValidatorResources, WasmFeatures,
+    AbstractHeapType, DataKind as ParserDataKind, ElementItems as ParserElementItems,
+    ElementKind as ParserElementKind, ExternalKind, FuncToValidate, FunctionBody, HeapType,
+    Imports, Parser, Payload, TableInit, TypeRef, ValidPayload, Validator, ValidatorResources,
+    WasmFeatures,
 };
 
 use crate::error::CompileError;
 use crate::module::{
-    ConstExpr, DataSegment, ElementSegment, Export, ExternKind, Import, ImportKind, ModuleDesc,
+    ConstExpr, ConstOp, DataKind, DataSegment, ElementItems, ElementKind, ElementSegment, Export,
+    ExternKind, Import, ImportKind, ModuleDesc,
 };
-use crate::types::{AddrType, FuncType, GlobalType, Limits, MemoryType, TableType, ValType};
+use crate::types::{AddrType, FuncType, GlobalType, Limits, MemoryType, RefType, TableType, ValType};
 
-/// What the validator accepts: the MVP and the three proposals of `docs/wasm-engine.md` §1,
-/// with every other proposal off. A module that uses another feature is invalid, the import
-/// or export of a mutable global included. (`wasmparser` counts floats and its own type
-/// representation as features of the MVP.)
+/// What the validator accepts: the MVP and the proposals of `docs/wasm-engine.md` §1, with
+/// every other proposal off. A module that uses another feature is invalid. (`wasmparser`
+/// counts floats and its own type representation as features of the MVP.)
 ///
 /// `THREADS` is the atomic instructions and memories declared `shared`; the engine has the
 /// first and refuses the second by hand ([`memory_type`]).
 pub const FEATURES: WasmFeatures = WasmFeatures::MVP
+    .union(WasmFeatures::MUTABLE_GLOBAL)
+    .union(WasmFeatures::SIGN_EXTENSION)
+    .union(WasmFeatures::SATURATING_FLOAT_TO_INT)
+    .union(WasmFeatures::MULTI_VALUE)
+    .union(WasmFeatures::EXTENDED_CONST)
+    .union(WasmFeatures::BULK_MEMORY)
+    .union(WasmFeatures::REFERENCE_TYPES)
     .union(WasmFeatures::MEMORY64)
     .union(WasmFeatures::TAIL_CALL)
     .union(WasmFeatures::THREADS);
@@ -43,6 +52,26 @@ fn unsupported(what: &'static str) -> CompileError {
     CompileError::Invalid { message: format!("{what} is not supported"), offset: 0 }
 }
 
+fn ref_type(ty: wasmparser::RefType) -> Result<RefType, CompileError> {
+    if ty == wasmparser::RefType::FUNCREF {
+        Ok(RefType::FuncRef)
+    } else if ty == wasmparser::RefType::EXTERNREF {
+        Ok(RefType::ExternRef)
+    } else {
+        Err(unsupported("this reference type"))
+    }
+}
+
+fn heap_type(ty: HeapType) -> Result<RefType, CompileError> {
+    match ty {
+        HeapType::Abstract { shared: false, ty: AbstractHeapType::Func } => Ok(RefType::FuncRef),
+        HeapType::Abstract { shared: false, ty: AbstractHeapType::Extern } => {
+            Ok(RefType::ExternRef)
+        }
+        _ => Err(unsupported("this reference type")),
+    }
+}
+
 fn val_type(ty: wasmparser::ValType) -> Result<ValType, CompileError> {
     match ty {
         wasmparser::ValType::I32 => Ok(ValType::I32),
@@ -50,7 +79,7 @@ fn val_type(ty: wasmparser::ValType) -> Result<ValType, CompileError> {
         wasmparser::ValType::F32 => Ok(ValType::F32),
         wasmparser::ValType::F64 => Ok(ValType::F64),
         wasmparser::ValType::V128 => Err(unsupported("the type v128")),
-        wasmparser::ValType::Ref(_) => Err(unsupported("a reference type as a value")),
+        wasmparser::ValType::Ref(r) => Ok(ref_type(r)?.val_type()),
     }
 }
 
@@ -69,11 +98,12 @@ fn addr_type(index64: bool) -> AddrType {
 }
 
 fn table_type(ty: &wasmparser::TableType) -> Result<TableType, CompileError> {
-    if ty.shared || ty.element_type != wasmparser::RefType::FUNCREF {
-        return Err(unsupported("a table that is not an unshared table of funcref"));
+    if ty.shared {
+        return Err(unsupported("a shared table"));
     }
+    let element = ref_type(ty.element_type)?;
     let limits = Limits { min: ty.initial, max: ty.maximum };
-    Ok(TableType { limits, addr: addr_type(ty.table64) })
+    Ok(TableType { element, limits, addr: addr_type(ty.table64) })
 }
 
 /// The type of a memory. One declared `shared` is of the part of the threads proposal the
@@ -95,17 +125,26 @@ fn global_type(ty: &wasmparser::GlobalType) -> Result<GlobalType, CompileError> 
 
 fn const_expr(expr: &wasmparser::ConstExpr<'_>) -> Result<ConstExpr, CompileError> {
     let mut reader = expr.get_operators_reader();
-    let value = match reader.read().map_err(|e| CompileError::malformed(&e))? {
-        wasmparser::Operator::I32Const { value } => ConstExpr::I32(value),
-        wasmparser::Operator::I64Const { value } => ConstExpr::I64(value),
-        wasmparser::Operator::F32Const { value } => ConstExpr::F32(value.bits()),
-        wasmparser::Operator::F64Const { value } => ConstExpr::F64(value.bits()),
-        wasmparser::Operator::GlobalGet { global_index } => ConstExpr::GlobalGet(global_index),
-        _ => return Err(unsupported("this constant expression")),
-    };
-    match reader.read().map_err(|e| CompileError::malformed(&e))? {
-        wasmparser::Operator::End => Ok(value),
-        _ => Err(unsupported("a constant expression of more than one instruction")),
+    let mut ops = Vec::new();
+    loop {
+        let op = match reader.read().map_err(|e| CompileError::malformed(&e))? {
+            wasmparser::Operator::End => return Ok(ConstExpr { ops }),
+            wasmparser::Operator::I32Const { value } => ConstOp::I32Const(value),
+            wasmparser::Operator::I64Const { value } => ConstOp::I64Const(value),
+            wasmparser::Operator::F32Const { value } => ConstOp::F32Const(value.bits()),
+            wasmparser::Operator::F64Const { value } => ConstOp::F64Const(value.bits()),
+            wasmparser::Operator::GlobalGet { global_index } => ConstOp::GlobalGet(global_index),
+            wasmparser::Operator::RefNull { hty } => ConstOp::RefNull(heap_type(hty)?),
+            wasmparser::Operator::RefFunc { function_index } => ConstOp::RefFunc(function_index),
+            wasmparser::Operator::I32Add => ConstOp::I32Add,
+            wasmparser::Operator::I32Sub => ConstOp::I32Sub,
+            wasmparser::Operator::I32Mul => ConstOp::I32Mul,
+            wasmparser::Operator::I64Add => ConstOp::I64Add,
+            wasmparser::Operator::I64Sub => ConstOp::I64Sub,
+            wasmparser::Operator::I64Mul => ConstOp::I64Mul,
+            _ => return Err(unsupported("this constant expression")),
+        };
+        ops.push(op);
     }
 }
 
@@ -160,22 +199,32 @@ fn push_element(
     desc: &mut ModuleDesc,
     element: &wasmparser::Element<'_>,
 ) -> Result<(), CompileError> {
-    let ElementKind::Active { table_index, offset_expr } = &element.kind else {
-        return Err(unsupported("an element segment that is not active"));
+    let kind = match &element.kind {
+        ParserElementKind::Active { table_index, offset_expr } => {
+            ElementKind::Active { table: table_index.unwrap_or(0), offset: const_expr(offset_expr)? }
+        }
+        ParserElementKind::Passive => ElementKind::Passive,
+        ParserElementKind::Declared => ElementKind::Declared,
     };
-    let ElementItems::Functions(items) = &element.items else {
-        return Err(unsupported("an element segment of expressions"));
+    let (ty, items) = match &element.items {
+        ParserElementItems::Functions(items) => {
+            let funcs = items
+                .clone()
+                .into_iter()
+                .collect::<Result<Vec<u32>, _>>()
+                .map_err(|e| CompileError::malformed(&e))?;
+            (RefType::FuncRef, ElementItems::Funcs(funcs))
+        }
+        ParserElementItems::Expressions(ty, items) => {
+            let ty = ref_type(*ty)?;
+            let mut exprs = Vec::new();
+            for item in items.clone() {
+                exprs.push(const_expr(&item.map_err(|e| CompileError::malformed(&e))?)?);
+            }
+            (ty, ElementItems::Exprs(exprs))
+        }
     };
-    let funcs = items
-        .clone()
-        .into_iter()
-        .collect::<Result<Vec<u32>, _>>()
-        .map_err(|e| CompileError::malformed(&e))?;
-    desc.elements.push(ElementSegment {
-        table: table_index.unwrap_or(0),
-        offset: const_expr(offset_expr)?,
-        funcs,
-    });
+    desc.elements.push(ElementSegment { kind, ty, items });
     Ok(())
 }
 
@@ -205,9 +254,6 @@ fn section(desc: &mut ModuleDesc, payload: Payload<'_>) -> Result<(), CompileErr
                 }
             }
         }
-        Payload::DataCountSection { range, .. } => {
-            return Err(later("a data count section", range.start));
-        }
         Payload::FunctionSection(reader) => {
             for ty in reader {
                 desc.funcs.push(ty.map_err(malformed)?);
@@ -215,7 +261,11 @@ fn section(desc: &mut ModuleDesc, payload: Payload<'_>) -> Result<(), CompileErr
         }
         Payload::TableSection(reader) => {
             for table in reader {
-                desc.tables.push(table_type(&table.map_err(malformed)?.ty)?);
+                let table = table.map_err(malformed)?;
+                if !matches!(table.init, TableInit::RefNull) {
+                    return Err(unsupported("a table initializer expression"));
+                }
+                desc.tables.push(table_type(&table.ty)?);
             }
         }
         Payload::MemorySection(reader) => {
@@ -244,14 +294,14 @@ fn section(desc: &mut ModuleDesc, payload: Payload<'_>) -> Result<(), CompileErr
         Payload::DataSection(reader) => {
             for data in reader {
                 let data = data.map_err(malformed)?;
-                let DataKind::Active { memory_index, offset_expr } = &data.kind else {
-                    return Err(unsupported("a data segment that is not active"));
+                let kind = match &data.kind {
+                    ParserDataKind::Active { memory_index, offset_expr } => DataKind::Active {
+                        memory: *memory_index,
+                        offset: const_expr(offset_expr)?,
+                    },
+                    ParserDataKind::Passive => DataKind::Passive,
                 };
-                desc.data.push(DataSegment {
-                    memory: *memory_index,
-                    offset: const_expr(offset_expr)?,
-                    bytes: data.data.to_vec(),
-                });
+                desc.data.push(DataSegment { kind, bytes: data.data.to_vec() });
             }
         }
         // The version, the code section (the validator hands its entries back), custom

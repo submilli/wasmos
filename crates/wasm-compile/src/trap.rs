@@ -32,13 +32,16 @@ pub enum TrapCode {
     UnalignedAtomic = 11,
     /// `memory.atomic.wait32` or `wait64` on a memory that is not shared.
     ExpectedSharedMemory = 12,
+    /// An access (`table.get`, `table.set`, `table.fill`, `table.copy`, `table.init`, or an
+    /// active element segment) outside a table.
+    TableOutOfBounds = 13,
 }
 
 const USER_BASE: u8 = 1;
 
 impl TrapCode {
     /// Every code, for tables and tests.
-    pub const ALL: [TrapCode; 12] = [
+    pub const ALL: [TrapCode; 13] = [
         TrapCode::Unreachable,
         TrapCode::MemoryOutOfBounds,
         TrapCode::IntegerDivideByZero,
@@ -51,6 +54,7 @@ impl TrapCode {
         TrapCode::Host,
         TrapCode::UnalignedAtomic,
         TrapCode::ExpectedSharedMemory,
+        TrapCode::TableOutOfBounds,
     ];
 
     /// The code from its number, as an artifact or a trap record holds it.
@@ -73,7 +77,10 @@ impl TrapCode {
             | Self::IndirectCallTypeMismatch
             | Self::Host
             | Self::UnalignedAtomic
-            | Self::ExpectedSharedMemory => ir::TrapCode::unwrap_user((self as u8).saturating_add(USER_BASE)),
+            | Self::ExpectedSharedMemory
+            | Self::TableOutOfBounds => {
+                ir::TrapCode::unwrap_user((self as u8).saturating_add(USER_BASE))
+            }
         }
     }
 

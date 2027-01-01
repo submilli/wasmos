@@ -26,13 +26,13 @@ suite WebAssembly/testsuite 8e2554a5363cfc97c12b99604cde12bd04c4e11c
 feature mvp                      has
 
 # The small proposals.
-feature mutable-global           waits SUB-2933
-feature sign-extension           waits SUB-2933
-feature saturating-float-to-int  waits SUB-2933
-feature multi-value              waits SUB-2933
-feature extended-const           waits SUB-2933
-feature bulk-memory              waits SUB-2933
-feature reference-types          waits SUB-2933
+feature mutable-global           has
+feature sign-extension           has
+feature saturating-float-to-int  has
+feature multi-value              has
+feature extended-const           has
+feature bulk-memory              has
+feature reference-types          has
 
 # The proposals that each change one mechanism.
 feature memory64                 has
@@ -135,7 +135,7 @@ file i8x16_relaxed_swizzle.wast                                      mvp relaxed
 file id.wast                                                         mvp
 file if.wast                                                         mvp multi-value
 file imports.wast                                                    mvp exceptions mutable-global
-file imports0.wast                                                   mvp mutable-global reference-types
+file imports0.wast                                                   mvp multi-memory mutable-global reference-types  # what is left without it tests nothing
 file imports1.wast                                                   mvp multi-memory
 file imports2.wast                                                   mvp multi-memory  # what is left without it tests nothing
 file imports3.wast                                                   mvp multi-memory mutable-global reference-types
@@ -365,7 +365,6 @@ part elem.wast                                                       function-re
 part exports0.wast                                                   multi-memory
 part global.wast                                                     function-references gc
 part i31.wast                                                        function-references gc
-part imports0.wast                                                   multi-memory
 part legacy/no_standard_eh.wast                                      legacy-exceptions
 part linking.wast                                                    function-references gc
 part linking0.wast                                                   multi-memory
