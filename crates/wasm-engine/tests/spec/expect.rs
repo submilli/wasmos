@@ -2,7 +2,7 @@
 //! message.
 
 use wasmos_wasm_engine::{Error, ExternRef, TrapCode, Val};
-use wast::core::{AbstractHeapType, HeapType, NanPattern, WastArgCore, WastRetCore};
+use wast::core::{AbstractHeapType, HeapType, NanPattern, V128Pattern, WastArgCore, WastRetCore};
 use wast::{WastArg, WastRet};
 
 /// The trap a message of the suite stands for.
@@ -48,6 +48,9 @@ pub fn arg(arg: &WastArg<'_>) -> Result<Val, String> {
         WastArg::Core(WastArgCore::I64(value)) => Ok(Val::I64(*value)),
         WastArg::Core(WastArgCore::F32(value)) => Ok(Val::F32(value.bits)),
         WastArg::Core(WastArgCore::F64(value)) => Ok(Val::F64(value.bits)),
+        WastArg::Core(WastArgCore::V128(value)) => {
+            Ok(Val::V128(u128::from_le_bytes(value.to_le_bytes())))
+        }
         WastArg::Core(WastArgCore::RefNull(HeapType::Abstract {
             ty: AbstractHeapType::Func,
             ..
@@ -77,6 +80,52 @@ fn nan64(bits: u64, pattern: &NanPattern<impl Sized>) -> bool {
     }
 }
 
+fn matches_v128(actual: u128, expected: &V128Pattern) -> bool {
+    let bytes = actual.to_le_bytes();
+    match expected {
+        V128Pattern::I8x16(lanes) => bytes
+            .iter()
+            .zip(lanes)
+            .all(|(actual, expected)| *actual == expected.cast_unsigned()),
+        V128Pattern::I16x8(lanes) => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(lanes)
+            .all(|(chunk, expected)| i16::from_le_bytes(*chunk) == *expected),
+        V128Pattern::I32x4(lanes) => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(lanes)
+            .all(|(chunk, expected)| i32::from_le_bytes(*chunk) == *expected),
+        V128Pattern::I64x2(lanes) => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(lanes)
+            .all(|(chunk, expected)| i64::from_le_bytes(*chunk) == *expected),
+        V128Pattern::F32x4(lanes) => {
+            bytes.as_chunks::<4>().0.iter().zip(lanes).all(|(chunk, pattern)| {
+                let bits = u32::from_le_bytes(*chunk);
+                match pattern {
+                    NanPattern::Value(expected) => bits == expected.bits,
+                    other => nan32(bits, other),
+                }
+            })
+        }
+        V128Pattern::F64x2(lanes) => {
+            bytes.as_chunks::<8>().0.iter().zip(lanes).all(|(chunk, pattern)| {
+                let bits = u64::from_le_bytes(*chunk);
+                match pattern {
+                    NanPattern::Value(expected) => bits == expected.bits,
+                    other => nan64(bits, other),
+                }
+            })
+        }
+    }
+}
+
 /// Whether a value is what the script expects. A NaN pattern says a class of NaN, and is
 /// matched against a float of either width: a script of the 1.0 suite does not say which
 /// (`retired.rs`).
@@ -90,6 +139,7 @@ fn matches(actual: &Val, expected: &WastRetCore<'_>) -> bool {
         (Val::F32(bits), WastRetCore::F64(pattern)) => nan32(*bits, pattern),
         (Val::F64(bits), WastRetCore::F32(pattern)) => nan64(*bits, pattern),
         (Val::F64(bits), WastRetCore::F64(pattern)) => nan64(*bits, pattern),
+        (Val::V128(actual), WastRetCore::V128(pattern)) => matches_v128(*actual, pattern),
         (Val::FuncRef(None), WastRetCore::RefNull(None))
         | (Val::ExternRef(None), WastRetCore::RefNull(None)) => true,
         (

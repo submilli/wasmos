@@ -80,7 +80,8 @@ fn available_imports() -> Vec<u8> {
 const SHARED: u8 = 0x02;
 
 /// WebAssembly 1.0 and the proposals the engine has (the small proposals, `memory64`, tail
-/// calls, the atomic instructions of threads), small enough to run thousands of.
+/// calls, the atomic instructions of threads, and fixed-width 128-bit SIMD), small enough
+/// to run thousands of.
 fn config() -> wasm_smith::Config {
     wasm_smith::Config {
         available_imports: Some(available_imports()),
@@ -97,7 +98,7 @@ fn config() -> wasm_smith::Config {
         saturating_float_to_int_enabled: true,
         shared_everything_threads_enabled: false,
         sign_extension_ops_enabled: true,
-        simd_enabled: false,
+        simd_enabled: true,
         tail_call_enabled: true,
         threads_enabled: true,
         wide_arithmetic_enabled: false,
@@ -232,9 +233,10 @@ fn value(u: &mut Unstructured<'_>, ty: ValType) -> Option<Value> {
         ValType::I64 => Value::I64(u.arbitrary().ok()?),
         ValType::F32 => Value::F32(u.arbitrary().ok()?),
         ValType::F64 => Value::F64(u.arbitrary().ok()?),
+        ValType::V128 => Value::V128(u.arbitrary().ok()?),
         ValType::Ref(r) if r.is_func_ref() => Value::FuncRef(false),
         ValType::Ref(r) if r.is_extern_ref() => Value::ExternRef(false),
-        ValType::V128 | ValType::Ref(_) => return None,
+        ValType::Ref(_) => return None,
     })
 }
 

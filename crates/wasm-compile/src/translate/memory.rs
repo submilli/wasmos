@@ -7,6 +7,7 @@
 use cranelift_codegen::ir::{types, InstBuilder, MemFlagsData, Type};
 use wasmparser::{MemArg, Operator};
 
+use super::simd;
 use super::Cx;
 use crate::error::CompileError;
 use crate::trap::TrapCode;
@@ -30,6 +31,12 @@ enum Opcode {
     Uload16,
     Sload32,
     Uload32,
+    Sload8x8,
+    Uload8x8,
+    Sload16x4,
+    Uload16x4,
+    Sload32x2,
+    Uload32x2,
     /// The whole value.
     Store,
     Istore8,
@@ -55,6 +62,12 @@ fn load(
         Opcode::Uload16 => ins.uload16(ty, guest(), address, 0),
         Opcode::Sload32 => ins.sload32(guest(), address, 0),
         Opcode::Uload32 => ins.uload32(guest(), address, 0),
+        Opcode::Sload8x8 => ins.sload8x8(guest(), address, 0),
+        Opcode::Uload8x8 => ins.uload8x8(guest(), address, 0),
+        Opcode::Sload16x4 => ins.sload16x4(guest(), address, 0),
+        Opcode::Uload16x4 => ins.uload16x4(guest(), address, 0),
+        Opcode::Sload32x2 => ins.sload32x2(guest(), address, 0),
+        Opcode::Uload32x2 => ins.uload32x2(guest(), address, 0),
         Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32 => {
             return Err(CompileError::Internal("a store where a load was translated"));
         }
@@ -82,9 +95,53 @@ fn store(
     Ok(())
 }
 
+fn load_splat(cx: &mut Cx<'_, '_>, memarg: &MemArg, ty: Type, size: u8) -> Result<(), CompileError> {
+    load(cx, memarg, Opcode::Load, ty.lane_type(), size)?;
+    let scalar = cx.s.pop1()?;
+    let splatted = cx.b.ins().splat(ty, scalar);
+    cx.s.push1(splatted);
+    Ok(())
+}
+
+fn load_zero(cx: &mut Cx<'_, '_>, memarg: &MemArg, ty: Type, size: u8) -> Result<(), CompileError> {
+    load(cx, memarg, Opcode::Load, ty.lane_type(), size)?;
+    let scalar = cx.s.pop1()?;
+    let vec = cx.b.ins().scalar_to_vector(ty, scalar);
+    cx.s.push1(vec);
+    Ok(())
+}
+
+fn load_lane(
+    cx: &mut Cx<'_, '_>,
+    memarg: &MemArg,
+    ty: Type,
+    size: u8,
+    lane: u8,
+) -> Result<(), CompileError> {
+    let vector = simd::pop1_as(cx, ty)?;
+    load(cx, memarg, Opcode::Load, ty.lane_type(), size)?;
+    let replacement = cx.s.pop1()?;
+    let updated = cx.b.ins().insertlane(vector, replacement, lane);
+    cx.s.push1(updated);
+    Ok(())
+}
+
+fn store_lane(
+    cx: &mut Cx<'_, '_>,
+    memarg: &MemArg,
+    ty: Type,
+    size: u8,
+    lane: u8,
+) -> Result<(), CompileError> {
+    let vector = simd::pop1_as(cx, ty)?;
+    let extracted = cx.b.ins().extractlane(vector, lane);
+    cx.s.push1(extracted);
+    store(cx, memarg, Opcode::Store, size)
+}
+
 /// One memory instruction. Returns `false`, having done nothing, if `op` is not one.
 pub(super) fn operator(cx: &mut Cx<'_, '_>, op: &Operator<'_>) -> Result<bool, CompileError> {
-    use types::{F32, F64, I32, I64};
+    use types::{F32, F64, I16X8, I32, I32X4, I64, I64X2, I8X16};
     match op {
         Operator::I32Load { memarg } => load(cx, memarg, Opcode::Load, I32, 4)?,
         Operator::I64Load { memarg } => load(cx, memarg, Opcode::Load, I64, 8)?,
@@ -100,12 +157,34 @@ pub(super) fn operator(cx: &mut Cx<'_, '_>, op: &Operator<'_>) -> Result<bool, C
         Operator::I64Load16U { memarg } => load(cx, memarg, Opcode::Uload16, I64, 2)?,
         Operator::I64Load32S { memarg } => load(cx, memarg, Opcode::Sload32, I64, 4)?,
         Operator::I64Load32U { memarg } => load(cx, memarg, Opcode::Uload32, I64, 4)?,
+        Operator::V128Load { memarg } => load(cx, memarg, Opcode::Load, I8X16, 16)?,
+        Operator::V128Load8x8S { memarg } => load(cx, memarg, Opcode::Sload8x8, I16X8, 8)?,
+        Operator::V128Load8x8U { memarg } => load(cx, memarg, Opcode::Uload8x8, I16X8, 8)?,
+        Operator::V128Load16x4S { memarg } => load(cx, memarg, Opcode::Sload16x4, I32X4, 8)?,
+        Operator::V128Load16x4U { memarg } => load(cx, memarg, Opcode::Uload16x4, I32X4, 8)?,
+        Operator::V128Load32x2S { memarg } => load(cx, memarg, Opcode::Sload32x2, I64X2, 8)?,
+        Operator::V128Load32x2U { memarg } => load(cx, memarg, Opcode::Uload32x2, I64X2, 8)?,
+        Operator::V128Load8Splat { memarg } => load_splat(cx, memarg, I8X16, 1)?,
+        Operator::V128Load16Splat { memarg } => load_splat(cx, memarg, I16X8, 2)?,
+        Operator::V128Load32Splat { memarg } => load_splat(cx, memarg, I32X4, 4)?,
+        Operator::V128Load64Splat { memarg } => load_splat(cx, memarg, I64X2, 8)?,
+        Operator::V128Load32Zero { memarg } => load_zero(cx, memarg, I32X4, 4)?,
+        Operator::V128Load64Zero { memarg } => load_zero(cx, memarg, I64X2, 8)?,
+        Operator::V128Load8Lane { memarg, lane } => load_lane(cx, memarg, I8X16, 1, *lane)?,
+        Operator::V128Load16Lane { memarg, lane } => load_lane(cx, memarg, I16X8, 2, *lane)?,
+        Operator::V128Load32Lane { memarg, lane } => load_lane(cx, memarg, I32X4, 4, *lane)?,
+        Operator::V128Load64Lane { memarg, lane } => load_lane(cx, memarg, I64X2, 8, *lane)?,
         Operator::I32Store { memarg } | Operator::F32Store { memarg } => {
             store(cx, memarg, Opcode::Store, 4)?;
         }
         Operator::I64Store { memarg } | Operator::F64Store { memarg } => {
             store(cx, memarg, Opcode::Store, 8)?;
         }
+        Operator::V128Store { memarg } => store(cx, memarg, Opcode::Store, 16)?,
+        Operator::V128Store8Lane { memarg, lane } => store_lane(cx, memarg, I8X16, 1, *lane)?,
+        Operator::V128Store16Lane { memarg, lane } => store_lane(cx, memarg, I16X8, 2, *lane)?,
+        Operator::V128Store32Lane { memarg, lane } => store_lane(cx, memarg, I32X4, 4, *lane)?,
+        Operator::V128Store64Lane { memarg, lane } => store_lane(cx, memarg, I64X2, 8, *lane)?,
         Operator::I32Store8 { memarg } | Operator::I64Store8 { memarg } => {
             store(cx, memarg, Opcode::Istore8, 1)?;
         }

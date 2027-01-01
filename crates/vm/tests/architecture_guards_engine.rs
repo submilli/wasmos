@@ -219,7 +219,7 @@ fn guest_memory_is_addressed_by_one_function() {
             // Every load and store takes the address that function gave, with no offset
             // of its own.
             let accesses = accesses(&src);
-            assert_eq!(accesses.len(), 11, "seven loads and four stores in {file}");
+            assert_eq!(accesses.len(), 17, "thirteen loads and four stores in {file}");
             for line in accesses {
                 assert!(line.ends_with("address, 0),"), "{file}: `{line}`");
             }

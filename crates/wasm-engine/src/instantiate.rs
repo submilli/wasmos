@@ -103,32 +103,35 @@ fn index(at: usize) -> Result<u32, Error> {
     u32::try_from(at).map_err(|_| LAYOUT)
 }
 
-/// Evaluates a constant expression to its raw 64-bit representation.
+/// Evaluates a constant expression to its raw 16-byte little-endian representation.
 fn eval_const(
     expr: &ConstExpr,
-    global_bits: &impl Fn(u32) -> Option<u64>,
+    global_cell: &impl Fn(u32) -> Option<[u64; 2]>,
     record_of: &impl Fn(u32) -> Option<usize>,
-) -> Result<u64, Error> {
+) -> Result<[u64; 2], Error> {
     let bad = || Error::Internal("a constant expression did not produce a value");
-    let mut stack: Vec<u64> = Vec::new();
+    let mut stack: Vec<[u64; 2]> = Vec::new();
     for op in &expr.ops {
         match *op {
-            ConstOp::I32Const(value) => stack.push(u64::from(value.cast_unsigned())),
-            ConstOp::I64Const(value) => stack.push(value.cast_unsigned()),
-            ConstOp::F32Const(bits) => stack.push(u64::from(bits)),
-            ConstOp::F64Const(bits) => stack.push(bits),
-            ConstOp::GlobalGet(global) => {
-                let bits = global_bits(global)
-                    .ok_or(Error::Internal("a constant that reads a global it cannot"))?;
-                stack.push(bits);
+            ConstOp::I32Const(value) => stack.push([u64::from(value.cast_unsigned()), 0]),
+            ConstOp::I64Const(value) => stack.push([value.cast_unsigned(), 0]),
+            ConstOp::F32Const(bits) => stack.push([u64::from(bits), 0]),
+            ConstOp::F64Const(bits) => stack.push([bits, 0]),
+            ConstOp::V128Const(bits) => {
+                stack.push([bits as u64, bits.wrapping_shr(64) as u64]);
             }
-            ConstOp::RefNull(_) => stack.push(0),
+            ConstOp::GlobalGet(global) => {
+                let cell = global_cell(global)
+                    .ok_or(Error::Internal("a constant that reads a global it cannot"))?;
+                stack.push(cell);
+            }
+            ConstOp::RefNull(_) => stack.push([0, 0]),
             ConstOp::RefFunc(func) => {
                 let record = record_of(func).ok_or(LAYOUT)?;
-                stack.push(u64::try_from(record).map_err(|_| LAYOUT)?);
+                stack.push([u64::try_from(record).map_err(|_| LAYOUT)?, 0]);
             }
             ConstOp::I32Add | ConstOp::I32Sub | ConstOp::I32Mul => {
-                let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) else {
+                let (Some([rhs, _]), Some([lhs, _])) = (stack.pop(), stack.pop()) else {
                     return Err(bad());
                 };
                 let (a, b) = ((lhs & 0xffff_ffff) as u32, (rhs & 0xffff_ffff) as u32);
@@ -137,10 +140,10 @@ fn eval_const(
                     ConstOp::I32Sub => a.wrapping_sub(b),
                     _ => a.wrapping_mul(b),
                 };
-                stack.push(u64::from(res));
+                stack.push([u64::from(res), 0]);
             }
             ConstOp::I64Add | ConstOp::I64Sub | ConstOp::I64Mul => {
-                let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) else {
+                let (Some([rhs, _]), Some([lhs, _])) = (stack.pop(), stack.pop()) else {
                     return Err(bad());
                 };
                 let res = match op {
@@ -148,7 +151,7 @@ fn eval_const(
                     ConstOp::I64Sub => lhs.wrapping_sub(rhs),
                     _ => lhs.wrapping_mul(rhs),
                 };
-                stack.push(res);
+                stack.push([res, 0]);
             }
         }
     }
@@ -166,12 +169,17 @@ fn record_in(context: &Context, layout: &InstanceLayout, imports: &Imports, func
     context.address_of(layout.func_ref(func)?)
 }
 
-fn global_in(context: &Context, layout: &InstanceLayout, imports: &Imports, global: u32) -> Option<u64> {
+fn global_in(
+    context: &Context,
+    layout: &InstanceLayout,
+    imports: &Imports,
+    global: u32,
+) -> Option<[u64; 2]> {
     if let Some((_, data)) = usize::try_from(global).ok().and_then(|i| imports.globals.get(i)) {
-        return data.get_bits();
+        return data.get_cell();
     }
     match layout.global(global)? {
-        GlobalPlace::Inline(offset) => context.get(offset),
+        GlobalPlace::Inline(offset) => context.get_pair(offset),
         GlobalPlace::Indirect(_) => None,
     }
 }
@@ -215,7 +223,7 @@ fn fill(
         put(context, after(record, func_ref::CONTEXT), context.address())?;
         context.set(after(record, func_ref::TYPE_ID).ok_or(LAYOUT)?, ty.id).ok_or(LAYOUT)?;
     }
-    let global_bits = |g| global_in(context, layout, imports, g);
+    let global_cell = |g| global_in(context, layout, imports, g);
     let record_of = |f| record_in(context, layout, imports, f);
     for (at, init) in
         (0..desc.globals.len()).zip(imported_then(&imports.globals, &desc.global_inits))
@@ -225,8 +233,8 @@ fn fill(
                 put(context, Some(offset), data.address().ok_or(LAYOUT)?)?;
             }
             (GlobalPlace::Inline(offset), Init::Defined(expr)) => {
-                let bits = eval_const(expr, &global_bits, &record_of)?;
-                context.set(offset, bits).ok_or(LAYOUT)?;
+                let cell = eval_const(expr, &global_cell, &record_of)?;
+                context.set_pair(offset, cell).ok_or(LAYOUT)?;
             }
             _ => return Err(LAYOUT),
         }
@@ -252,10 +260,10 @@ fn imported_then<'a>(
 fn eval_offset(
     expr: &ConstExpr,
     addr: AddrType,
-    global_bits: &impl Fn(u32) -> Option<u64>,
+    global_cell: &impl Fn(u32) -> Option<[u64; 2]>,
     record_of: &impl Fn(u32) -> Option<usize>,
 ) -> Result<u64, Error> {
-    let raw = eval_const(expr, global_bits, record_of)?;
+    let [raw, _] = eval_const(expr, global_cell, record_of)?;
     Ok(match addr {
         AddrType::I32 => raw & 0xffff_ffff,
         AddrType::I64 => raw,
@@ -313,7 +321,7 @@ pub(crate) fn instantiate(
                     .collect::<Result<Vec<u64>, Error>>()?,
                 ElementItems::Exprs(exprs) => exprs
                     .iter()
-                    .map(|expr| eval_const(expr, &global_bits, &record_of))
+                    .map(|expr| eval_const(expr, &global_bits, &record_of).map(|[bits, _]| bits))
                     .collect::<Result<Vec<u64>, Error>>()?,
             };
             elems.push(values.into_boxed_slice());

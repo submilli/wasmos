@@ -66,6 +66,8 @@ pub enum ConstOp {
     F32Const(u32),
     /// `f64.const`, as its bits.
     F64Const(u64),
+    /// `v128.const`, as its 128 little-endian bits.
+    V128Const(u128),
     /// `global.get` of an imported immutable global.
     GlobalGet(u32),
     /// `ref.null`.

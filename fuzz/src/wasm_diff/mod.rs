@@ -1,7 +1,8 @@
 //! The Wasm engine against upstream Wasmtime (`docs/wasm-engine.md` §9.2).
 //!
 //! Bytes become a module of what the engine has ([`generate`]: WebAssembly 1.0, the small
-//! proposals, `memory64`, tail calls and the atomic instructions), which is compiled,
+//! proposals, `memory64`, tail calls, the atomic instructions, and fixed-width 128-bit SIMD),
+//! which is compiled,
 //! instantiated and called in `wasmos-wasm-engine` ([`ours`]) and in Wasmtime as it is
 //! published ([`upstream`]). The two have to agree on everything an embedder can see:
 //! whether the module compiles and instantiates, what each call returns bit for bit or which
@@ -27,6 +28,7 @@ pub(crate) enum Value {
     I64(i64),
     F32(u32),
     F64(u64),
+    V128(u128),
     FuncRef(bool),
     ExternRef(bool),
 }

@@ -9,7 +9,7 @@ description = "The compile half of the WasmOS Wasm engine: module model, validat
 cranelift-codegen = { version = "=0.136.6", default-features = false, features = ["std", "host-arch"] }
 cranelift-frontend = "=0.136.6"
 cranelift-native = "=0.136.6"
-wasmparser = { version = "0.258.3", default-features = false, features = ["std", "validate", "features"] }
+wasmparser = { version = "0.258.3", default-features = false, features = ["std", "validate", "features", "simd"] }
 
 [dev-dependencies]
 wat = "1.258.3"

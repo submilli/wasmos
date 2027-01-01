@@ -43,6 +43,8 @@ pub enum ValType {
     F32,
     /// A 64-bit float.
     F64,
+    /// A 128-bit vector.
+    V128,
     /// A reference to a function, or null.
     FuncRef,
     /// An opaque host reference, or null.
@@ -56,6 +58,7 @@ impl fmt::Display for ValType {
             ValType::I64 => "i64",
             ValType::F32 => "f32",
             ValType::F64 => "f64",
+            ValType::V128 => "v128",
             ValType::FuncRef => "funcref",
             ValType::ExternRef => "externref",
         })

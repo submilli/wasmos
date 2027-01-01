@@ -38,7 +38,7 @@ feature reference-types          has
 feature memory64                 has
 feature tail-call                has
 feature threads                  has
-feature simd                     waits SUB-2935
+feature simd                     has
 feature exceptions               waits SUB-2936
 
 # Memories declared shared, and `wait` and `notify` that block.

@@ -34,7 +34,8 @@ pub const FEATURES: WasmFeatures = WasmFeatures::MVP
     .union(WasmFeatures::REFERENCE_TYPES)
     .union(WasmFeatures::MEMORY64)
     .union(WasmFeatures::TAIL_CALL)
-    .union(WasmFeatures::THREADS);
+    .union(WasmFeatures::THREADS)
+    .union(WasmFeatures::SIMD);
 
 /// A function body that has not been validated yet.
 pub(crate) struct Body<'a> {
@@ -78,7 +79,7 @@ fn val_type(ty: wasmparser::ValType) -> Result<ValType, CompileError> {
         wasmparser::ValType::I64 => Ok(ValType::I64),
         wasmparser::ValType::F32 => Ok(ValType::F32),
         wasmparser::ValType::F64 => Ok(ValType::F64),
-        wasmparser::ValType::V128 => Err(unsupported("the type v128")),
+        wasmparser::ValType::V128 => Ok(ValType::V128),
         wasmparser::ValType::Ref(r) => Ok(ref_type(r)?.val_type()),
     }
 }
@@ -133,6 +134,9 @@ fn const_expr(expr: &wasmparser::ConstExpr<'_>) -> Result<ConstExpr, CompileErro
             wasmparser::Operator::I64Const { value } => ConstOp::I64Const(value),
             wasmparser::Operator::F32Const { value } => ConstOp::F32Const(value.bits()),
             wasmparser::Operator::F64Const { value } => ConstOp::F64Const(value.bits()),
+            wasmparser::Operator::V128Const { value } => {
+                ConstOp::V128Const(u128::from_le_bytes(*value.bytes()))
+            }
             wasmparser::Operator::GlobalGet { global_index } => ConstOp::GlobalGet(global_index),
             wasmparser::Operator::RefNull { hty } => ConstOp::RefNull(heap_type(hty)?),
             wasmparser::Operator::RefFunc { function_index } => ConstOp::RefFunc(function_index),

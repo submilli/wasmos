@@ -43,6 +43,8 @@ pub enum Val {
     F32(u32),
     /// The bits of an `f64`.
     F64(u64),
+    /// A 128-bit vector, as its little-endian bits.
+    V128(u128),
     /// A function reference, or null.
     FuncRef(Option<Func>),
     /// An opaque host reference, or null.
@@ -57,6 +59,7 @@ impl Val {
             Self::I64(_) => ValType::I64,
             Self::F32(_) => ValType::F32,
             Self::F64(_) => ValType::F64,
+            Self::V128(_) => ValType::V128,
             Self::FuncRef(_) => ValType::FuncRef,
             Self::ExternRef(_) => ValType::ExternRef,
         }
@@ -69,6 +72,7 @@ impl Val {
             ValType::I64 => Self::I64(0),
             ValType::F32 => Self::F32(0),
             ValType::F64 => Self::F64(0),
+            ValType::V128 => Self::V128(0),
             ValType::FuncRef => Self::FuncRef(None),
             ValType::ExternRef => Self::ExternRef(None),
         }
@@ -87,6 +91,7 @@ impl Val {
             ValType::I64 => Self::I64(bits.cast_signed()),
             ValType::F32 => Self::F32(low),
             ValType::F64 => Self::F64(bits),
+            ValType::V128 => return Err(Error::Internal("a v128 in a 64-bit slot")),
             ValType::ExternRef => Self::ExternRef(ExternRef::new(bits)),
             ValType::FuncRef => {
                 if bits == 0 {
@@ -107,6 +112,7 @@ impl Val {
             Self::I64(value) => value.cast_unsigned(),
             Self::F32(bits) => u64::from(bits),
             Self::F64(bits) => bits,
+            Self::V128(_) => return Err(Error::Internal("a v128 in a 64-bit slot")),
             Self::ExternRef(value) => value.map_or(0, ExternRef::raw),
             Self::FuncRef(None) => 0,
             Self::FuncRef(Some(func)) => {
@@ -115,6 +121,22 @@ impl Val {
                     .map_err(|_| Error::Internal("a function record outside 64 bits"))?
             }
         })
+    }
+
+    /// Decodes a value of type `ty` from a 16-byte little-endian cell.
+    pub(crate) fn from_cell_in(store: &Store, ty: ValType, [lo, hi]: [u64; 2]) -> Result<Self, Error> {
+        if ty == ValType::V128 {
+            return Ok(Self::V128(u128::from(lo) | u128::from(hi).wrapping_shl(64)));
+        }
+        Self::from_bits_in(store, ty, lo)
+    }
+
+    /// Encodes a value into a 16-byte little-endian cell.
+    pub(crate) fn to_cell_in(self, store: &Store) -> Result<[u64; 2], Error> {
+        if let Self::V128(bits) = self {
+            return Ok([bits as u64, bits.wrapping_shr(64) as u64]);
+        }
+        Ok([self.to_bits_in(store)?, 0])
     }
 
     /// An `f32`.
@@ -140,8 +162,14 @@ impl From<i64> for Val {
     }
 }
 
-/// One value in an array passed between the host and compiled code: 16 bytes, aligned, of
-/// which a value of today's types uses the first 4 or 8 (`layout::VALUE_SLOT`).
+impl From<u128> for Val {
+    fn from(value: u128) -> Self {
+        Self::V128(value)
+    }
+}
+
+/// One value in an array passed between the host and compiled code: 16 bytes, aligned
+/// (`layout::VALUE_SLOT`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Slot(pub(crate) [u64; 2]);
@@ -150,13 +178,12 @@ const _: () = assert!(size_of::<Slot>() == wasmos_wasm_compile::layout::VALUE_SL
 
 impl Slot {
     pub(crate) fn of_in(store: &Store, value: &Val) -> Result<Self, Error> {
-        Ok(Self([value.to_bits_in(store)?, 0]))
+        Ok(Self(value.to_cell_in(store)?))
     }
 
     /// Reads a value compiled code stored. It wrote as many bytes as the type has, so the
-    /// rest of the word is whatever was there.
+    /// rest of the slot is whatever was there.
     pub(crate) fn get_in(&self, store: &Store, ty: ValType) -> Result<Val, Error> {
-        let [bits, _] = self.0;
-        Val::from_bits_in(store, ty, bits)
+        Val::from_cell_in(store, ty, self.0)
     }
 }

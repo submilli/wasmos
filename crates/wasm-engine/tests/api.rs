@@ -52,9 +52,11 @@ fn a_module_says_what_it_imports_and_exports() {
 fn a_module_that_is_not_one_is_refused() {
     let engine = engine();
     assert!(matches!(Module::new(&engine, b"\0asm\x02\0\0\0"), Err(Error::Compile(_))));
-    // Valid in a proposal not yet enabled in this engine.
-    let simd = wat::parse_str("(module (func (result v128) (v128.const i64x2 0 0)))");
-    assert!(matches!(Module::new(&engine, &simd.unwrap()), Err(Error::Compile(_))));
+    // Valid in a proposal not enabled in this engine.
+    let relaxed = wat::parse_str(
+        "(module (func (param v128 v128) (result v128) (i8x16.relaxed_swizzle (local.get 0) (local.get 1))))",
+    );
+    assert!(matches!(Module::new(&engine, &relaxed.unwrap()), Err(Error::Compile(_))));
     let shared = wat::parse_str("(module (memory 1 1 shared))");
     assert!(matches!(Module::new(&engine, &shared.unwrap()), Err(Error::Compile(_))));
 }

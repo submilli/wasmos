@@ -19,6 +19,7 @@ use super::{
 };
 use crate::error::CompileError;
 use crate::layout::{func_ref, VALUE_SLOT};
+use crate::translate::simd::canonicalize_v128;
 use crate::trap::TrapCode;
 use crate::types::FuncType;
 
@@ -40,12 +41,18 @@ impl FuncEnv<'_> {
         Ok(sig)
     }
 
-    fn call_args(&self, context: Value, args: &[Value], ret_ptr: Option<Value>) -> Vec<Value> {
+    fn call_args(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        context: Value,
+        args: &[Value],
+        ret_ptr: Option<Value>,
+    ) -> Vec<Value> {
         let extra = 2usize.saturating_add(usize::from(ret_ptr.is_some()));
         let mut all = Vec::with_capacity(args.len().saturating_add(extra));
         all.push(context);
         all.push(self.thread);
-        all.extend_from_slice(args);
+        all.extend(args.iter().map(|arg| canonicalize_v128(b, *arg)));
         if let Some(ret_ptr) = ret_ptr {
             all.push(ret_ptr);
         }
@@ -140,9 +147,13 @@ impl FuncEnv<'_> {
             None
         };
         let inst = match *callee {
-            Callee::Own(func) => b.ins().call(func, &self.call_args(self.vmctx, args, ret_ptr)),
+            Callee::Own(func) => {
+                let all = self.call_args(b, self.vmctx, args, ret_ptr);
+                b.ins().call(func, &all)
+            }
             Callee::Other { sig, code, context } => {
-                b.ins().call_indirect(sig, code, &self.call_args(context, args, ret_ptr))
+                let all = self.call_args(b, context, args, ret_ptr);
+                b.ins().call_indirect(sig, code, &all)
             }
         };
         let Some(ret_ptr) = ret_ptr else {
@@ -174,10 +185,12 @@ impl FuncEnv<'_> {
         };
         match *callee {
             Callee::Own(func) => {
-                b.ins().return_call(func, &self.call_args(self.vmctx, args, ret_ptr));
+                let all = self.call_args(b, self.vmctx, args, ret_ptr);
+                b.ins().return_call(func, &all);
             }
             Callee::Other { sig, code, context } => {
-                b.ins().return_call_indirect(sig, code, &self.call_args(context, args, ret_ptr));
+                let all = self.call_args(b, context, args, ret_ptr);
+                b.ins().return_call_indirect(sig, code, &all);
             }
         }
         Ok(())

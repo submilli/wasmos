@@ -23,6 +23,7 @@ fn value(val: Val) -> Value {
         Val::I64(v) => Value::I64(v),
         Val::F32(bits) => Value::F32(bits),
         Val::F64(bits) => Value::F64(bits),
+        Val::V128(bits) => Value::V128(bits),
         Val::FuncRef(opt) => Value::FuncRef(opt.is_some()),
         Val::ExternRef(opt) => Value::ExternRef(opt.is_some()),
     }
@@ -34,6 +35,7 @@ fn val(value: Value) -> Val {
         Value::I64(v) => Val::I64(v),
         Value::F32(bits) => Val::F32(bits),
         Value::F64(bits) => Val::F64(bits),
+        Value::V128(bits) => Val::V128(bits),
         Value::FuncRef(_) => Val::FuncRef(None),
         Value::ExternRef(_) => Val::ExternRef(None),
     }

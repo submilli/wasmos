@@ -39,6 +39,39 @@ fn setting(err: settings::SetError) -> CompileError {
     CompileError::UnsupportedHost(err.to_string())
 }
 
+fn isa_flag(isa: &dyn cranelift_codegen::isa::TargetIsa, name: &str) -> bool {
+    isa.isa_flags().into_iter().find(|flag| flag.name == name).and_then(|flag| flag.as_bool())
+        == Some(true)
+}
+
+/// Checks that the host ISA supports everything compiled code needs.
+///
+/// On x86-64, 128-bit SIMD requires SSE4.1 (and SSE3/SSSE3 which it builds on) so that
+/// every Cranelift vector instruction (`shuffle`, `swizzle`, `popcnt`, `sqmul_round_sat`,
+/// vector rounding and saturating float-to-int conversions) lowers natively without host
+/// builtins. On arm64, AdvSIMD (NEON) is part of the baseline architecture.
+fn check_host_isa(
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+    baseline: bool,
+) -> Result<(), CompileError> {
+    if isa.pointer_bytes() != 8 {
+        return Err(CompileError::UnsupportedHost("not a 64-bit host".to_string()));
+    }
+    if !baseline && isa.name() == "x86_64" {
+        let missing: Vec<&str> = ["has_sse3", "has_ssse3", "has_sse41"]
+            .into_iter()
+            .filter(|name| !isa_flag(isa, name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(CompileError::UnsupportedHost(format!(
+                "x86-64 host lacks SSE4.1 required for 128-bit SIMD (missing {})",
+                missing.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Compiler {
     /// A compiler for this host.
     pub fn for_host(options: &Options) -> Result<Self, CompileError> {
@@ -60,9 +93,7 @@ impl Compiler {
         let isa = builder
             .finish(settings::Flags::new(flags))
             .map_err(|err| CompileError::UnsupportedHost(err.to_string()))?;
-        if isa.pointer_bytes() != 8 {
-            return Err(CompileError::UnsupportedHost("not a 64-bit host".to_string()));
-        }
+        check_host_isa(&*isa, options.baseline)?;
         Ok(Self { isa, memory: options.memory })
     }
 
@@ -144,6 +175,8 @@ impl Compiler {
             ptr: self.isa.pointer_type(),
             host_call_conv: self.isa.default_call_conv(),
             frontend: self.isa.frontend_config(),
+            has_round: self.isa.has_round(),
+            has_pshufb: self.isa.name() != "x86_64" || self.isa.has_x86_pshufb_lowering(),
         };
         let imported = desc.imported_funcs;
         let compiled = self.compile_bodies(&module, bodies)?;
@@ -272,5 +305,25 @@ impl Worker {
         self.allocations = validator.into_allocations();
         translated?;
         compiler.emit(&mut self.ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_isa_check_refuses_x86_64_without_sse41() {
+        let mut flags = settings::builder();
+        let _ = flags.set("opt_level", "speed");
+        let builder = cranelift_native::builder_with_options(false);
+        let Ok(builder) = builder else { return };
+        let Ok(baseline_isa) = builder.finish(settings::Flags::new(flags)) else { return };
+        let checked = check_host_isa(&*baseline_isa, false);
+        if baseline_isa.name() == "x86_64" {
+            assert!(matches!(checked, Err(CompileError::UnsupportedHost(_))));
+        } else {
+            assert!(checked.is_ok());
+        }
     }
 }

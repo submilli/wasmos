@@ -25,6 +25,8 @@ fn engine() -> Result<&'static Engine, String> {
             config.wasm_memory64(true);
             config.wasm_tail_call(true);
             config.wasm_threads(true);
+            config.wasm_simd(true);
+            config.wasm_relaxed_simd(false);
             Engine::new(&config).map_err(|err| err.to_string())
         })
         .as_ref()
@@ -37,6 +39,7 @@ fn value(val: &Val) -> Result<Value, String> {
         Val::I64(v) => Value::I64(*v),
         Val::F32(bits) => Value::F32(*bits),
         Val::F64(bits) => Value::F64(*bits),
+        Val::V128(bits) => Value::V128(bits.as_u128()),
         Val::FuncRef(opt) => Value::FuncRef(opt.is_some()),
         Val::ExternRef(opt) => Value::ExternRef(opt.is_some()),
         other => return Err(format!("a value the engine does not support: {other:?}")),
@@ -49,6 +52,7 @@ fn val(value: Value) -> Val {
         Value::I64(v) => Val::I64(v),
         Value::F32(bits) => Val::F32(bits),
         Value::F64(bits) => Val::F64(bits),
+        Value::V128(bits) => Val::V128(wasmtime::V128::from(bits)),
         Value::FuncRef(_) => Val::FuncRef(None),
         Value::ExternRef(_) => Val::ExternRef(None),
     }

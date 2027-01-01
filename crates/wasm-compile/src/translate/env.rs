@@ -18,6 +18,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::FunctionBuilder;
 
+use super::simd::canonicalize_v128;
 use crate::error::CompileError;
 use crate::layout::{builtin, instance, GlobalPlace, InstanceLayout, MemoryPlan, VALUE_SLOT};
 use crate::module::ModuleDesc;
@@ -35,6 +36,7 @@ pub(crate) fn value_type(ty: ValType) -> ir::Type {
         ValType::I64 | ValType::FuncRef | ValType::ExternRef => types::I64,
         ValType::F32 => types::F32,
         ValType::F64 => types::F64,
+        ValType::V128 => types::I8X16,
     }
 }
 
@@ -105,6 +107,12 @@ pub(crate) struct FuncEnv<'m> {
     pub(crate) thread: Value,
     /// The caller's return-area pointer when this function has more than one result.
     pub(crate) ret_ptr: Option<Value>,
+    /// Whether the target ISA lowers vector rounding and `fcvt_to_uint_sat(I64X2, F64X2)`
+    /// natively (all arm64, and x86-64 with SSE4.1).
+    pub(crate) has_round: bool,
+    /// Whether the target ISA lowers `swizzle`, `shuffle`, `popcnt(I8X16)` and
+    /// `sqmul_round_sat` natively (all arm64, and x86-64 with SSSE3).
+    pub(crate) has_pshufb: bool,
     sigs: HashMap<u32, SigRef>,
     funcs: HashMap<u32, FuncRef>,
     builtin_sigs: HashMap<u32, SigRef>,
@@ -121,6 +129,8 @@ impl<'m> FuncEnv<'m> {
         vmctx: Value,
         thread: Value,
         ret_ptr: Option<Value>,
+        has_round: bool,
+        has_pshufb: bool,
     ) -> Self {
         Self {
             desc,
@@ -131,6 +141,8 @@ impl<'m> FuncEnv<'m> {
             vmctx,
             thread,
             ret_ptr,
+            has_round,
+            has_pshufb,
             sigs: HashMap::new(),
             funcs: HashMap::new(),
             builtin_sigs: HashMap::new(),
@@ -144,13 +156,14 @@ impl<'m> FuncEnv<'m> {
         b: &mut FunctionBuilder<'_>,
         values: &[Value],
     ) -> Result<(), CompileError> {
+        let values: Vec<Value> = values.iter().map(|v| canonicalize_v128(b, *v)).collect();
         if let Some(ret_ptr) = self.ret_ptr {
             for (index, value) in values.iter().enumerate() {
                 b.ins().store(slot_mem(), *value, ret_ptr, slot_offset(index)?);
             }
             b.ins().return_(&[]);
         } else {
-            b.ins().return_(values);
+            b.ins().return_(&values);
         }
         Ok(())
     }
@@ -176,6 +189,7 @@ impl<'m> FuncEnv<'m> {
                     wasmparser::ValType::I64 => ValType::I64,
                     wasmparser::ValType::F32 => ValType::F32,
                     wasmparser::ValType::F64 => ValType::F64,
+                    wasmparser::ValType::V128 => ValType::V128,
                     wasmparser::ValType::Ref(r) if r == wasmparser::RefType::FUNCREF => {
                         ValType::FuncRef
                     }

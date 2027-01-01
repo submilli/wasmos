@@ -43,15 +43,32 @@ impl Context {
         pair.0.get((offset / 8) % 2)
     }
 
+    fn pair(&self, offset: i32) -> Option<&Pair> {
+        let offset = usize::try_from(offset).ok()?;
+        if offset % 16 != 0 {
+            return None;
+        }
+        self.pairs.get(offset / 16)
+    }
+
     /// Writes the word at `offset`, a multiple of 8 inside the context.
     pub(crate) fn set(&self, offset: i32, value: u64) -> Option<()> {
         self.word(offset)?.store(value, Ordering::Release);
         Some(())
     }
 
-    /// Reads the word at `offset`.
-    pub(crate) fn get(&self, offset: i32) -> Option<u64> {
-        Some(self.word(offset)?.load(Ordering::Acquire))
+    /// Writes a 16-byte cell at `offset`, a multiple of 16 inside the context.
+    pub(crate) fn set_pair(&self, offset: i32, [lo, hi]: [u64; 2]) -> Option<()> {
+        let [w0, w1] = &self.pair(offset)?.0;
+        w0.store(lo, Ordering::Release);
+        w1.store(hi, Ordering::Release);
+        Some(())
+    }
+
+    /// Reads a 16-byte cell at `offset`, a multiple of 16 inside the context.
+    pub(crate) fn get_pair(&self, offset: i32) -> Option<[u64; 2]> {
+        let [w0, w1] = &self.pair(offset)?.0;
+        Some([w0.load(Ordering::Acquire), w1.load(Ordering::Acquire)])
     }
 
     /// The address of the word at `offset`.

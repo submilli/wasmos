@@ -254,11 +254,34 @@ fn the_small_proposals_compile() {
 }
 
 #[test]
+fn simd_compiles_and_v128_trampolines_build() {
+    let module = wasm(
+        r#"(module
+          (memory 1)
+          (global (export "v") (mut v128) (v128.const i32x4 1 2 3 4))
+          (func (export "work") (param v128 v128) (result v128)
+            (local v128)
+            (local.set 2 (i32x4.add (local.get 0) (local.get 1)))
+            (v128.store (i32.const 0) (local.get 2))
+            (i8x16.swizzle
+              (v128.load (i32.const 0))
+              (i8x16.shuffle 0 1 2 3 4 5 6 7 16 17 18 19 20 21 22 23
+                (global.get 0) (local.get 2)))))"#,
+    );
+    compiler().compile(&module).unwrap();
+    let ty = FuncType::new([ValType::V128, ValType::I32], [ValType::V128, ValType::V128]);
+    compiler().trampolines(&ty).unwrap();
+}
+
+#[test]
 fn a_module_of_a_later_proposal_is_refused() {
     let later = [
         ("a second memory", "(module (memory 1) (memory 1))"),
         ("a shared memory", "(module (memory 1 1 shared))"),
-        ("SIMD", "(module (func (result v128) (v128.const i64x2 0 0)))"),
+        (
+            "relaxed SIMD",
+            "(module (func (param v128 v128) (result v128) (i8x16.relaxed_swizzle (local.get 0) (local.get 1))))",
+        ),
         ("a memory of other pages", "(module (memory 1 (pagesize 1)))"),
         ("typed function reference", "(module (type $t (func)) (func (param (ref null $t))))"),
         ("exceptions", "(module (tag (param i32)))"),

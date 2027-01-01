@@ -12,6 +12,7 @@ mod control;
 mod env;
 mod memory;
 mod numeric;
+mod simd;
 mod stack;
 
 use cranelift_codegen::ir::{self, InstBuilder, Value};
@@ -36,6 +37,8 @@ pub(crate) struct ModuleEnv<'m> {
     pub(crate) ptr: ir::Type,
     pub(crate) host_call_conv: CallConv,
     pub(crate) frontend: cranelift_codegen::isa::TargetFrontendConfig,
+    pub(crate) has_round: bool,
+    pub(crate) has_pshufb: bool,
 }
 
 /// State kept between functions so that its allocations are reused.
@@ -70,7 +73,8 @@ impl Cx<'_, '_> {
             return Err(CompileError::Internal("a jump with the wrong number of values"));
         }
         for (var, value) in vars.iter().zip(values) {
-            self.b.def_var(*var, *value);
+            let value = simd::canonicalize_v128(&mut self.b, *value);
+            self.b.def_var(*var, value);
         }
         Ok(())
     }
@@ -126,10 +130,12 @@ impl Cx<'_, '_> {
             }
             Operator::LocalSet { local_index } => {
                 let value = self.s.pop1()?;
+                let value = simd::canonicalize_v128(&mut self.b, value);
                 self.b.def_var(self.local(*local_index)?, value);
             }
             Operator::LocalTee { local_index } => {
                 let value = self.s.peek1()?;
+                let value = simd::canonicalize_v128(&mut self.b, value);
                 self.b.def_var(self.local(*local_index)?, value);
             }
             Operator::GlobalGet { global_index } => {
@@ -138,6 +144,7 @@ impl Cx<'_, '_> {
             }
             Operator::GlobalSet { global_index } => {
                 let value = self.s.pop1()?;
+                let value = simd::canonicalize_v128(&mut self.b, value);
                 self.env.global_set(&mut self.b, *global_index, value)?;
             }
             Operator::Drop => {
@@ -146,6 +153,8 @@ impl Cx<'_, '_> {
             Operator::Nop => {}
             Operator::Select | Operator::TypedSelect { .. } => {
                 let (first, second, cond) = self.s.pop3()?;
+                let first = simd::canonicalize_v128(&mut self.b, first);
+                let second = simd::canonicalize_v128(&mut self.b, second);
                 let value = self.b.ins().select(cond, first, second);
                 self.s.push1(value);
             }
@@ -250,7 +259,10 @@ impl Cx<'_, '_> {
             | Operator::BrTable { .. }
             | Operator::Return => control::operator(self, op)?,
             _ => {
-                if !memory::operator(self, op)? && !atomics::operator(self, op)? {
+                if !memory::operator(self, op)?
+                    && !atomics::operator(self, op)?
+                    && !simd::operator(self, op)?
+                {
                     numeric::operator(self, op)?;
                 }
             }
@@ -324,8 +336,8 @@ impl Translator {
                 wasmparser::ValType::I64 => (ir::types::I64, b.ins().iconst(ir::types::I64, 0)),
                 wasmparser::ValType::F32 => (ir::types::F32, b.ins().f32const(ir::immediates::Ieee32::with_bits(0))),
                 wasmparser::ValType::F64 => (ir::types::F64, b.ins().f64const(ir::immediates::Ieee64::with_bits(0))),
+                wasmparser::ValType::V128 => (ir::types::I8X16, simd::zero_vec(&mut b, ir::types::I8X16)),
                 wasmparser::ValType::Ref(_) => (module.ptr, b.ins().iconst(module.ptr, 0)),
-                _ => return Err(CompileError::Internal("a local of an unsupported type")),
             };
             for _ in 0..count {
                 let var = b.declare_var(ty);
@@ -343,6 +355,8 @@ impl Translator {
             vmctx,
             thread,
             ret_ptr,
+            module.has_round,
+            module.has_pshufb,
         );
         let mut cx = Cx { b, s: &mut self.stacks, env, locals };
         cx.env.safepoint(&mut cx.b);

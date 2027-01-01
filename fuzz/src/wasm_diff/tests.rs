@@ -29,9 +29,10 @@ fn input(seed: u64, len: usize) -> Vec<u8> {
 
 /// What a generated module has of the proposals: a memory indexed by `i64`, a tail call, an
 /// atomic instruction, a bulk-memory or table instruction, a sign-extension or saturating
-/// conversion, a multi-value type, a reference instruction. `None` if a memory is shared.
-fn proposals(wasm: &[u8]) -> Option<[bool; 7]> {
-    let mut has = [false; 7];
+/// conversion, a multi-value type, a reference instruction, a 128-bit SIMD instruction.
+/// `None` if a memory is shared.
+fn proposals(wasm: &[u8]) -> Option<[bool; 8]> {
+    let mut has = [false; 8];
     for payload in Parser::new(0).parse_all(wasm) {
         match payload.ok()? {
             Payload::TypeSection(reader) => {
@@ -83,6 +84,13 @@ fn proposals(wasm: &[u8]) -> Option<[bool; 7]> {
                         || name.starts_with("TableSet")
                         || name.starts_with("TableGrow")
                         || name.starts_with("TableSize");
+                    has[7] |= name.starts_with("V128")
+                        || name.starts_with("I8x16")
+                        || name.starts_with("I16x8")
+                        || name.starts_with("I32x4")
+                        || name.starts_with("I64x2")
+                        || name.starts_with("F32x4")
+                        || name.starts_with("F64x2");
                 }
             }
             _ => {}
@@ -103,9 +111,10 @@ fn a_generated_module_is_of_what_the_engine_has_and_exports_what_is_compared() {
         | WasmFeatures::REFERENCE_TYPES
         | WasmFeatures::MEMORY64
         | WasmFeatures::TAIL_CALL
-        | WasmFeatures::THREADS;
+        | WasmFeatures::THREADS
+        | WasmFeatures::SIMD;
     let mut made = 0usize;
-    let mut with = [0usize; 7];
+    let mut with = [0usize; 8];
     for seed in 0..200 {
         let Some(plan) = plan(&input(seed, 2048)) else { continue };
         let valid = Validator::new_with_features(features).validate_all(&plan.wasm);
@@ -121,7 +130,7 @@ fn a_generated_module_is_of_what_the_engine_has_and_exports_what_is_compared() {
     }
     assert!(made >= 150, "only {made} of 200 inputs made a module");
     println!(
-        "of {made} modules: {with:?} (memory64, tail-call, atomics, bulk, ext/sat, multi-value, refs)"
+        "of {made} modules: {with:?} (memory64, tail-call, atomics, bulk, ext/sat, multi-value, refs, simd)"
     );
     assert!(with.iter().all(|count| *count >= 10), "{with:?}");
 }
@@ -343,6 +352,10 @@ fn a_difference_is_seen() {
         (trace(vec![returned(1)], b"ab"), trace(vec![returned(1)], b"abc")),
         (trace(vec![returned(1)], b"ab"), trace(vec![returned(1), returned(1)], b"ab")),
         (trace(vec![returned(1)], b"ab"), diff_table),
+        (
+            trace(vec![Outcome::Returned(vec![Value::V128(1)])], b"ab"),
+            trace(vec![Outcome::Returned(vec![Value::V128(1 << 127)])], b"ab"),
+        ),
     ];
     for (ours, upstream) in &pairs {
         assert!(compare(ours, upstream).is_err(), "{ours:?} and {upstream:?} compare equal");

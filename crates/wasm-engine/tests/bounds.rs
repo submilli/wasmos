@@ -25,6 +25,13 @@ use wasmos_wasm_engine::{
 enum Kind {
     Load,
     Store,
+    SimdLoad,
+    SimdStore,
+    SimdLoadExtend,
+    SimdLoadSplat,
+    SimdLoadZero,
+    SimdLoadLane,
+    SimdStoreLane,
     AtomicLoad,
     AtomicStore,
     AtomicRmw,
@@ -53,6 +60,17 @@ impl Access {
         match self.kind {
             Kind::Load => format!("(drop (i64.{}{unsigned} {at}))", narrow("load")),
             Kind::Store => format!("(i64.{} {at} (i64.const -1))", narrow("store")),
+            Kind::SimdLoad => format!("(drop (v128.load {at}))"),
+            Kind::SimdStore => format!("(v128.store {at} (v128.const i64x2 -1 -1))"),
+            Kind::SimdLoadExtend => format!("(drop (v128.load8x8_u {at}))"),
+            Kind::SimdLoadSplat => format!("(drop (v128.load{bits}_splat {at}))"),
+            Kind::SimdLoadZero => format!("(drop (v128.load{bits}_zero {at}))"),
+            Kind::SimdLoadLane => {
+                format!("(drop (v128.load{bits}_lane offset={offset} 0 (local.get 0) (v128.const i64x2 0 0)))")
+            }
+            Kind::SimdStoreLane => {
+                format!("(v128.store{bits}_lane offset={offset} 0 (local.get 0) (v128.const i64x2 -1 -1))")
+            }
             Kind::AtomicLoad => format!("(drop (i64.atomic.{}{unsigned} {at}))", narrow("load")),
             Kind::AtomicStore => format!("(i64.atomic.{} {at} (i64.const -1))", narrow("store")),
             Kind::AtomicRmw => {
@@ -71,7 +89,19 @@ impl Access {
     }
 
     fn is_atomic(&self) -> bool {
-        !matches!(self.kind, Kind::Load | Kind::Store)
+        matches!(
+            self.kind,
+            Kind::AtomicLoad
+                | Kind::AtomicStore
+                | Kind::AtomicRmw
+                | Kind::AtomicCmpxchg
+                | Kind::Notify
+                | Kind::Wait
+        )
+    }
+
+    fn writes_ones(&self) -> bool {
+        matches!(self.kind, Kind::Store | Kind::SimdStore | Kind::SimdStoreLane | Kind::AtomicStore)
     }
 
     /// What the specification says of the access at `index` in a memory of `length` bytes:
@@ -88,10 +118,10 @@ impl Access {
     }
 }
 
-/// Values within a word of `edge`, on both sides, that 64 bits hold: aligned for every
+/// Values within a vector of `edge`, on both sides, that 64 bits hold: aligned for every
 /// size of access and for none.
 fn around(edge: u128) -> impl Iterator<Item = u64> {
-    [-8i128, -4, -2, -1, 0, 1, 2, 4, 8]
+    [-16i128, -8, -4, -2, -1, 0, 1, 2, 4, 8, 16]
         .into_iter()
         .filter_map(move |step| u64::try_from(edge.cast_signed() + step).ok())
 }
@@ -143,6 +173,13 @@ impl Fixture {
                     accesses.push(Access { kind, size, offset });
                 }
             }
+            accesses.push(Access { kind: Kind::SimdLoad, size: 16, offset });
+            accesses.push(Access { kind: Kind::SimdStore, size: 16, offset });
+            accesses.push(Access { kind: Kind::SimdLoadExtend, size: 8, offset });
+            accesses.push(Access { kind: Kind::SimdLoadSplat, size: 4, offset });
+            accesses.push(Access { kind: Kind::SimdLoadZero, size: 8, offset });
+            accesses.push(Access { kind: Kind::SimdLoadLane, size: 2, offset });
+            accesses.push(Access { kind: Kind::SimdStoreLane, size: 2, offset });
             accesses.push(Access { kind: Kind::Notify, size: 4, offset });
             accesses.push(Access { kind: Kind::Wait, size: 4, offset });
             accesses.push(Access { kind: Kind::Wait, size: 8, offset });
@@ -217,7 +254,7 @@ impl Fixture {
                     }
                     _ => assert_eq!(address, None, "{what}"),
                 }
-                if wanted.is_none() && matches!(access.kind, Kind::Store | Kind::AtomicStore) {
+                if wanted.is_none() && access.writes_ones() {
                     let start = usize::try_from(index + access.offset).unwrap();
                     self.model[start..start + usize::from(access.size)].fill(0xff);
                 }
