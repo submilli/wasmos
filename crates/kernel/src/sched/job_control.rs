@@ -271,6 +271,7 @@ impl KernelState {
                 },
             );
         }
+        self.notify_pidfds_exit(pid);
         if pid != self.main_pid {
             let (si_code, si_status) = cld_exit_code(wait_status);
             self.notify_parent_cld(ppid, pid, si_code, si_status, false);

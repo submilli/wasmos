@@ -2,8 +2,8 @@
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_SIGHAND, CLONE_THREAD,
-    CLONE_VFORK, CLONE_VM,
+    CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_PIDFD, CLONE_SIGHAND,
+    CLONE_THREAD, CLONE_VFORK, CLONE_VM,
 };
 use wasmos_abi::syscalls::nr;
 
@@ -12,7 +12,6 @@ use crate::syscall::harness::SyscallHarness;
 use crate::syscall::seam::{SyscallControl, SyscallOutcome};
 
 const SIGCHLD: u64 = 17;
-const CLONE_PIDFD: u64 = 0x1000;
 const CLONE_NEWNS: u64 = 0x2_0000;
 const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 
@@ -108,7 +107,25 @@ fn the_tid_fields_are_honoured_only_with_their_flags() {
             parent_tid_ptr: Some(0x2_2000),
             child_tid_ptr: Some(0x2_1000),
             clear_child_tid: 0x2_1000,
+            pidfd_ptr: None,
         })
+    );
+
+    // `clone3` allows `CLONE_PIDFD` alongside `CLONE_PARENT_SETTID` (separate fields) and
+    // returns `EFAULT` if `pidfd` is null or unwritable.
+    let pidfd_addr = h.alloc(8);
+    assert_eq!(
+        forks(&clone3(&mut h, Args { flags: flags | CLONE_PIDFD, pidfd: pidfd_addr, ..with_tids })),
+        Some(ForkRequest {
+            parent_tid_ptr: Some(0x2_2000),
+            child_tid_ptr: Some(0x2_1000),
+            clear_child_tid: 0x2_1000,
+            pidfd_ptr: Some(pidfd_addr),
+        })
+    );
+    assert_eq!(
+        clone3(&mut h, Args { flags: CLONE_PIDFD, pidfd: 0, ..Args::fork() }),
+        SyscallOutcome::err(Errno::Efault)
     );
 }
 
@@ -133,7 +150,6 @@ fn what_the_kernel_does_not_do_is_enosys() {
     for (why, args) in [
         ("a thread", Args { flags: thread, stack: 0x3_0000, stack_size: 0x1000, ..Args::default() }),
         ("shared memory without vfork", Args { flags: CLONE_VM, ..Args::fork() }),
-        ("a pidfd", Args { flags: CLONE_PIDFD, pidfd: 0x2_1000, ..Args::fork() }),
         ("a namespace", Args { flags: CLONE_NEWNS, ..Args::fork() }),
         ("a cgroup", Args { flags: CLONE_INTO_CGROUP, cgroup: 3, ..Args::fork() }),
         ("no exit signal", Args::default()),
@@ -155,6 +171,7 @@ fn malformed_arguments_fail_as_on_linux() {
         ("an exit signal that is not a signal", Args { exit_signal: 65, ..Args::default() }),
         ("an exit signal wider than a byte", Args { exit_signal: 0x100 | SIGCHLD, ..Args::default() }),
         ("a thread with an exit signal", Args { flags: CLONE_VM | CLONE_SIGHAND | CLONE_THREAD, ..Args::fork() }),
+        ("a thread with CLONE_PIDFD", Args { flags: CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_PIDFD, ..Args::default() }),
         ("a stack without a size", Args { stack: 0x3_0000, ..Args::fork() }),
         ("a size without a stack", Args { stack_size: 0x1000, ..Args::fork() }),
         ("a stack that wraps", Args { stack: u64::MAX, stack_size: 2, ..Args::fork() }),

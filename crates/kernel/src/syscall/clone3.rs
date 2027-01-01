@@ -7,11 +7,54 @@
 #![forbid(unsafe_code)]
 
 use wasmos_abi::Errno;
-use wasmos_abi::linux::{CLONE_DETACHED, CLONE_SIGHAND, CLONE_THREAD, CSIGNAL};
+use wasmos_abi::linux::{
+    CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_DETACHED, CLONE_PARENT_SETTID, CLONE_PIDFD,
+    CLONE_SIGHAND, CLONE_THREAD, CLONE_VFORK, CLONE_VM, CSIGNAL,
+};
 use wasmos_abi::signal::{NSIG, SIGCHLD};
 
-use super::process::{SERVED_CLONE_FLAGS, sys_clone};
+use super::process::sys_fork;
 use super::seam::{SyscallCtx, SyscallOutcome};
+use crate::state::ForkRequest;
+
+/// Process-fork `clone` / `clone3` flags served by this kernel (`docs/abi.md` §5.4).
+///
+/// Any flag outside this set (e.g. `CLONE_FILES`, `CLONE_FS`, `CLONE_SIGHAND`, `CLONE_THREAD`,
+/// `CLONE_SETTLS`, namespace flags) is refused with `ENOSYS` rather than silently ignored.
+pub(crate) const SERVED_CLONE_FLAGS: u64 = CLONE_VM
+    | CLONE_VFORK
+    | CLONE_PIDFD
+    | CLONE_PARENT_SETTID
+    | CLONE_CHILD_SETTID
+    | CLONE_CHILD_CLEARTID;
+
+pub(crate) fn clone_fork(
+    ctx: &mut SyscallCtx<'_>,
+    high_flags: u64,
+    exit_signal: u64,
+    child_stack: u64,
+    ptid_ptr: u64,
+    ctid_ptr: u64,
+    pidfd_ptr: Option<u64>,
+) -> SyscallOutcome {
+    let is_vfork = (high_flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK);
+    if (high_flags & !SERVED_CLONE_FLAGS) != 0
+        || ((high_flags & CLONE_VM) != 0 && !is_vfork)
+        || exit_signal != u64::from(SIGCHLD)
+        || child_stack != 0
+    {
+        return SyscallOutcome::err(Errno::Enosys);
+    }
+    sys_fork(
+        ctx,
+        ForkRequest {
+            parent_tid_ptr: ((high_flags & CLONE_PARENT_SETTID) != 0 && ptid_ptr != 0).then_some(ptid_ptr),
+            child_tid_ptr: ((high_flags & CLONE_CHILD_SETTID) != 0 && ctid_ptr != 0).then_some(ctid_ptr),
+            clear_child_tid: if (high_flags & CLONE_CHILD_CLEARTID) != 0 { ctid_ptr } else { 0 },
+            pidfd_ptr,
+        },
+    )
+}
 
 /// `sizeof(struct clone_args)` when `clone3` appeared (Linux 5.3): the smallest size accepted.
 const SIZE_VER0: u64 = 64;
@@ -30,10 +73,10 @@ const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 const KNOWN_FLAGS: u64 = 0xffff_ffff | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP;
 
 /// `struct clone_args` (`linux/sched.h`), each field a little-endian `u64` in this order.
-/// `pidfd` is where `CLONE_PIDFD` would store a descriptor; it is not served, so not read.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct CloneArgs {
     flags: u64,
+    pidfd: u64,
     child_tid: u64,
     parent_tid: u64,
     exit_signal: u64,
@@ -61,6 +104,7 @@ impl CloneArgs {
         };
         Ok(Self {
             flags: word(0),
+            pidfd: word(1),
             child_tid: word(2),
             parent_tid: word(3),
             exit_signal: word(4),
@@ -84,6 +128,7 @@ impl CloneArgs {
         let flags_ok = (self.flags & !KNOWN_FLAGS) == 0
             && (self.flags & (CLONE_DETACHED | (CSIGNAL & !CLONE_NEWTIME))) == 0
             && (self.flags & CLONE_SIGHAND == 0 || self.flags & CLONE_CLEAR_SIGHAND == 0)
+            && (self.flags & (CLONE_PIDFD | CLONE_THREAD)) != (CLONE_PIDFD | CLONE_THREAD)
             && ((self.flags & (CLONE_THREAD | CLONE_PARENT)) == 0 || self.exit_signal == 0);
         // The stack is named by its lowest address and its size, both or neither.
         let stack_ok = (self.stack == 0) == (self.stack_size == 0)
@@ -119,7 +164,8 @@ pub fn sys_clone3(ctx: &mut SyscallCtx<'_>, uargs: u64, size: u64) -> SyscallOut
     }
     // `clone` takes the address a stack starts at, its highest. `is_valid` ruled out overflow.
     let stack_top = args.stack.saturating_add(args.stack_size);
-    sys_clone(ctx, args.flags | u64::from(SIGCHLD), stack_top, args.parent_tid, args.tls, args.child_tid)
+    let pidfd_ptr = ((args.flags & CLONE_PIDFD) != 0).then_some(args.pidfd);
+    clone_fork(ctx, args.flags, args.exit_signal, stack_top, args.parent_tid, args.child_tid, pidfd_ptr)
 }
 
 #[cfg(test)]

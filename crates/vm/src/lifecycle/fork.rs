@@ -313,15 +313,28 @@ pub(crate) async fn clone_forked_process(
     let commit_res = {
         let mut k = os.lock_kernel()?;
         // Everything the child is charged, or nothing: its thread, its process entry with a
-        // copy of the arguments and environment, and one reference per inherited descriptor.
+        // copy of the arguments and environment, any parent pidfd, and one reference per
+        // inherited descriptor.
         let admitted = k.admit_task(parent_pid).and_then(|thread| {
             let process = k.charge_process(&snap.argv, &snap.env)?;
-            k.retain_fd_table(&snap.fds)?;
-            Ok((thread, process))
+            let parent_pidfd = if req.pidfd_ptr.is_some() {
+                let fd = k.alloc_fd_for_thread(parent_pid, parent_tid, 0)?;
+                let ofd = k.prepare_pidfd(child_pid, false, false)?;
+                Some((fd, ofd))
+            } else {
+                None
+            };
+            if let Err(e) = k.retain_fd_table(&snap.fds) {
+                if let Some((_, ofd)) = parent_pidfd {
+                    k.release_ofd(ofd);
+                }
+                return Err(e);
+            }
+            Ok((thread, process, parent_pidfd))
         });
         match admitted {
             Err(errno) => Err((errno, child_vm)),
-            Ok((thread_charge, process_charge)) => {
+            Ok((thread_charge, process_charge, parent_pidfd)) => {
                 let displaced = os.sched.insert_parked(child_vm);
                 if let Some(alt_stack) = snap.alt_stack {
                     k.sig2.alt_stacks.insert(child_pid, alt_stack);
@@ -379,14 +392,21 @@ pub(crate) async fn clone_forked_process(
                         oom_score_adj,
                     },
                 );
+                if let Some((pfd, ofd_id)) = parent_pidfd {
+                    if let Some(pfds) = k.thread_fds_mut(parent_tid) {
+                        pfds.insert(pfd, wasmos_kernel::fd::FdEntry { ofd_id, cloexec: true });
+                    } else {
+                        k.release_ofd(ofd_id);
+                    }
+                }
                 k.enqueue_runnable(child_pid);
                 k.enqueue_runnable(parent_tid);
-                Ok(displaced)
+                Ok((displaced, parent_pidfd.map(|(pfd, _)| pfd)))
             }
         }
     };
-    let displaced = match commit_res {
-        Ok(d) => d,
+    let (displaced, parent_pidfd) = match commit_res {
+        Ok(v) => v,
         Err((errno, rejected_child)) => {
             drop(rejected_child);
             if set_rewind_result(
@@ -404,6 +424,12 @@ pub(crate) async fn clone_forked_process(
         }
     };
     drop(displaced);
+
+    if let (Some(pidfd_ptr), Some(pfd)) = (req.pidfd_ptr, parent_pidfd) {
+        if write_guest(&mut parent_vm.store, parent_mem, pidfd_ptr, &pfd.to_le_bytes()).is_err() {
+            return finish_process(os, parent_vm, i32::from(SIGSEGV)).await;
+        }
+    }
 
     if let Some(ptid_ptr) = req.parent_tid_ptr {
         let _ = write_guest(&mut parent_vm.store, parent_mem, ptid_ptr, &child_pid.to_le_bytes());

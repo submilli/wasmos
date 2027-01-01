@@ -10,7 +10,7 @@ pub use spawn_exec::*;
 
 use wasmos_abi::linux::{
     CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID,
-    CLONE_SIGHAND, CLONE_THREAD, CLONE_VFORK, CLONE_VM, CSIGNAL, POLLIN, THREAD_CLONE_FLAGS,
+    CLONE_PIDFD, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, CSIGNAL, POLLIN, THREAD_CLONE_FLAGS,
     WCONTINUED, WNOHANG, WUNTRACED,
 };
 use wasmos_abi::{DEFAULT_FORK_FRAME_BUF_BYTES, Errno, kernel_block};
@@ -21,7 +21,7 @@ use super::seam::{SyscallControl, SyscallCtx, SyscallOutcome};
 use crate::budget::VMA_METADATA_BYTES;
 use crate::mem::PagePerm;
 use crate::mm::KernelVmaKind;
-use crate::signal::{SIGCHLD, signal_handler_depth_mem};
+use crate::signal::signal_handler_depth_mem;
 use crate::state::{ForkRequest, ThreadCloneRequest};
 
 /// Lazily maps the calling thread's `fork` unwind frame buffer on its first `fork`
@@ -117,6 +117,14 @@ pub fn sys_fork(ctx: &mut SyscallCtx<'_>, req: ForkRequest) -> SyscallOutcome {
     if let Err(e) = ctx.kernel.check_task_limits(ctx.pid) {
         return SyscallOutcome::err(e);
     }
+    if let Some(pidfd_ptr) = req.pidfd_ptr {
+        if let Err(e) = ctx.kernel.alloc_proc_fd(0) {
+            return SyscallOutcome::err(e);
+        }
+        if let Err(e) = ctx.mem.check_access(pidfd_ptr, 4, true) {
+            return SyscallOutcome::err(e);
+        }
+    }
     if is_translated {
         if let Err(e) = ctx.mem.write_u32(
             kb_addr.saturating_add(kernel_block::STATE_OFFSET),
@@ -146,14 +154,6 @@ pub fn sys_fork(ctx: &mut SyscallCtx<'_>, req: ForkRequest) -> SyscallOutcome {
     SyscallOutcome::Control(SyscallControl::Fork(req))
 }
 
-/// Process-fork `clone` / `clone3` flags served by this kernel (`docs/abi.md` §5.4).
-///
-/// Any flag outside this set (e.g. `CLONE_PIDFD`, `CLONE_FILES`, `CLONE_FS`, `CLONE_SIGHAND`,
-/// `CLONE_THREAD`, `CLONE_SETTLS`, namespace flags) is refused with `ENOSYS` rather than
-/// silently ignored.
-pub(crate) const SERVED_CLONE_FLAGS: u64 =
-    CLONE_VM | CLONE_VFORK | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
-
 /// `SYS_clone(flags, child_stack, ptid_ptr, tls, ctid_ptr)` process-fork path (`docs/abi.md` §5.4).
 pub fn sys_clone(
     ctx: &mut SyscallCtx<'_>,
@@ -164,21 +164,11 @@ pub fn sys_clone(
     ctid_ptr: u64,
 ) -> SyscallOutcome {
     let high_flags = flags & !CSIGNAL;
-    let exit_signal = flags & CSIGNAL;
-    let is_vfork = (high_flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK);
-    if (high_flags & !SERVED_CLONE_FLAGS) != 0
-        || ((high_flags & CLONE_VM) != 0 && !is_vfork)
-        || exit_signal != u64::from(SIGCHLD)
-        || child_stack != 0
-    {
-        return SyscallOutcome::err(Errno::Enosys);
+    if (high_flags & (CLONE_PIDFD | CLONE_PARENT_SETTID)) == (CLONE_PIDFD | CLONE_PARENT_SETTID) {
+        return SyscallOutcome::err(Errno::Einval);
     }
-    let fork_req = ForkRequest {
-        parent_tid_ptr: ((flags & CLONE_PARENT_SETTID) != 0 && ptid_ptr != 0).then_some(ptid_ptr),
-        child_tid_ptr: ((flags & CLONE_CHILD_SETTID) != 0 && ctid_ptr != 0).then_some(ctid_ptr),
-        clear_child_tid: if (flags & CLONE_CHILD_CLEARTID) != 0 { ctid_ptr } else { 0 },
-    };
-    sys_fork(ctx, fork_req)
+    let pidfd_ptr = ((high_flags & CLONE_PIDFD) != 0).then_some(ptid_ptr);
+    super::clone3::clone_fork(ctx, high_flags, flags & CSIGNAL, child_stack, ptid_ptr, ctid_ptr, pidfd_ptr)
 }
 
 /// `SYS_thread_clone(flags, sp, ptid_ptr, boot_u64, ctid_ptr)`.

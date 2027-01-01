@@ -28,6 +28,7 @@ pub mod mem;
 pub mod mm;
 pub mod net;
 pub mod oom;
+pub mod pidfd;
 pub mod rlimit;
 mod rlimit_enforce;
 pub mod sched;

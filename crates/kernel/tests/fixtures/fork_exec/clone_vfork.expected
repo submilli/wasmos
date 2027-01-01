@@ -7,11 +7,12 @@ clone_tid_flags: waited=1 exited=1 code=31
 clone_tid_parent: ptid_ok=1 ctid_untouched=1
 clone_vfork_only: waited=1 exited=1 code=33
 clone_vm_vfork_null_stack: waited=1 exited=1 code=0
+clone_pidfd_ptid_einval: r=-1 match=1 untouched=1
+clone_pidfd_null_efault: r=-1 match=1
+clone_pidfd: fd_ok=1 waited=1 pid_ok=1 code=37
 clone_refuse_vm_vfork_stack: r=-1 enosys=1
 clone_refuse_fork_stack: r=-1 enosys=1
 clone_refuse_vm_without_vfork: r=-1 enosys=1
-clone_refuse_pidfd: r=-1 enosys=1
-clone_refuse_pidfd_untouched: 1
 clone_refuse_newns: r=-1 enosys=1
 clone_refuse_newuser: r=-1 enosys=1
 clone_refuse_newpid: r=-1 enosys=1
@@ -28,9 +29,10 @@ clone3_direct_size64: waited=1 exited=1 code=43
 clone3_size128: waited=1 exited=1 code=45
 clone3_vfork_tids: waited=1 exited=1 code=47
 clone3_tids_parent: ptid_ok=1 ctid_untouched=1
+clone3_pidfd: fd_ok=1 ptid_ok=1 waited=1 code=49
 clone3_err_vfork_stack: r=-1 match=1
 clone3_err_vm_only: r=-1 match=1
-clone3_err_pidfd: r=-1 match=1
+clone3_err_pidfd_null: r=-1 match=1
 clone3_err_newns: r=-1 match=1
 clone3_err_cgroup: r=-1 match=1
 clone3_err_no_sig: r=-1 match=1

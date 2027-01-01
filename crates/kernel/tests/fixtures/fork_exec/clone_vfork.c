@@ -207,13 +207,35 @@ static void check_clone_refusals(void)
 {
 	static char fake_stack[4096];
 	void *stack_top = fake_stack + sizeof(fake_stack);
-	int pidfd = -77;
+
+	/* CLONE_PIDFD works in clone(2), refuses CLONE_PARENT_SETTID (EINVAL), and checks EFAULT. */
+	volatile int pidfd = -77;
+	volatile long nr_clone = SYS_clone;
+	errno = 0;
+	long bad_comb = syscall(nr_clone, (long)(CLONE_PIDFD | CLONE_PARENT_SETTID | SIGCHLD), 0L, (long)&pidfd, 0L, 0L);
+	printf("clone_pidfd_ptid_einval: r=%ld match=%d untouched=%d\n", bad_comb, errno == EINVAL, pidfd == -77);
+	errno = 0;
+	long bad_null = syscall(nr_clone, (long)(CLONE_PIDFD | SIGCHLD), 0L, 0L, 0L, 0L);
+	printf("clone_pidfd_null_efault: r=%ld match=%d\n", bad_null, errno == EFAULT);
+
+	fflush(stdout);
+	long r = syscall(nr_clone, (long)(CLONE_PIDFD | SIGCHLD), 0L, (long)&pidfd, 0L, 0L);
+	if (r < 0) {
+		perror("clone CLONE_PIDFD");
+		exit(1);
+	}
+	if (r == 0)
+		_exit(pidfd == -77 ? 37 : 95);
+	siginfo_t si;
+	memset(&si, 0, sizeof(si));
+	int wr = waitid((idtype_t)3 /* P_PIDFD */, (id_t)pidfd, &si, WEXITED);
+	printf("clone_pidfd: fd_ok=%d waited=%d pid_ok=%d code=%d\n",
+	       pidfd >= 0, wr == 0, si.si_pid == (pid_t)r, si.si_status);
+	close(pidfd);
 
 	expect_clone_enosys("vm_vfork_stack", CLONE_VM | CLONE_VFORK | SIGCHLD, stack_top, NULL);
 	expect_clone_enosys("fork_stack", SIGCHLD, stack_top, NULL);
 	expect_clone_enosys("vm_without_vfork", CLONE_VM | SIGCHLD, NULL, NULL);
-	expect_clone_enosys("pidfd", CLONE_PIDFD | SIGCHLD, NULL, &pidfd);
-	printf("clone_refuse_pidfd_untouched: %d\n", pidfd == -77);
 	expect_clone_enosys("newns", CLONE_NEWNS | SIGCHLD, NULL, NULL);
 	expect_clone_enosys("newuser", CLONE_NEWUSER | SIGCHLD, NULL, NULL);
 	expect_clone_enosys("newpid", CLONE_NEWPID | SIGCHLD, NULL, NULL);
@@ -309,6 +331,29 @@ static void check_clone3(void)
 	printf("clone3_tids_parent: ptid_ok=%d ctid_untouched=%d\n",
 	       ptid == (int)r, ctid == -1);
 
+	/* clone3 with CLONE_PIDFD + CLONE_PARENT_SETTID. */
+	volatile int c3_pidfd = -1;
+	ptid = -1;
+	memset(&args, 0, sizeof(args));
+	args.flags = CLONE_PIDFD | CLONE_PARENT_SETTID;
+	args.pidfd = (uintptr_t)&c3_pidfd;
+	args.parent_tid = (uintptr_t)&ptid;
+	args.exit_signal = SIGCHLD;
+	fflush(stdout);
+	r = syscall(nr_clone3, (long)&args, (long)sizeof(args));
+	if (r < 0) {
+		perror("clone3 CLONE_PIDFD");
+		exit(1);
+	}
+	if (r == 0)
+		_exit(49);
+	siginfo_t c3_si;
+	memset(&c3_si, 0, sizeof(c3_si));
+	int c3_wr = waitid((idtype_t)3 /* P_PIDFD */, (id_t)c3_pidfd, &c3_si, WEXITED);
+	printf("clone3_pidfd: fd_ok=%d ptid_ok=%d waited=%d code=%d\n",
+	       c3_pidfd >= 0, ptid == (int)r, c3_wr == 0, c3_si.si_status);
+	close(c3_pidfd);
+
 	/* Refused (ENOSYS) clone3 cases. */
 	static char fake_stack[4096];
 	memset(&args, 0, sizeof(args));
@@ -326,7 +371,7 @@ static void check_clone3(void)
 	memset(&args, 0, sizeof(args));
 	args.flags = CLONE_PIDFD;
 	args.exit_signal = SIGCHLD;
-	expect_clone3_err("pidfd", &args, sizeof(args), ENOSYS);
+	expect_clone3_err("pidfd_null", &args, sizeof(args), EFAULT);
 
 	memset(&args, 0, sizeof(args));
 	args.flags = CLONE_NEWNS;

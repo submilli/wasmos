@@ -5,8 +5,8 @@
 
 use wasmos_abi::linux::{
     CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_DETACHED, CLONE_FILES, CLONE_FS,
-    CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VFORK,
-    CLONE_VM, F_DUPFD, F_DUPFD_CLOEXEC, WNOHANG,
+    CLONE_PARENT_SETTID, CLONE_PIDFD, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD,
+    CLONE_VFORK, CLONE_VM, F_DUPFD, F_DUPFD_CLOEXEC, WNOHANG,
 };
 use wasmos_abi::signal::SIGCHLD;
 use wasmos_abi::syscalls::nr;
@@ -25,7 +25,6 @@ use crate::syscall::process::{
 use crate::syscall::seam::{SyscallControl, SyscallOutcome};
 
 const CLONE_NEWTIME: u64 = 0x0000_0080;
-const CLONE_PIDFD: u64 = 0x0000_1000;
 const CLONE_PTRACE: u64 = 0x0000_2000;
 const CLONE_PARENT: u64 = 0x0000_8000;
 const CLONE_NEWNS: u64 = 0x0002_0000;
@@ -81,7 +80,24 @@ fn clone_accepts_fork_vfork_and_tid_flag_combinations_on_null_stack() {
             parent_tid_ptr: Some(ptid),
             child_tid_ptr: Some(ctid),
             clear_child_tid: ctid,
+            pidfd_ptr: None,
         })
+    );
+
+    // `CLONE_PIDFD` writes the pidfd to `ptid_ptr`, refuses `CLONE_PARENT_SETTID` (`EINVAL`),
+    // and validates `ptid_ptr` writability before unwinding (`EFAULT` on null).
+    let pidfd_addr = h.alloc(8);
+    assert_eq!(
+        forks(&h.step_nr(nr::CLONE, &[CLONE_PIDFD | sigchld, 0, pidfd_addr, 0, 0])),
+        Some(ForkRequest { pidfd_ptr: Some(pidfd_addr), ..ForkRequest::default() })
+    );
+    assert_eq!(
+        h.step_nr(nr::CLONE, &[CLONE_PIDFD | sigchld, 0, 0, 0, 0]),
+        SyscallOutcome::err(Errno::Efault)
+    );
+    assert_eq!(
+        h.step_nr(nr::CLONE, &[CLONE_PIDFD | CLONE_PARENT_SETTID | sigchld, 0, pidfd_addr, 0, 0]),
+        SyscallOutcome::err(Errno::Einval)
     );
 }
 
@@ -97,7 +113,6 @@ fn clone_refuses_unsupported_flags_exit_signals_and_non_null_stacks() {
         ("no exit signal", 0, 0),
         ("CLONE_VM | CLONE_VFORK without SIGCHLD", CLONE_VM | CLONE_VFORK, 0),
         ("SIGUSR1 exit signal", SIGUSR1, 0),
-        ("CLONE_PIDFD", CLONE_PIDFD | sigchld, 0),
         ("CLONE_FS", CLONE_FS | sigchld, 0),
         ("CLONE_FILES", CLONE_FILES | sigchld, 0),
         ("CLONE_SIGHAND", CLONE_SIGHAND | sigchld, 0),

@@ -25,6 +25,7 @@ pub mod memfd;
 pub mod mm;
 mod mm_limits;
 pub mod net;
+pub mod pidfd;
 pub mod poll;
 pub mod prctl;
 pub mod process;
@@ -61,6 +62,8 @@ mod inotify_vfs_tests;
 mod fs_bind_mode_tests;
 #[cfg(test)]
 mod openat2_tests;
+#[cfg(test)]
+mod pidfd_tests;
 #[cfg(test)]
 mod fork_fb_tests;
 #[cfg(test)]

@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use wasmos_abi::Errno;
 use wasmos_abi::linux::{
-    __WALL, __WCLONE, __WNOTHREAD, EPOLLRDNORM, O_NONBLOCK, O_RDWR, P_ALL, P_PGID, P_PID, POLLIN,
-    SFD_CLOEXEC, SFD_NONBLOCK, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED,
+    __WALL, __WCLONE, __WNOTHREAD, EPOLLRDNORM, O_NONBLOCK, O_RDWR, P_ALL, P_PGID, P_PID, P_PIDFD,
+    POLLIN, SFD_CLOEXEC, SFD_NONBLOCK, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED,
 };
 use wasmos_abi::signal::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, SI_TKILL, SIGCHLD, SIGCONT,
@@ -342,12 +342,16 @@ pub fn sys_waitid(
     if (options & !valid_opts) != 0 || (options & (WEXITED | WSTOPPED | WCONTINUED)) == 0 {
         return SyscallOutcome::err(Errno::Einval);
     }
-    match which {
-        P_ALL => {}
-        P_PID if upid > 0 => {}
-        P_PGID if upid >= 0 => {}
+    let (which, upid, pidfd_nonblock) = match which {
+        P_ALL => (P_ALL, 0, false),
+        P_PID if upid > 0 => (P_PID, upid, false),
+        P_PGID if upid >= 0 => (P_PGID, upid, false),
+        P_PIDFD => match super::pidfd::resolve_waitid_pidfd(ctx, upid) {
+            Ok((pid, nonblock)) => (P_PID, pid, nonblock),
+            Err(e) => return SyscallOutcome::err(e),
+        },
         _ => return SyscallOutcome::err(Errno::Einval),
-    }
+    };
 
     let (cur_pid, cur_pgid, child_wq) = match ctx.kernel.active_proc() {
         Ok(p) => (p.pid, p.pgid, p.child_wq.clone()),
@@ -476,6 +480,9 @@ pub fn sys_waitid(
             return SyscallOutcome::err(e);
         }
         return SyscallOutcome::ok(0);
+    }
+    if pidfd_nonblock {
+        return SyscallOutcome::err(Errno::Eagain);
     }
     if let Some(sig_out) = ctx.check_signals_for_wait(true) {
         return sig_out;

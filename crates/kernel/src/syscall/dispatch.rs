@@ -13,7 +13,7 @@ use wasmos_abi::syscalls::{SYSCALL_SPECS, nr};
 
 use super::seam::{SyscallCtx, SyscallOutcome};
 use super::{
-    arg_i32, arg_i64, arg_u64, clone3, copy, fs, inotify, io, memfd, mm, net, poll, prctl,
+    arg_i32, arg_i64, arg_u64, clone3, copy, fs, inotify, io, memfd, mm, net, pidfd, poll, prctl,
     process, signal, signal_ext, small_pages, sync, sysinfo, time_sys, timerfd, timers, unshare,
 };
 use crate::state::ForkRequest;
@@ -207,7 +207,10 @@ const TASK_SYNC_SIG_TIME_ENTRIES: &[(u32, SyscallHandler)] = &[
     (nr::GETTID, |c, _| process::sys_gettid(c)),
     (nr::SYSINFO, |c, a| sysinfo::sys_sysinfo(c, arg_u64(a, 0))),
     (nr::CLONE, |c, a| process::sys_clone(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2), arg_u64(a, 3), arg_u64(a, 4))),
+    (nr::PIDFD_SEND_SIGNAL, |c, a| pidfd::sys_pidfd_send_signal(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2), arg_i32(a, 3))),
+    (nr::PIDFD_OPEN, |c, a| pidfd::sys_pidfd_open(c, arg_i32(a, 0), arg_i32(a, 1))),
     (nr::CLONE3, |c, a| clone3::sys_clone3(c, arg_u64(a, 0), arg_u64(a, 1))),
+    (nr::PIDFD_GETFD, |c, a| pidfd::sys_pidfd_getfd(c, arg_i32(a, 0), arg_i32(a, 1), arg_i32(a, 2))),
     (nr::EXECVE, |c, a| process::sys_execve(c, arg_u64(a, 0), arg_u64(a, 1), arg_u64(a, 2))),
     (nr::WAIT4, |c, a| process::sys_wait4(c, arg_i32(a, 0), arg_u64(a, 1), arg_i32(a, 2), arg_u64(a, 3))),
     (nr::PRLIMIT64, |c, a| time_sys::sys_prlimit64(c, arg_i32(a, 0), arg_i32(a, 1), arg_u64(a, 2), arg_u64(a, 3))),

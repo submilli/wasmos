@@ -72,6 +72,8 @@ pub enum OpenFileKind {
     TimerFd(u64),
     /// An `inotify_init1` instance (`inotify/`).
     Inotify(u64),
+    /// A process file descriptor (`pidfd.rs`).
+    PidFd(u64),
     VfsFile {
         target: VfsFileTarget,
         offset: u64,
@@ -103,6 +105,7 @@ impl OpenFileKind {
             Self::Epoll(_) => charge::EPOLL_BYTES,
             Self::EventFd(_) => charge::EVENTFD_BYTES,
             Self::SignalFd(_) => charge::SIGNALFD_BYTES,
+            Self::PidFd(_) => charge::PIDFD_BYTES,
             Self::VfsFile { target: VfsFileTarget::Path(path), .. } => charge::str_bytes(path),
             _ => 0,
         }
@@ -151,6 +154,7 @@ impl OpenFileKind {
             Self::SignalFd(_) => "anon_inode:[signalfd]".to_string(),
             Self::TimerFd(_) => "anon_inode:[timerfd]".to_string(),
             Self::Inotify(_) => "anon_inode:inotify".to_string(),
+            Self::PidFd(_) => "anon_inode:[pidfd]".to_string(),
         }
     }
 }
@@ -352,6 +356,13 @@ impl FdOps for OpenFileKind {
                 Some(_) => 0,
                 None => POLLNVAL,
             },
+            Self::PidFd(id) => match kernel.pidfds.get(*id) {
+                Some(pfd) if pfd.exited || !kernel.processes.contains_key(&pfd.pid) => {
+                    POLLIN | EPOLLRDNORM
+                }
+                Some(_) => 0,
+                None => POLLNVAL,
+            },
             Self::CharDev(_) | Self::VfsFile { .. } => {
                 POLLIN | POLLOUT | EPOLLRDNORM | EPOLLWRNORM
             }
@@ -391,7 +402,7 @@ impl FdOps for OpenFileKind {
                 0,
                 SYNTHETIC_MTIME_SEC,
             )),
-            Self::Epoll(eid) | Self::EventFd(eid) | Self::SignalFd(eid) | Self::TimerFd(eid) | Self::Inotify(eid) => Ok(KStat::synthetic(
+            Self::Epoll(eid) | Self::EventFd(eid) | Self::SignalFd(eid) | Self::TimerFd(eid) | Self::Inotify(eid) | Self::PidFd(eid) => Ok(KStat::synthetic(
                 eid.saturating_add(20_000),
                 S_IFREG | 0o600,
                 0,

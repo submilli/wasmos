@@ -83,6 +83,7 @@ impl KernelState {
                 .get(tid)
                 .map_or_else(WaitQueue::new, |t| t.wq.clone()),
             OpenFileKind::Inotify(id) => self.inotify.get(*id).map_or_else(WaitQueue::new, |i| i.wq.clone()),
+            OpenFileKind::PidFd(id) => self.pidfds.get(*id).map_or_else(WaitQueue::new, |p| p.wq.clone()),
             OpenFileKind::VfsFile {
                 target: VfsFileTarget::Inode { ino, dentry },
                 ..
@@ -153,18 +154,7 @@ impl KernelState {
     }
 
     pub fn alloc_proc_fd(&self, min_fd: i32) -> Result<i32, Errno> {
-        let p = self.active_proc()?;
-        let table_id = self.active_fd_table_id()?;
-        let fds = self.active_fds()?;
-        let cap = p.fd_limit().clamp(0, MAX_FD_TABLE_SIZE);
-        let mut cand = min_fd.max(0);
-        while cand < cap {
-            if !fds.contains_key(&cand) && !self.fs_async.is_table_fd_reserved(table_id, cand) {
-                return Ok(cand);
-            }
-            cand = cand.saturating_add(1);
-        }
-        Err(Errno::Emfile)
+        self.alloc_fd_for_thread(self.current_pid, self.current_tid, min_fd)
     }
 
     pub fn reserve_open_fd(&mut self, tid: i32) -> Result<i32, Errno> {
@@ -344,6 +334,11 @@ impl KernelState {
             OpenFileKind::Inotify(id) => {
                 if let Some(wq) = self.inotify.close(id) {
                     let _ = self.notify_wq(&wq, POLLERR | POLLHUP | POLLNVAL);
+                }
+            }
+            OpenFileKind::PidFd(id) => {
+                if let Some(pfd) = self.pidfds.remove(id) {
+                    let _ = self.notify_wq(&pfd.wq, POLLERR | POLLHUP | POLLNVAL);
                 }
             }
             OpenFileKind::PipeRead(pipe_id) => self.close_pipe_endpoint(pipe_id, true),

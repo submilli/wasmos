@@ -15,7 +15,7 @@ use wasmos_abi::Errno;
 
 use super::{
     DIR_STREAM_BYTES, DIR_STREAM_NAME_BYTES, EPOLL_BYTES, EPOLL_ENTRY_BYTES, EVENTFD_BYTES,
-    FD_BYTES, FILE_LOCK_BYTES, OPEN_FILE_BYTES, PIPE_BYTES, SIGNALFD_BYTES,
+    FD_BYTES, FILE_LOCK_BYTES, OPEN_FILE_BYTES, PIDFD_BYTES, PIPE_BYTES, SIGNALFD_BYTES,
 };
 use crate::fd::PIPE_CAPACITY_BYTES;
 use crate::mem::{GuestMem, GuestMemExt};
@@ -156,6 +156,40 @@ fn an_eventfd_and_a_signalfd_are_charged_with_their_descriptions() {
     assert_eq!(held(&h), OFD + SIGNALFD_BYTES);
     close(&mut h, sfd);
     assert_eq!(held(&h), 0);
+}
+
+#[test]
+fn a_pidfd_is_charged_until_closed_and_refused_cleanly_on_enomem() {
+    let mut h = SyscallHarness::new();
+    let pfd = fd_of(h.step_nr(nr::PIDFD_OPEN, &[1, 0]));
+    assert_eq!(held(&h), OFD + PIDFD_BYTES);
+
+    // `dup` and `pidfd_getfd` each add one descriptor reference (`FD_BYTES`).
+    let dup = fd_of(h.step_nr(nr::DUP, &[arg(pfd)]));
+    assert_eq!(held(&h), OFD + PIDFD_BYTES + FD_BYTES);
+    let got = fd_of(h.step_nr(nr::PIDFD_GETFD, &[arg(pfd), arg(pfd), 0]));
+    assert_eq!(held(&h), OFD + PIDFD_BYTES + 2 * FD_BYTES);
+
+    // Refused `pidfd_open` and `pidfd_getfd` on `ENOMEM` leave budget and `pidfds` untouched.
+    let before = h.kernel.budget.used();
+    let free = h.kernel.budget.limit().saturating_sub(before);
+    let fill = h.kernel.budget.try_reserve(free.saturating_sub(OFD + PIDFD_BYTES - 1));
+    assert!(fill.is_ok());
+    assert_eq!(h.step_nr(nr::PIDFD_OPEN, &[1, 0]), SyscallOutcome::err(Errno::Enomem));
+    drop(fill);
+    assert_eq!(h.kernel.budget.used(), before);
+
+    let fill_fd = h.kernel.budget.try_reserve(free.saturating_sub(FD_BYTES - 1));
+    assert!(fill_fd.is_ok());
+    assert_eq!(h.step_nr(nr::PIDFD_GETFD, &[arg(pfd), arg(pfd), 0]), SyscallOutcome::err(Errno::Enomem));
+    drop(fill_fd);
+    assert_eq!(h.kernel.budget.used(), before);
+
+    close(&mut h, got);
+    close(&mut h, dup);
+    close(&mut h, pfd);
+    assert_eq!(held(&h), 0);
+    assert!(h.kernel.pidfds.is_empty());
 }
 
 fn epoll_ctl(h: &mut SyscallHarness, ep: i32, op: i32, fd: i32, events: u32) -> SyscallOutcome {

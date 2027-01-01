@@ -73,8 +73,8 @@
     },
     {
       "path": "fork_exec/clone_vfork.wasm",
-      "sha256": "addad3078d9c25685e01b449f9158239188d18440f8df2a596d10bc04b948297",
-      "size": 48332,
+      "sha256": "d03b0fe1f1c2bd400e83123b842e6337ba535c276c08819fc365fd00efe001d3",
+      "size": 49680,
       "abi_major": 2,
       "source": "fork_exec/clone_vfork.c",
       "expected": "fork_exec/clone_vfork.expected",

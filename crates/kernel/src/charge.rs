@@ -53,6 +53,9 @@ pub const EVENTFD_BYTES: u64 = 256;
 /// A `signalfd`.
 pub const SIGNALFD_BYTES: u64 = 256;
 
+/// A `pidfd`.
+pub const PIDFD_BYTES: u64 = 256;
+
 /// A pipe or FIFO, beside its buffer.
 pub const PIPE_BYTES: u64 = 512;
 

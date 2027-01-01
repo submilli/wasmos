@@ -24,6 +24,7 @@ use crate::event::WaitQueue;
 use crate::fork_policy::{ForkRefusalLog, ProcessForkInfo};
 use crate::inotify::InotifyTable;
 use crate::net::NetSubsystem;
+use crate::pidfd::PidFdTable;
 use crate::rlimit::Rlimits;
 use crate::signal::{SigPending, SignalActions, SignalsV2};
 use crate::syscall::seam::SyscallBlockState;
@@ -66,6 +67,7 @@ pub struct ForkRequest {
     pub parent_tid_ptr: Option<u64>,
     pub child_tid_ptr: Option<u64>,
     pub clear_child_tid: u64,
+    pub pidfd_ptr: Option<u64>,
 }
 
 /// Engine-free image specification prepared by `execve` or `SYS_spawn`.
@@ -345,6 +347,7 @@ pub struct KernelState {
     pub timer_objs: KernelTimers,
     /// `inotify` instances and their watches (`inotify/`).
     pub inotify: InotifyTable,
+    pub pidfds: PidFdTable,
     pub zombies: BTreeMap<i32, ZombieChild>,
     pub pipes: BTreeMap<u32, PipeChannel>,
     pub proc_run_queue: VecDeque<i32>,

@@ -97,6 +97,7 @@ pub const P_ALL: i32 = 0;
 pub const P_PID: i32 = 1;
 pub const P_PGID: i32 = 2;
 pub const P_PIDFD: i32 = 3;
+pub const PIDFD_NONBLOCK: i32 = O_NONBLOCK;
 
 // `prlimit64` resource numbers (`asm-generic/resource.h`)
 pub const RLIMIT_CPU: i32 = 0;
@@ -131,6 +132,7 @@ pub const CLONE_VM: u64 = 0x0000_0100;
 pub const CLONE_FS: u64 = 0x0000_0200;
 pub const CLONE_FILES: u64 = 0x0000_0400;
 pub const CLONE_SIGHAND: u64 = 0x0000_0800;
+pub const CLONE_PIDFD: u64 = 0x0000_1000;
 pub const CLONE_VFORK: u64 = 0x0000_4000;
 pub const CLONE_THREAD: u64 = 0x0001_0000;
 pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
