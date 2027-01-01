@@ -277,9 +277,20 @@ impl OsRunQueue {
     /// Checks out the next runnable `(ProcessVm, tid)` under the kernel lock, transitioning `pid`
     /// from [`VmRunState::Queued`] to [`VmRunState::Running`].
     pub(crate) fn try_pop_next(&self, k: &mut KernelState) -> Option<(Box<ProcessVm>, i32)> {
-        while let Some((pid, tid)) = k.pop_next_runnable_step() {
+        let mut remaining = k.proc_run_queue.len().saturating_add(1);
+        while remaining > 0 {
+            let Some((pid, tid)) = k.pop_next_runnable_step() else {
+                break;
+            };
+            remaining = remaining.saturating_sub(1);
             let (taken, more_queued) = {
                 let mut g = self.lock_inner();
+                // `shutdown_all()` drains `queued`/`parked` without taking `os.lock_kernel()`;
+                // re-enqueuing `pid` via `finish_process_step` once stopped would livelock under
+                // the kernel lock.
+                if g.stopped {
+                    return None;
+                }
                 if g.queued_order.front() == Some(&pid) {
                     g.queued_order.pop_front();
                 } else {
@@ -392,7 +403,9 @@ impl OsRunQueue {
                     PopAttempt::Stopped
                 } else if let Some(step) = self.try_pop_next(&mut k) {
                     PopAttempt::Ready(step)
-                } else if k.processes.is_empty() && !self.has_inflight_teardowns() {
+                } else if self.is_stopped()
+                    || (k.processes.is_empty() && !self.has_inflight_teardowns())
+                {
                     PopAttempt::Stopped
                 } else {
                     let has_timers = k.earliest_deadline().is_some();
