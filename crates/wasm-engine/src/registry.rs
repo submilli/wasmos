@@ -7,12 +7,27 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use wasmos_wasm_compile::{TrapCode, TrapSite};
+use wasmos_wasm_compile::{Location, Redirect, TrapCode, TrapSite};
+
+/// What is known of a range of published code.
+#[derive(Default)]
+pub(crate) struct CodeInfo {
+    /// Every trap site, sorted by offset.
+    pub(crate) traps: Vec<TrapSite>,
+    /// Every redirection, sorted by the offset of the fault.
+    pub(crate) redirects: Vec<Redirect>,
+    /// The module the code is of, and the first function it defines; `None` for code of
+    /// the engine's own.
+    pub(crate) module: Option<(u64, u32)>,
+    /// The offset of each function the module defines, in order.
+    pub(crate) funcs: Vec<u32>,
+    /// The source locations that were recorded, sorted by offset.
+    pub(crate) locations: Vec<Location>,
+}
 
 struct CodeRegion {
     start: usize,
-    /// Sorted by offset.
-    traps: Arc<[TrapSite]>,
+    info: Arc<CodeInfo>,
 }
 
 /// Code regions by the address one past their end.
@@ -21,11 +36,11 @@ static CODE: RwLock<BTreeMap<usize, CodeRegion>> = RwLock::new(BTreeMap::new());
 /// Guest memories, reservation and guard together, by the address one past their end.
 static MEMORIES: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
 
-/// Records published code and the places in it that can trap.
-pub(crate) fn register_code(start: usize, len: usize, traps: Arc<[TrapSite]>) {
+/// Records published code and what is known of it.
+pub(crate) fn register_code(start: usize, len: usize, info: Arc<CodeInfo>) {
     let end = start.saturating_add(len);
     let mut code = CODE.write().unwrap_or_else(PoisonError::into_inner);
-    code.insert(end, CodeRegion { start, traps });
+    code.insert(end, CodeRegion { start, info });
 }
 
 /// Forgets code that is about to be unmapped.
@@ -35,13 +50,59 @@ pub(crate) fn unregister_code(start: usize, len: usize) {
     code.remove(&end);
 }
 
-/// The trap the instruction at `pc` stands for, if `pc` is a trap site of compiled code.
-pub(crate) fn trap_at(pc: usize) -> Option<TrapCode> {
+/// The code `pc` is in, and how far into it.
+fn region_of(pc: usize) -> Option<(Arc<CodeInfo>, usize, u32)> {
     let code = CODE.read().unwrap_or_else(PoisonError::into_inner);
     let (_, region) = code.range(pc.checked_add(1)?..).next()?;
     let offset = u32::try_from(pc.checked_sub(region.start)?).ok()?;
-    let site = region.traps.binary_search_by_key(&offset, |site| site.offset).ok()?;
-    region.traps.get(site).map(|site| site.code)
+    Some((Arc::clone(&region.info), region.start, offset))
+}
+
+/// What a fault at an instruction of compiled code means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Site {
+    /// A trap: the thread continues in its entry trampoline.
+    Trap(TrapCode),
+    /// Not a trap: the thread continues at this address, with nothing unwound.
+    Redirect(usize),
+}
+
+/// What a fault at `pc` means, if `pc` is an instruction of compiled code that was listed
+/// as one that can fault.
+pub(crate) fn site_at(pc: usize) -> Option<Site> {
+    let (info, start, offset) = region_of(pc)?;
+    if let Ok(at) = info.redirects.binary_search_by_key(&offset, |redirect| redirect.from) {
+        let to = usize::try_from(info.redirects.get(at)?.to).ok()?;
+        return start.checked_add(to).map(Site::Redirect);
+    }
+    let site = info.traps.binary_search_by_key(&offset, |site| site.offset).ok()?;
+    info.traps.get(site).map(|site| Site::Trap(site.code))
+}
+
+/// Where an address of code is in its module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub(crate) module: Option<u64>,
+    pub(crate) func: Option<u32>,
+    pub(crate) offset: Option<u32>,
+    pub(crate) location: Option<u32>,
+}
+
+/// The module, function and source location of the code at `pc`. Not for the fault
+/// handler: it is asked when a trap is made.
+pub(crate) fn describe(pc: usize) -> Option<Place> {
+    let (info, _, offset) = region_of(pc)?;
+    let Some((module, first)) = info.module else { return Some(Place::default()) };
+    // The function is the last that starts at or before the offset.
+    let after = info.funcs.partition_point(|start| *start <= offset);
+    let defined = after.checked_sub(1);
+    let start = defined.and_then(|defined| info.funcs.get(defined)).copied();
+    let func = defined.and_then(|defined| u32::try_from(defined).ok()?.checked_add(first));
+    let next = info.locations.partition_point(|location| location.start <= offset);
+    let location = next.checked_sub(1).and_then(|at| info.locations.get(at));
+    let location = location.filter(|location| offset < location.end).map(|location| location.loc);
+    let offset = start.and_then(|start| offset.checked_sub(start));
+    Some(Place { module: Some(module), func, offset, location })
 }
 
 /// Records a guest memory: every address an access of compiled code can fault at.

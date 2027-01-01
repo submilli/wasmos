@@ -67,12 +67,13 @@ extern "C" fn handler(signal: libc::c_int, info: *mut libc::siginfo_t, context: 
         libc::SIGFPE => Fault::Arithmetic,
         _ => Fault::Illegal,
     };
-    // SAFETY: `context` is the handler's third argument.
-    let pc = unsafe { ucontext::pc(context) };
-    match traphandler::on_fault(pc, fault) {
-        // SAFETY: `context` is the handler's third argument, and `to` is the entry
-        // trampoline's own record of where and with which frame it continues after a trap.
-        Some(to) => unsafe { ucontext::redirect(context, to) },
+    // SAFETY: `context` is the handler's third argument, and `machine` is dropped before
+    // the handler returns.
+    let mut machine = unsafe { ucontext::interrupted(context) };
+    match traphandler::on_fault(&machine, fault) {
+        // For a trap `to` is the entry trampoline's own record of where and with which
+        // frame it continues; for a redirection an instruction its code named.
+        Some(to) => machine.resume(to),
         None => forward(signal, info, context),
     }
 }

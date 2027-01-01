@@ -60,6 +60,8 @@ pub(crate) struct Mapping {
     /// The end of what can be read and written, which starts at `floor`. Equal to `floor`
     /// once the mapping holds code, which is never written again.
     accessible: AtomicUsize,
+    /// The end of what can be read: what is accessible, or all of it once it holds code.
+    readable: AtomicUsize,
 }
 
 // SAFETY: a `Mapping` owns its range and hands out no reference into it; every access goes
@@ -83,7 +85,24 @@ impl Mapping {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a whole number of pages"));
         }
         let base = imp::reserve(len)?;
-        Ok(Self { base, len, floor, accessible: AtomicUsize::new(floor) })
+        let (accessible, readable) = (AtomicUsize::new(floor), AtomicUsize::new(floor));
+        Ok(Self { base, len, floor, accessible, readable })
+    }
+
+    /// Maps `len` bytes of `file` from `offset`, privately: what is written to the mapping
+    /// stays in it. The bytes can be read and written until the mapping is made
+    /// executable. `None` on a host where the engine does not map files; the caller then
+    /// reads the file.
+    pub(crate) fn map_file(file: &std::fs::File, offset: u64, len: usize) -> io::Result<Option<Self>> {
+        let Some(whole) = round_to_pages(len).filter(|whole| *whole > 0) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "nothing to map"));
+        };
+        if !offset.is_multiple_of(page_size() as u64) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not at a page of the file"));
+        }
+        let Some(base) = imp::map_file(file, offset, whole)? else { return Ok(None) };
+        let (accessible, readable) = (AtomicUsize::new(whole), AtomicUsize::new(whole));
+        Ok(Some(Self { base, len: whole, floor: 0, accessible, readable }))
     }
 
     /// The address of the first byte.
@@ -117,6 +136,7 @@ impl Mapping {
         let start = unsafe { self.base.add(old) };
         imp::commit(start, extra)?;
         self.accessible.store(len, Ordering::Release);
+        self.readable.store(len, Ordering::Release);
         Ok(())
     }
 
@@ -125,15 +145,30 @@ impl Mapping {
         self.accessible.store(self.floor, Ordering::Release);
         imp::protect_executable(self.base, self.len)?;
         icache::flush(self.base, self.len);
+        self.readable.store(self.len, Ordering::Release);
         Ok(())
     }
 
+    /// Makes the whole mapping readable, or inaccessible again. For a mapping that holds
+    /// nothing and is there to fault: nothing of it is ever read or written through the
+    /// methods below.
+    pub(crate) fn set_readable(&self, readable: bool) -> io::Result<()> {
+        if self.accessible() != self.floor || self.readable.load(Ordering::Acquire) != self.floor {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the mapping holds data"));
+        }
+        imp::protect_page(self.base, self.len, readable)
+    }
+
     fn range(&self, offset: usize, len: usize) -> Option<NonNull<u8>> {
+        self.range_below(offset, len, self.accessible())
+    }
+
+    fn range_below(&self, offset: usize, len: usize, limit: usize) -> Option<NonNull<u8>> {
         let end = offset.checked_add(len)?;
-        if offset < self.floor || end > self.accessible() {
+        if offset < self.floor || end > limit {
             return None;
         }
-        // SAFETY: `offset <= end <= accessible <= self.len`.
+        // SAFETY: `offset <= end <= limit <= self.len`.
         Some(unsafe { self.base.add(offset) })
     }
 
@@ -150,9 +185,10 @@ impl Mapping {
         Some(())
     }
 
-    /// Copies from `offset` into `bytes`. Refused unless the whole range is accessible.
+    /// Copies from `offset` into `bytes`. Refused unless the whole range can be read: it
+    /// is accessible, or the mapping is code.
     pub(crate) fn read(&self, offset: usize, bytes: &mut [u8]) -> Option<()> {
-        let src = self.range(offset, bytes.len())?;
+        let src = self.range_below(offset, bytes.len(), self.readable.load(Ordering::Acquire))?;
         if bytes.is_empty() {
             return Some(());
         }

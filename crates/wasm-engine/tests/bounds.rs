@@ -244,7 +244,7 @@ impl Fixture {
                     Err(Error::Trap(trap)) => Some(trap),
                     Err(other) => panic!("{what}: {other}"),
                 };
-                assert_eq!(trap.map(|trap| trap.code()), wanted, "{what}");
+                assert_eq!(trap.as_ref().map(|trap| trap.code()), wanted, "{what}");
                 traps += usize::from(trap.is_some());
                 let address = trap.and_then(|trap| trap.fault_address());
                 match (wanted, self.fault(access, *index)) {

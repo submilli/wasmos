@@ -136,6 +136,7 @@ fn resumes_on_another_host_thread() {
         thread = back;
         match progress {
             Progress::Suspended => steps += 1,
+            Progress::Yielded => panic!("a thread without a deadline yielded"),
             Progress::Returned(values) => break values,
         }
     };
@@ -171,7 +172,7 @@ fn a_host_function_calls_back_into_the_guest() {
     let via_host = f.func("via-host");
     assert_eq!(thread.call(via_host, &[Val::I32(0)]).unwrap(), vec![Val::I32(49)]);
     // A trap of the inner call goes out through the host function and the outer call.
-    let trap = *thread.call(via_host, &[Val::I32(1)]).unwrap_err().as_trap().unwrap();
+    let trap = thread.call(via_host, &[Val::I32(1)]).unwrap_err().as_trap().unwrap().clone();
     assert_eq!(trap.code(), TrapCode::MemoryOutOfBounds);
     assert_eq!(trap.fault_address(), Some(0xffff_ffff));
     assert_eq!(thread.call(via_host, &[Val::I32(0)]).unwrap(), vec![Val::I32(49)]);
@@ -223,6 +224,7 @@ fn many_threads_are_suspended_at_once() {
     while !threads.is_empty() {
         threads.retain_mut(|(n, thread)| match thread.resume().unwrap() {
             Progress::Suspended => true,
+            Progress::Yielded => panic!("a thread without a deadline yielded"),
             Progress::Returned(values) => {
                 assert_eq!(values, vec![Val::I32((1..=*n).sum())]);
                 false

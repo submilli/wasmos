@@ -16,7 +16,7 @@ use crate::context::Pair;
 use crate::error::Error;
 use crate::func::{FuncData, HostFunc};
 use crate::instance::InstanceData;
-use crate::thread::{Pending, ThreadState};
+use crate::thread_state::{Pending, ThreadState};
 use crate::val::Slot;
 
 /// An entry trampoline: `fn(code, context, thread context, values) -> status`.
@@ -35,7 +35,9 @@ pub(crate) fn invoke(thread: &ThreadState, func: &FuncData, slots: &mut [Slot]) 
         return Err(Error::Internal("a call from outside the thread's stack"));
     }
     let entry = thread.store().engine().trampolines(&func.ty)?.entry;
-    // An entry inside a host function leaves the outer entry's frame as it found it.
+    // An entry inside a host function is one more inside the others, up to the limit.
+    thread.enter()?;
+    // It leaves the outer entry's frame as it found it.
     let outer = thread.entry();
     // SAFETY: `entry` is the address of the entry trampoline the engine published for this
     // function's type, whose code stays mapped for as long as the type's record, which
@@ -48,6 +50,7 @@ pub(crate) fn invoke(thread: &ThreadState, func: &FuncData, slots: &mut [Slot]) 
     // (`docs/wasm-engine.md` §3.4), and a trap comes back as the status.
     let status = unsafe { entry(func.code, func.context, thread.address(), slots.as_mut_ptr()) };
     thread.set_entry(outer);
+    thread.leave();
     if status == 0 {
         Ok(())
     } else {
@@ -105,6 +108,7 @@ pub(crate) struct Builtins {
     table_copy: extern "C" fn(*const Pair, *const ThreadState, u32, u32, u64, u64, u64) -> i32,
     table_init: extern "C" fn(*const Pair, *const ThreadState, u32, u32, u64, u32, u32) -> i32,
     elem_drop: extern "C" fn(*const Pair, *const ThreadState, u32),
+    safepoint: extern "C" fn(*const Pair, *const ThreadState, i32) -> i32,
 }
 
 const _: () = assert!(size_of::<Builtins>() == builtin::COUNT * size_of::<usize>());
@@ -118,6 +122,7 @@ const _: () = assert!(offset_of!(Builtins, table_fill) == builtin::TABLE_FILL as
 const _: () = assert!(offset_of!(Builtins, table_copy) == builtin::TABLE_COPY as usize * 8);
 const _: () = assert!(offset_of!(Builtins, table_init) == builtin::TABLE_INIT as usize * 8);
 const _: () = assert!(offset_of!(Builtins, elem_drop) == builtin::ELEM_DROP as usize * 8);
+const _: () = assert!(offset_of!(Builtins, safepoint) == builtin::SAFEPOINT as usize * 8);
 
 static BUILTINS: Builtins = Builtins {
     memory_grow,
@@ -130,6 +135,7 @@ static BUILTINS: Builtins = Builtins {
     table_copy,
     table_init,
     elem_drop,
+    safepoint,
 };
 
 /// The address of the table of builtins.
@@ -268,4 +274,14 @@ extern "C" fn table_init(
 extern "C" fn elem_drop(context: *const Pair, _thread: *const ThreadState, seg: u32) {
     // SAFETY: compiled code passes its live instance context.
     unsafe { instance_of(context) }.drop_elem(seg);
+}
+
+/// The slow half of a safepoint (`docs/wasm-engine.md` §3.7). The thread may switch off
+/// its stack in here and come back on another host thread.
+extern "C" fn safepoint(_context: *const Pair, thread: *const ThreadState, can_poll: i32) -> i32 {
+    // SAFETY: compiled code passes on the thread context it was entered with, which
+    // `invoke` made from a `&ThreadState` that outlives the call; `ThreadState` starts with
+    // the context (`#[repr(C)]`).
+    let thread = unsafe { &*thread };
+    thread.at_safepoint(can_poll != 0)
 }

@@ -25,6 +25,9 @@ pub enum CompileError {
     UnsupportedHost(String),
     /// Cranelift refused a function.
     Codegen(String),
+    /// A body that is not WebAssembly was refused: by the embedder's source, or because
+    /// what the source built is not a function.
+    Body(String),
     /// The compiler found its own state wrong. A bug in the engine, reported, not a panic.
     Internal(&'static str),
 }
@@ -41,6 +44,7 @@ impl fmt::Display for CompileError {
             Self::TooLarge(what) => write!(f, "{what} is too large"),
             Self::UnsupportedHost(why) => write!(f, "unsupported host: {why}"),
             Self::Codegen(why) => write!(f, "code generation failed: {why}"),
+            Self::Body(why) => write!(f, "a function body was refused: {why}"),
             Self::Internal(why) => write!(f, "internal compiler error: {why}"),
         }
     }

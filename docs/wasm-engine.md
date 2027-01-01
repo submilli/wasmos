@@ -1,14 +1,14 @@
 # The Wasm engine
 
-Status: written 2026-12-31 with the first step of the engine (SUB-2931, under SUB-2930), and changed with SUB-2934 (`memory64`, tail calls, the atomic instructions), SUB-2933 (the small proposals: mutable globals, sign extension, saturating conversions, multi-value, extended constants, bulk memory, reference types), and SUB-2935 (fixed-width 128-bit SIMD). What this document describes as built is in `crates/wasm-compile` and `crates/wasm-engine` and is tested; what it describes as left room for is marked so. `wasmos-vm` does not use the engine yet: it runs on Wasmtime until the engine has what the kernel needs. This document is changed by the issue that changes the engine, not reviewed ahead of it.
+Status: written 2026-12-31 with the first step of the engine (SUB-2931, under SUB-2930), and changed with SUB-2934 (`memory64`, tail calls, the atomic instructions), SUB-2933 (the small proposals: mutable globals, sign extension, saturating conversions, multi-value, extended constants, bulk memory, reference types), SUB-2935 (fixed-width 128-bit SIMD), and SUB-2937 (what an embedder needs beyond WebAssembly: bodies that are not Wasm, thread-scoped globals, safepoints, what a trap says of its fault, redirected faults, a memory provider and a limiter, a code cache). What this document describes as built is in `crates/wasm-compile` and `crates/wasm-engine` and is tested; what it describes as left room for is marked so. `wasmos-vm` does not use the engine yet: it runs on Wasmtime until the engine has what the kernel needs. This document is changed by the issue that changes the engine, not reviewed ahead of it.
 
 | Topic | Section |
 |---|---|
 | What the engine is, and is not | [1](#1-what-it-is) |
-| The module model | [2](#2-the-module-model) |
+| The module model, and what a module has beyond WebAssembly | [2](#2-the-module-model) |
 | The contract between compiled code and the runtime | [3](#3-the-contract) |
 | The embedding API, stores and handles | [4](#4-the-embedding-api) |
-| Compiling, linking, publishing code | [5](#5-from-a-binary-to-code-that-runs) |
+| Compiling, linking, publishing code; the code cache; bodies that are not Wasm | [5](#5-from-a-binary-to-code-that-runs) |
 | Threads | [6](#6-threads) |
 | Traps | [7](#7-traps) |
 | Where `unsafe` is | [8](#8-unsafe) |
@@ -23,7 +23,7 @@ Status: written 2026-12-31 with the first step of the engine (SUB-2931, under SU
 
 A WebAssembly engine of our own: it validates a module, compiles it with Cranelift, and runs it. It is small because it does one thing in one way. There is one compiler and no interpreter, one way to lay a memory out, one calling convention, and no component model, no WASI, no async runtime and no pooling allocator.
 
-It knows nothing of WasmOS. Its names are the specification's (`Module`, `Instance`, `Memory`, `Trap`), and it depends on no other crate of this workspace. What WasmOS needs from an engine that WebAssembly does not have (memory whose pages the kernel protects, a thread frozen in the middle of a call and continued in another process) is to be asked of it through its API, by later issues, as things any embedder could want.
+It knows nothing of WasmOS. Its names are the specification's (`Module`, `Instance`, `Memory`, `Trap`), and it depends on no other crate of this workspace. What WasmOS needs from an engine that WebAssembly does not have is asked of it through its API, as things any embedder could want: a function whose body is not Wasm, a global with a value for each thread, a thread that can be made to yield, poll or stop, a trap that says where the thread was, a memory the embedder provides, a compiled module in a file. Each is a mechanism an embedder switches on (§2.1), and none has a name of WasmOS's. A module with none switched on is compiled and run exactly as before: the specification's suite is run both ways (§9.1).
 
 Two properties are in it from the start, because they cannot be added later without changing everything:
 
@@ -50,6 +50,24 @@ A constant expression (`ConstExpr`) is a sequence of `ConstOp` instructions: the
 
 One thing is derived: the set of **escaping functions**, those named by an export, the start function, a global initializer, or any element segment (active, passive, or declarative). Only they can be called through a reference or from outside, so only they get a function record (§3.3).
 
+### 2.1 What a module has beyond WebAssembly
+
+`ModuleDesc::extensions` (`Extensions`) is everything a module can have that the specification does not, and it is empty unless an embedder asked:
+
+| Extension | What it says | Section |
+|---|---|---|
+| `thread_globals` | which of the module's mutable globals, imported or defined, have a value for each thread | §3.8 |
+| `poll` | the function compiled code calls at a safepoint when a poll was asked for | §3.7 |
+| `unpolled` | the functions whose entry runs no poll | §3.7 |
+
+For a Wasm binary the embedder names them in `ModuleOptions` (`options.rs`): every mutable global the module defines, imported globals by module and name, the poll by the name of an export or of an imported function, the unpolled functions by export name. A name the module does not have asks for nothing, and a poll that is not of type `[] -> []` is none; only an immutable global named as thread-scoped is an error. Everything else an embedder switches on is the engine's (`Config`) or a store's (`StoreOptions`), and is listed where it is described: safepoints and the safepoint page (§3.7), what a trap captures (§7.4), source locations (§7.4), the cap on nested entries (§6.6), a memory provider and a limiter (§4.6).
+
+Extensions are part of what is compiled. They are decided when the module is compiled, not when it is instantiated, because compiled code differs: a thread-scoped global is read from another place. The issue had the embedder say which globals are thread-scoped for an instance; it says so for the module, and every instance of it is the same.
+
+### 2.2 Where a description comes from
+
+From a Wasm binary, by the parser (`parse.rs`), which fills a `ModuleDesc` in and after which nothing reads the binary. Or from the embedder, which makes the structure itself and gives the bodies of its functions some other way (§5.5). A description the embedder made is as untrusted as a binary: `ModuleDesc::validate` (`validate.rs`) checks what the parser's validator would have (the imports against the index spaces and their counts, every type index, the limits, at most one memory, the type of every constant expression, exports that are unique, the start function's type, the segments, and that the extensions name mutable globals and a poll of the right type), and a description that fails is a `CompileError`.
+
 A function type has an identifier that is the same across the whole engine: `Engine` interns every type it compiles (`engine.rs`). An indirect call compares two identifiers and nothing else, and so works between modules.
 
 ## 3. The contract
@@ -70,7 +88,7 @@ The host never calls such a function directly and is never called by one directl
 
 ### 3.2 The thread context
 
-One per `Thread`, an array of 8-byte words. Compiled code knows the first five:
+One per `Thread`, an array of 8-byte words. Compiled code knows the first nine:
 
 | Offset | Word | Use |
 |---|---|---|
@@ -79,8 +97,12 @@ One per `Thread`, an array of 8-byte words. Compiled code knows the first five:
 | 16 | entry stack pointer | Of the innermost call from the host into compiled code. |
 | 24 | entry frame pointer | Of the same call. |
 | 32 | entry program counter | Where that call continues if the code it called traps. |
+| 40 | epoch address | The address of the engine's epoch counter (§3.7). The same for every thread of the engine, and never changes. |
+| 48 | deadline | The epoch at which the thread stops at a safepoint: all ones for never, zero while something is asked of the thread (§3.7). |
+| 56 | globals | The address of the thread's block of thread-scoped globals (§3.8). Never changes. |
+| 64 | safepoint page | The address of the thread's safepoint page, or zero if threads have none (§3.7). Never changes. |
 
-The thread context is the parameter Cranelift is told is the `VMContext`, which is what lets its prologue load the stack limit from offset 0. The runtime keeps more after these words (`ThreadState` in `thread.rs` is `#[repr(C)]` and starts with them).
+The thread context is the parameter Cranelift is told is the `VMContext`, which is what lets its prologue load the stack limit from offset 0. The runtime keeps more after these words (`ThreadState` in `thread_state.rs` is `#[repr(C)]` and starts with them).
 
 The three entry words are a stack: an entry trampoline saves the old values in its own frame, writes its own, and puts the old ones back when the call returns or traps. So a host function that calls back into a module nests correctly, and a trap always unwinds to the innermost entry.
 
@@ -99,7 +121,7 @@ One per instance, an array whose shape `InstanceLayout` computes from the module
 | defined globals | 16 bytes | the cell itself |
 | function records | 32 bytes | one per escaping function |
 
-A **global** is a 16-byte cell, aligned to 16, so that a 128-bit value will fit without the layout changing. A global the module defines is in its context; an imported one is reached through its address, which is the cell in the exporting instance or one the embedder made.
+A **global** is a 16-byte cell, aligned to 16, so that a 128-bit value will fit without the layout changing. A global the module defines is in its context; an imported one is reached through its address, which is the cell in the exporting instance or one the embedder made. A thread-scoped global has no cell in any instance: the same word of the context holds where its cell is in a thread's block (§3.8).
 
 A **function record** is what a function reference is the address of: code address, context, type identifier. A table element is such an address, or 0 for none. `call_indirect` compares the index (of 32 or 64 bits, as the table's type says, and never cut to fewer) with the table's length (`UndefinedElement`), loads the element and tests it for 0 (`UninitializedElement`), compares the record's type identifier with the one the instance has for the type it expects (`IndirectCallTypeMismatch`), and calls the record's code with the record's context. A host function has a record of the same shape, whose code is a host trampoline and whose context is the host function itself.
 
@@ -107,7 +129,7 @@ The length of a table or a memory is not in the context but behind an address in
 
 A **tail call** (`return_call`, `return_call_indirect`) is the same call with Cranelift's `return_call` in place of `call`: the callee takes the caller's frame and returns to the caller's caller. Because every function has the one shape of §3.1, the callee can be anything a call can go to (a function of the module, of another instance with that instance's context, a host function's trampoline), and a callee with more arguments than its caller takes the room for them and gives it back. A chain of tail calls is therefore as deep as one call: `tail_calls.rs` runs chains of millions in a stack that holds a few thousand frames, and finds the stack limit exactly where it is without them. Nothing else had to change. The stack limit is compared in the callee's prologue like in any function; the checks of a table element are made by the function that makes the tail call, before it gives its frame up, so they trap in it; and a trap does not walk frames (§3.5), so it does not care which are gone.
 
-The **builtins** (`layout::builtin`) are `memory.grow`, `memory.copy`, `memory.fill`, `memory.init`, `data.drop`, `table.grow`, `table.fill`, `table.copy`, `table.init`, and `elem.drop`. Builtins are called in the host's C convention through the table the header points at, with the two contexts as their first arguments. Bulk memory helpers ask `MemoryData::may_read` / `may_write` before touching memory so they never fault in host code (the hook point for the embedder's memory-provider trait). Builtins that can trap return a non-zero status and compiled code traps immediately after.
+The **builtins** (`layout::builtin`) are `memory.grow`, `memory.copy`, `memory.fill`, `memory.init`, `data.drop`, `table.grow`, `table.fill`, `table.copy`, `table.init`, `elem.drop`, and the slow half of a safepoint (§3.7). Builtins are called in the host's C convention through the table the header points at, with the two contexts as their first arguments. The bulk memory helpers check a range against the memory's length before they touch it, so they never fault in host code, and touch a memory the embedder provides only through its provider (§4.6). Builtins that can trap return a non-zero status and compiled code traps immediately after.
 
 ### 3.4 Memory
 
@@ -136,7 +158,7 @@ With the defaults the first form is every access whose offset is below 4 GiB, wh
 3. The guard after it is at least `Config::memory_guard`, the largest `offset + size` that compiled code leaves to it.
 4. Nothing in the reservation past the memory's length, and nothing in the guard, is accessible; and the memory never moves.
 
-`Engine::new` refuses a configuration whose plan is not one (1 to 3; `Error::Arguments`), before anything is compiled. `MemoryData::new`, the one place a memory is made, asks `MemoryPlan::admits` about the mapping it is about to make, so a memory that compiled code could be wrong about does not exist; when a memory comes from the embedder (pages it protects, §11), that is where it will be asked too. 4 is what a `Mapping` is.
+`Engine::new` refuses a configuration whose plan is not one (1 to 3; `Error::Arguments`), before anything is compiled. `MemoryData::new`, the one place a memory is made, asks `MemoryPlan::admits` about the mapping it is about to make, so a memory that compiled code could be wrong about does not exist; a memory that comes from the embedder's provider (§4.6) is asked there too, about the layout the provider says it has, and is refused if the plan does not admit it. 4 is what a `Mapping` is, and for a provider's memory the provider's promise.
 
 A store across the end of a memory has to write nothing. The engine relies on the processor for that: the end of a memory is a page boundary, and a store that crosses into a page that is not accessible faults before any byte is written. That holds on x86-64. The arm64 architecture allows a processor to have written the bytes of the accessible page when it faults on the other; the processors the engine was run on (Apple's, and the Linux arm64 runner of CI) do not, upstream's translator relies on the same, and `traps.rs`, `bounds.rs` and `memory_trap.wast` test it on each host. If a processor is found that does write them, the fix is a probe of the store's last byte before the store, in the one function above.
 
@@ -184,9 +206,43 @@ The compiler returns the sites with the code (`Code::traps`). When code is publi
 
 ### 3.7 Safepoints
 
-A safepoint is a place where compiled code can be asked something: the start of every function and the start of every loop's body. Every path through compiled code that does not end reaches one again and again. The translator calls `FuncEnv::safepoint` at each, and in this step that function emits nothing: the only check there is, the stack limit, is in the prologue.
+A safepoint is a place where compiled code can be asked something: the start of every function and the start of every loop's body. Every path through compiled code that does not end reaches one again and again. The translator calls `FuncEnv::safepoint` (`translate/env/state.rs`) at each. With `Config::safepoints` off, which is the default, that function emits nothing, and the only check there is, the stack limit, is in the prologue. With it on, a safepoint is:
 
-It is where later checks go: fuel (load the counter from the thread context, subtract, trap or call out when it is spent) and a request to stop (a word of the thread context another host thread can set).
+```
+epoch    = load [load thread.epoch_address]      ; the address is loaded once per function
+deadline = load thread.deadline
+if epoch >= deadline: slow
+```
+
+Two loads and a compare, with everything else out of line in a block marked cold. (The issue asks for a load and a compare. A deadline that is compared with a counter every thread shares needs the counter, which is a second load; the design with one word per thread, which some other host thread decrements, needs a registry of threads and a lock in the ticker. The second load is of a line every thread reads and only the ticker writes.)
+
+The **epoch** is a counter of the engine (`Engine::increment_epoch`), which an embedder advances from a timer. A thread's **deadline** is an epoch (`Thread::yield_after(Some(ticks))`, or `None` for never, which is how a thread starts). The deadline word holds it, except while something is asked of the thread, when it holds zero, so that the one comparison finds both.
+
+The **slow half** is a builtin (`ThreadState::at_safepoint` in `safepoint.rs`), which answers what compiled code does next:
+
+| What was asked | What happens |
+|---|---|
+| a trap (`ThreadHandle::request_trap`) | The call ends with the trap `Interrupted`. |
+| the deadline passed, or a yield (`ThreadHandle::request_yield`) | The thread switches off its stack inside the builtin, and `start` or `resume` returns `Progress::Yielded`. Resumed, on any host thread, it goes on where it was. A deadline is for once: after it fired the thread has none until the embedder sets the next. |
+| a poll (`ThreadHandle::request_poll`) | Compiled code runs the poll action of the function it is in: a call of the module's poll function (`Extensions::poll`, named by the embedder, §2.1), or for a body that takes the poll itself a jump to a block of its own (§5.5). |
+
+A `ThreadHandle` is how another host thread asks; it holds nothing alive. Whoever asks sets a flag and then zeroes the deadline word; the thread, at a safepoint, puts its deadline back into the word and then takes the flags. In either order of the two a request is seen: at worst a safepoint finds the word zero and no flag, and goes on.
+
+The poll function does not poll itself, and a function named `unpolled` runs no poll at its entry (its loops do): that is for the functions that run before a thread is ready for one. A poll that is asked for where nothing can run it (a module without a poll function, an unpolled entry) is not lost and not an error: it stays asked, and every safepoint takes the slow half until one can run it.
+
+**A safepoint by a fault.** A body given as machine code (§5.5) need not compare anything. With `Config::safepoint_page`, every thread has a page whose address is in its context, which can be read unless something is asked of the thread (a poll, a yield, a trap; not a deadline, which only the comparison finds). Such code reads the page where it wants a safepoint, lists that instruction as a redirected fault (§7.5), and in the stub the fault goes to calls the slow half, which makes the page readable again before it looks at what was asked. `tests/faults.rs` does exactly this.
+
+Fuel (§11) would be one more check at the same places.
+
+### 3.8 Thread-scoped globals
+
+A thread-scoped global has a value for each thread of its store, not one for the instance. Compiled code reads it from the thread it runs on: the word of the instance context that would hold the global's cell (or, for an import, the cell's address) holds the **offset** of the global's cell in a thread's block, and the address of the block is a word of the thread context (§3.2). An access is two more loads than one of an ordinary global, both of words that never change, and a switch between threads writes nothing.
+
+Which globals are thread-scoped is the embedder's to say: mutable globals of a module (`Extensions::thread_globals`, §2.1), and globals it defines for a store itself (`Global::new_thread_scoped`). A store gives each a place in the block, the same for every thread; a block has room for `Config::thread_globals` of them (4096 by default), as address space that is committed as it is used. An import has to agree: a module that reads an import from the thread can be given only a thread-scoped global, and one that reads a cell only an ordinary one (`Error::Link` otherwise), because the two are read differently.
+
+A thread starts with each global's **initial value**: the initialiser of the module that defines it, or what the embedder gave. A global that is made while threads live is written into each of their blocks at once, so a thread made before a module was instantiated finds its globals initialised. The embedder sets a thread's values before it first runs and reads them after it stops (`Thread::global`, `Thread::set_global`, `Caller::global`, `Caller::set_global`), or copies all of them from another thread (`Thread::copy_globals_from`). `Global::get` and `Global::set` on such a global are the initial value: what a thread made from now on starts with. A start function runs on the thread the module was instantiated on, and what it writes to such a global is that thread's.
+
+**The one place this differs from instances of their own.** If every thread had an instance of its own, a function reference would carry its instance, and a call through a table would run on the values of the thread whose instance the function is of. Here there is one instance: a function reference in a shared table runs on the values of the thread that calls it. `thread_globals.rs` has two threads call the same table element and read different values.
 
 ## 4. The embedding API
 
@@ -194,9 +250,9 @@ It is where later checks go: fuel (load the counter from the thread context, sub
 
 ### 4.1 `Engine` and `Module`
 
-`Engine::new(&Config)` makes a compiler for the host's processor and the tables an engine shares: interned types and their trampolines. `Config` is the memory guard and the reservation of a memory indexed by `i64` (§3.4), the size of a thread's stack and how much of it is kept for the host (§6.2), and `baseline`, which compiles for the least processor of the architecture and exists so that tests reach the code an old x86-64 gets.
+`Engine::new(&Config)` makes a compiler for the host's processor and the tables an engine shares: interned types and their trampolines. `Config` is the memory guard and the reservation of a memory indexed by `i64` (§3.4), the size of a thread's stack and how much of it is kept for the host (§6.2), `baseline`, which compiles for the least processor of the architecture and exists so that tests reach the code an old x86-64 gets, and what an embedder switches on for the whole engine: `safepoints` and `safepoint_page` (§3.7), `thread_globals`, the room of a thread's block (§3.8), `entry_depth` (§6.6), `locations` and `capture` (§7.4).
 
-`Module::new(&engine, bytes)` validates, compiles, links and publishes (§5). A `Module` is the code at an address, shared by every instance of it in every store of the engine, and freed when the last of them is gone. `imports()` and `exports()` give names and types.
+`Module::new(&engine, bytes)` validates, compiles, links and publishes (§5). `Module::with_options` does the same with the extensions the embedder names (§2.1), `Module::from_desc` compiles a module that is described by a structure (§5.5), and `Module::save` and `Module::load` are the code cache (§5.4). `Module::id()` is a number no other module of the process has, which a frame of a trap names its module by. A `Module` is the code at an address, shared by every instance of it in every store of the engine, and freed when the last of them is gone. `imports()` and `exports()` give names and types.
 
 ### 4.2 Values and types
 
@@ -204,7 +260,7 @@ It is where later checks go: fuel (load the counter from the thread context, sub
 
 ### 4.3 `Store` and handles
 
-A `Store` owns everything that is instantiated in it: instances, the functions, tables, memories and globals they define, and those the embedder makes (`Func::new`, `Memory::new`, ...). It is cheap to clone and every clone is the same store. It is not an exclusive borrow: every method of the API takes `&Store`, and the objects of a store are reached under a lock that is held only while one is looked up, never while code runs.
+A `Store` owns everything that is instantiated in it: instances, the functions, tables, memories and globals they define, and those the embedder makes (`Func::new`, `Memory::new`, ...). It is cheap to clone and every clone is the same store. It is not an exclusive borrow: every method of the API takes `&Store`, and the objects of a store are reached under a lock that is held only while one is looked up, never while code runs. `Store::with(&engine, StoreOptions)` makes one whose memories are the embedder's or whose allocations the embedder decides (§4.6).
 
 Compiled code holds addresses: of a memory's first byte, of a function record, of a global's cell. None is counted. They are valid for one reason: **a store frees nothing while it lives**, and code runs only on a `Thread`, which holds its store. When the last clone of a store and its last thread are dropped, everything in it is freed together: the memories' reservations, the contexts, and each module's code if no other store uses the module.
 
@@ -238,7 +294,20 @@ A handle to an instance names the instance's context and what it is linked to. A
 - `caller.call(func, args)`, to call back into a module on the same thread and stack;
 - `caller.suspend()`, to give the host thread back (§6.3).
 
+- `caller.instantiate(&module, imports)`, to add a module to the store while it runs, with its start function on this thread (§5.5);
+- `caller.global` and `set_global` for the thread's values of thread-scoped globals (§3.8), `caller.yield_after` and `caller.handle()` (§3.7).
+
 It returns `Ok(())`, a `Trap` of its own, or any error (`Error::host`), which comes out of the outermost `Thread::call` as it is. A panic in it is caught at the boundary, carried past the compiled frames as a trap, and resumed on the embedder's side.
+
+### 4.6 What an embedder takes over from a store
+
+`StoreOptions` (`provider.rs`) has two traits, both optional.
+
+**`MemoryProvider`: who provides a memory.** `new_memory(type, layout)` is asked for every memory of the store, a module's and one the embedder makes, with the layout compiled code assumes (the reservation and the guard of §3.4), and answers a `LinearMemory`: its base, its reservation and guard, its length, and how to grow it. `MemoryData::new` asks `MemoryPlan::admits` about what it was given, and refuses a memory of another layout (`Error::Arguments`): that check is the engine's, and what it cannot check (that nothing past the length is accessible, that the memory never moves) is the provider's promise.
+
+Compiled code reads and writes such a memory directly, as any memory. **The engine never does, except through the provider**: `memory.copy`, `memory.fill`, `memory.init`, a data segment and `Memory::read` and `write` call `LinearMemory::read`, `write`, `fill` and `copy_within`, each of which answers whether the whole range may be touched. So a provider that protects pages inside a memory, or takes a lock around an access, decides what the engine's own accesses see; a range it refuses is `MemoryOutOfBounds` in a bulk instruction and an error from the API. `memory.grow` asks `grow_to`, and the length word compiled code reads is changed after the provider has grown.
+
+**`Limiter`: who is asked before the engine allocates for a store.** `allow(what, bytes)` for an instance (its context and what it keeps of its segments), a table at the length it starts with, a table's growth, and a thread's stack. A refusal is `Error::Resource`, or for a table that grows the -1 of `table.grow`. A store frees nothing while it lives but a thread's stack, so what was allowed is given back (`release`) in two places: a stack with its thread, everything else with the store; and at once for what then was not made (an instance whose table was refused). Memories are not the limiter's: whoever wants to bound them provides them.
 
 ## 5. From a binary to code that runs
 
@@ -258,13 +327,44 @@ Functions are compiled in parallel, on as many threads as the host has processor
 
 What cannot be resolved without an address is one kind of thing: a **libcall**, a function of the runtime that compiled code calls where the processor has no instruction (rounding, on an x86-64 without SSE4.1). The text holds an 8-byte slot for each, and the artifact lists them (`Code::libcalls`).
 
-The result is an `Artifact`: the module's description, the layout of its context, the text, the offset of each function, the trap sites. It is plain data. Nothing in it is an address yet, which is what will let it be stored and loaded again.
+The result is an `Artifact`: the module's description, the layout of its context, the text, the offset of each function, the trap sites, and what only some modules have: redirections (§7.5) and source locations (§7.4). It is plain data. Nothing in it is an address yet, which is what lets it be stored and loaded again (§5.4).
 
 ### 5.3 Publish
 
 `code.rs`: map the text readable and writable, copy it, write the address of each libcall into its slot, make the mapping readable and executable, flush the instruction cache, and only then enter the trap sites into the process's table (§7.2). A page is never writable and executable at once. Dropping a module removes its sites from the table and then unmaps.
 
 The instruction cache matters on arm64: on Linux the engine runs the `dc cvau` / `ic ivau` sequence with `dsb` and `isb` itself, on macOS it calls `sys_icache_invalidate`, on Windows `FlushInstructionCache`.
+
+### 5.4 The code cache
+
+`Module::save(writer)` (or `save_to(path)`) writes a compiled module, and `Module::load(&engine, path)` makes a module of such a file without compiling (`cache.rs`, `serialize.rs`). The file is a header of six 64-bit words (a magic number, the engine's fingerprint, the length of the description, the offset and the length of the text, a sum of the description), the description (`Artifact::encode`: everything of the artifact but its text), zeros up to a multiple of 64 KiB, and the text.
+
+- **The fingerprint** (`Engine::fingerprint`) is a hash of the build of both crates (`build.rs` of each hashes its sources and manifest), the target, every Cranelift setting, and the settings of the engine that change what compiled code is (the memory plan, `baseline`, `safepoints`, `locations`). Settings of the runtime alone (a stack's size, what a trap captures) are not in it. A file with another fingerprint, or that is not such a file at all, is a **miss, not an error**: `load` returns `Ok(None)` and the embedder compiles. A file with the right fingerprint that is cut short or whose description does not match its sum is an error.
+- **The text is mapped, not read**, on Linux and macOS: privately, so the addresses of the libcalls are written into the mapping and never reach the file, then made executable. The pages of the text that hold no libcall slot stay shared with the file and with every other process that maps it. The file must not be written while a module of it lives; replace it by renaming a new one over it. On Windows the engine does not map files yet and reads the text into memory of its own; the module is the same, and only the copy is not saved.
+- The description is decoded and validated as one an embedder made (§2.2), and the data segments in it are copied out of the file; what is not copied is the code.
+- **A file that is loaded is trusted as native code is.** The fingerprint keeps the engine from running code that assumes another layout. It is not a signature: the engine does not and cannot check that the code is what it would have compiled, and whoever can write the file can run anything in the process. Where the files are kept, and who may write there, is the embedder's to decide.
+
+### 5.5 Bodies that are not WebAssembly
+
+`Module::from_desc(&engine, desc, &source)` compiles a module whose description the embedder made (§2.2) and whose function bodies come from a `FunctionSource` (`body.rs`, `jobs.rs`), in parallel like any other. The source is asked for each function twice at most.
+
+**First for finished machine code** (`machine_code`): a buffer, its alignment, its trap sites, its relocations to other functions of the module (`call` and `jmp` on x86-64, `bl` and `b` on arm64, which the linker resolves), its redirections (§7.5) and its source locations. It is told what it needs to write such code (`MachineCx`): the target and Cranelift's settings for it, the function's signature in the convention of §3.1, the module, the layout of the instance context (where the globals, memories, tables and imported functions are), the memory plan, and whether safepoints are on; the offsets of a thread's context are the constants of `layout::thread`. **The engine does not check such a body; that it is safe is the embedder's to say.** It has to do by itself what a compiled function does for the engine: keep the chain of frame pointers, give every instruction that can fault a trap site, stay above the stack limit, reach a safepoint in every loop, and touch guest memory only inside a memory's reservation and guard.
+
+**Otherwise as Cranelift IR** (`body`), through a `BodyCx`: the builder, positioned after the engine's safepoint of the entry, and a facade that does what a Wasm body can do without saying where anything is:
+
+| | |
+|---|---|
+| `params`, `return_` | the function's parameters, and returning its results in the convention |
+| `heap_addr` | the address of an access to a memory, from `FuncEnv::address` (§3.4), with the flags a load or store of it carries |
+| `global_get`, `global_set` | a global, thread-scoped or not |
+| `call`, `return_call`, `call_indirect`, `return_call_indirect` | calls, with the checks of an indirect one |
+| `loop_header`, `loop_header_with_poll`, `entry_poll` | the safepoint of a loop; for a function that `takes_poll`, the block control goes to when a poll is asked for, at a loop and at the entry |
+| `memory_init` | `memory.init` of a passive data segment |
+| `trap_unreachable`, `stack_limit`, `set_srcloc` | the `unreachable` trap, the thread's stack limit, the source location of what is built next (§7.4) |
+
+A source that builds IR has the builder, so it is as trusted as one that gives machine code; the facade is there so that it need not know the layout, and so that an access it makes through `heap_addr` is bounded by the same function as every other. A body whose blocks do not all end, or that calls with the wrong number of arguments, is a `CompileError::Body`.
+
+**At run time.** Nothing above needs the store to be idle. A host function can compile a module (`Module::from_desc` or `Module::new`) and add it to the store it was called from with `Caller::instantiate`, which runs the start function on the calling thread; the instance's functions are the store's from then on. That is how code that was generated while a program runs becomes code of its store (`custom_bodies.rs`).
 
 ## 6. Threads
 
@@ -287,16 +387,18 @@ Every entry into compiled code on a thread (a call, a host function calling back
 
 ```
 thread.call(func, args) -> Result<Vec<Val>, Error>          run to the end
-thread.start(func, args) -> Result<Progress, Error>         run until it returns or suspends
+thread.start(func, args) -> Result<Progress, Error>         run until it returns, suspends or yields
 thread.resume() -> Result<Progress, Error>                  continue a suspended call
-Progress::{Returned(values), Suspended}
+Progress::{Returned(values), Suspended, Yielded}
 ```
 
 `Caller::suspend()` in a host function switches back to the host thread's own stack, and `start` or `resume` returns `Suspended`. The frames of the call (compiled code, trampolines, the host function) stay on the thread's stack. `resume` switches back, and `suspend` returns `Ok(())` in the host function. `resume` may be called on another host thread than the one that suspended: `Thread` is `Send`, and `threads.rs` moves one between host threads at every step.
 
-`Thread::call` resumes at once whenever the call suspends, for an embedder that has nothing else to run. A thread that is suspended takes no other call (`Error::Busy`).
+A thread that stops at a safepoint (§3.7) is the same to `resume`, and says `Yielded` so that the embedder can tell a thread that waits for something from one that was only made to give the host thread back.
 
-Dropping a suspended thread ends its call: the thread is resumed once with a mark that it is going, `suspend` returns `Error::Cancelled`, every host function the thread calls from then on returns the same, and the frames unwind by the ordinary way of a trap. The destructors of a host function's locals run. The stack is freed when nothing is on it.
+`Thread::call` resumes at once whenever the call suspends or yields, for an embedder that has nothing else to run. A thread that is suspended takes no other call (`Error::Busy`).
+
+Dropping a suspended thread ends its call: the thread is resumed once with a mark that it is going, `suspend` returns `Error::Cancelled`, every host function the thread calls from then on returns the same, a safepoint it had yielded at or reaches ends the call, and the frames unwind by the ordinary way of a trap. The destructors of a host function's locals run. The stack is freed when nothing is on it.
 
 ### 6.4 What a host function may hold across `suspend`
 
@@ -308,11 +410,17 @@ Two threads of one store can run on two host threads at the same time: `threads.
 
 What the engine does not yet do for parallel threads is the subject of SUB-2939: a memory that two threads use at once is an ordinary memory here, with the data races of one except where the module uses the atomic instructions (§3.4), which are atomic on any memory; no thread can wait for another (`memory.atomic.wait` traps); and `memory.grow` from two threads is serialised by the memory's lock. Whether an embedder runs threads in parallel is its choice; nothing in the engine forces one host thread, and nothing promises more than the above.
 
+### 6.6 Calls back from a host function
+
+`Caller::call` runs a function on the calling thread, on the same stack, below the frames of the host function. The callee is compiled code like any other: it can call host functions that suspend, and it can yield at a safepoint, with the host function's frames and the outer compiled frames all still on the stack; resumed, on any host thread, everything returns through them (`embedder.rs`). So §6.4 holds for every host function that calls back, not only for one that calls `suspend`.
+
+All of it shares one stack budget (§6.2), and the nesting has a cap of its own, `Config::entry_depth`, by default 128: one more entry into compiled code inside that many is the trap `StackExhausted`. The cap is there because frames of the host are not measured: a host function's frame is as large as its author made it, and 128 of them have to fit in what the stack limit leaves free only once.
+
 ## 7. Traps
 
 ### 7.1 What comes out
 
-`Error::Trap(Trap)`, where a `Trap` has a `code()` and, for an access outside a memory that the processor caught, a `fault_address()`: **the address is a field, as an offset from the start of the memory**, not text. An access that was refused by a comparison with the memory's length (§3.4: its offset was past the guard) has no address, because no access was made. In a memory indexed by `i64`, an index past the memory's reservation is clamped to it before the access, so the address such a trap has is the reservation's size plus the offset (and the pad of §3.4, where the offset is not a multiple of the access's size), not the index plus the offset: the trap is right and the address says where the access was made.
+`Error::Trap(Trap)`, where a `Trap` has a `code()`, the program counter of the instruction that trapped (`pc()`), what the engine was asked to capture (§7.4), and, for an access outside a memory that the processor caught, a `fault_address()`: **the address is a field, as an offset from the start of the memory**, not text. An access that was refused by a comparison with the memory's length (§3.4: its offset was past the guard) has no address, because no access was made. In a memory indexed by `i64`, an index past the memory's reservation is clamped to it before the access, so the address such a trap has is the reservation's size plus the offset (and the pad of §3.4, where the offset is not a multiple of the access's size), not the index plus the offset: the trap is right and the address says where the access was made.
 
 | Code | When |
 |---|---|
@@ -328,26 +436,46 @@ What the engine does not yet do for parallel threads is the subject of SUB-2939:
 | `UnalignedAtomic` | an atomic access, `wait` or `notify` at an address that is not a multiple of its size |
 | `ExpectedSharedMemory` | `memory.atomic.wait32` or `wait64` on a memory that is not shared, which is every memory for now |
 | `TableOutOfBounds` | `table.get`, `table.set`, `table.fill`, `table.copy`, `table.init`, or an active element segment past the end of the table |
-| `Host` | never seen by the embedder: how a host function's error crosses compiled frames |
+| `Interrupted` | the embedder asked for a trap at a safepoint (§3.7) |
+| `Host` | never seen by the embedder: how a host function's error, and a trap a safepoint raises, cross compiled frames |
 
 ### 7.2 The fault handler
 
 One per process, installed when the first engine is made (`sys/signals.rs`, `sys/veh.rs`).
 
-On Linux and macOS it is a signal handler for `SIGSEGV`, `SIGBUS` (macOS reports an access to a protected page as this), `SIGILL` and `SIGFPE`. On Windows it is a vectored exception handler. Either reads the program counter and the kind of fault from the context the system gives it and asks `traphandler::on_fault`, which is safe code and the same on every host:
+On Linux and macOS it is a signal handler for `SIGSEGV`, `SIGBUS`, `SIGILL` and `SIGFPE`. `SIGBUS` is handled as `SIGSEGV` on both: macOS reports an access to a protected page as it, and on Linux it is what an access to a page of a mapped file past the file's end is, which a memory an embedder provides can be. On Windows it is a vectored exception handler. Either reads the program counter and the kind of fault from the context the system gives it and asks `traphandler::on_fault`, which is safe code and the same on every host:
 
-1. Is a thread of the engine running on this host thread? (A thread-local, set while one is switched to.) If not, the fault is not ours.
-2. Is the program counter a trap site of published code? If not, it is not ours.
+1. Is the program counter a site of published code? If it is the `from` of a redirection, the thread continues at its `to` and nothing else is done (§7.5). If it is not a trap site either, the fault is not ours.
+2. Is a thread of the engine running on this host thread? (A thread-local, set while one is switched to.) If not, the fault is not ours.
 3. If the fault is an access, the site must be one of `MemoryOutOfBounds` and the address must be inside the reservation of a memory; the offset from that memory's base is the fault address. An access fault anywhere else, at a site that is not a memory access, is not ours.
-4. The trap is recorded in the thread, and the handler is told where the thread continues: the program counter, stack pointer and frame pointer in the thread context's entry words.
+4. The trap is recorded in the thread, with what the engine captures of the thread as it is now (§7.4), and the handler is told where the thread continues: the program counter, stack pointer and frame pointer in the thread context's entry words.
 
-The handler writes those three registers into the context and returns, and the system resumes the thread in the entry trampoline's handler block (§3.5). A fault that is not ours goes to the handler that was installed before the engine's, or to the default, so a crash of the host is still a crash.
+The handler writes those three registers into the context (for a redirection the program counter alone) and returns, and the system resumes the thread in the entry trampoline's handler block (§3.5). A fault that is not ours goes to the handler that was installed before the engine's, or to the default, so a crash of the host is still a crash.
 
 The two tables the handler reads (code and its trap sites, memories and their reservations) are process-wide, because a fault says an address and nothing else. They are written under a lock when a module is published or dropped and a memory is made or freed, and read by the handler on a thread that was running compiled code and so holds neither lock.
 
 ### 7.3 After a trap
 
 The thread is as it was before the call: the stack is empty, the entry words are those of the caller, and the thread can be called again. Memory, globals and tables keep what the code wrote before it trapped, as the specification says.
+
+### 7.4 What a trap says of its fault
+
+Always: the code, the program counter, and the fault address where there is one (§7.1). On request (`Config::capture`, for the whole engine):
+
+- **`registers`**: every register of the thread at the fault (`Trap::registers`): the program counter, the stack pointer, the flags (`pstate`, `rflags`), the general registers (`x0` to `x30`; `rax` to `r15` in the order of their numbers) and the vector registers (`v0` to `v31`; `xmm0` to `xmm15`).
+- **`frames`** and **`stack_words`**: the frames of compiled code that were on the stack, innermost first, up to that many (`Trap::frames`). A `Frame` has its program counter (the faulting instruction for the innermost, the return address for the others), stack pointer and frame pointer, the module (`Module::id`), the function's index in it and the offset into the function, the source location of the instruction, and the words of the frame from its stack pointer up to the frame pointer and return address its callee's prologue pushed, as many as there was room for over all frames.
+
+The walk is by the chain of frame pointers, which every compiled function keeps (§5.2) and a body of machine code has to (§5.5), from the faulting frame up to the entry trampoline the trap unwinds to. So the frames are those of the innermost entry: compiled code below a host function that called back is not in them. A trap a host function raises, and one a safepoint raises, are taken where the compiled code that called them was, and have its frames.
+
+It all has to be taken **inside the fault handler**, because when the handler returns the thread continues in its entry trampoline and the frames are gone. Nothing can be allocated there, and there is little stack: a signal is delivered on the host thread's alternate stack where it has one, which on Linux arm64 with musl is 12 KiB of which the kernel's own frame takes 4.7. So a thread of an engine that captures is made with the room (`capture.rs`), as atomics the handler stores into, one register at a time from the host's context (`Machine`), never a register file by value; the handler reads the stack only through `Suspender::peek`, which answers for an aligned address inside the stack of the coroutine this host thread is running and for nothing else; and the trap is made from the buffers afterwards, in ordinary code, which is also where a program counter is looked up in the table of published code.
+
+**Source locations.** A body can record where each of its instructions came from: a body of IR with `BodyCx::set_srcloc`, one of machine code with `MachineCode::locations`, and a Wasm body, with `Config::locations` on, records the offset of each operator in the binary. They are kept with the module's code, cost memory for every module, and are off by default.
+
+The registers and the words of every frame are what an embedder needs to say exactly where a thread was when it stopped. What it does with them is its own: the engine does not copy a thread.
+
+### 7.5 Faults that are not traps
+
+A body of machine code can list **redirections** (`MachineCode::redirects`): pairs of offsets in the body. A fault at the first, of any kind, is not a trap: the handler sets the program counter to the second and returns, with every other register and the stack as they were. Nothing is recorded and nothing unwinds; the code at the second offset, a stub of the same function, decides what the fault meant. That is how such code reaches a safepoint by reading a page (§3.7), and how it can try an access that may fault. Redirections are looked up before trap sites, and only code whose author said so has any: a Wasm body never does.
 
 ## 8. `unsafe`
 
@@ -357,13 +485,13 @@ The runtime crate cannot avoid it. It denies `unsafe_code` for the crate and all
 
 | Module | What is unsafe in it | What the rest of the crate gets |
 |---|---|---|
-| `sys/` | `mmap`/`VirtualAlloc` and protection, reading and writing mapped memory, the signal or exception handler and the registers in its context, the instruction cache | `Mapping`: a range the engine owns, whose every read and write is checked against what was made accessible. `install_fault_handler`, which calls safe code |
-| `stack/` | The switch between stacks (naked functions in assembly on Unix, fibers on Windows), the first frame of a new stack | `Coroutine::resume` and `Suspender::suspend` |
+| `sys/` | `mmap`/`VirtualAlloc` and protection, mapping a file, reading and writing mapped memory, the signal or exception handler and the registers in its context (read, all of them, for a trap that captures; written, three for a trap and one for a redirection), the instruction cache | `Mapping`: a range the engine owns, whose every read and write is checked against what was made accessible. `install_fault_handler`, which calls safe code with the interrupted thread as a `Machine` |
+| `stack/` | The switch between stacks (naked functions in assembly on Unix, fibers on Windows), the first frame of a new stack, reading a word of the running stack | `Coroutine::resume`, `Suspender::suspend`, and `Suspender::peek`, which checks the address and the caller |
 | `entry.rs` | Calling an entry trampoline by address; being called by compiled code (a host function's shim, the runtime builtins) and turning the addresses it passes back into what the runtime put there | `invoke`, which takes a `FuncData` and slices of values |
 
 Everything else (stores, handles, instantiation, threads, the decision whether a fault is a trap, the tables the handler reads) is safe code. The list of files is in `crates/vm/tests/architecture_guards_engine.rs`, and a file with `unsafe` that is not on it fails the build's tests.
 
-What the safe API cannot check is stated where it is: §6.4 (what a host function holds across `suspend`), and that compiled code is trusted to be what the compiler made. Nothing verifies the machine code; the sandbox is the translator, which is why its memory access is one function.
+What the safe API cannot check is stated where it is: §6.4 (what a host function holds across `suspend`), and that compiled code is trusted to be what the compiler made. Nothing verifies the machine code; the sandbox is the translator, which is why its memory access is one function. Three things an embedder can hand the engine are trusted in the same way and are safe only on its word: a body of its own, as machine code or as IR (§5.5), a file of the code cache (§5.4), and a memory of its provider's, of which the engine checks the layout and not the pages (§4.6). None of them needs `unsafe` to hand over, which is why each says so in its documentation.
 
 ## 9. Tests
 
@@ -406,11 +534,28 @@ Every cut has to be needed: each script is also run with one cut at a time left 
 
 `bounds.rs` is the test of §3.4's one function: **an access outside a memory is a trap at every offset a module can name**. It makes every kind of access (load, store, SIMD loads/stores including 16-byte vector accesses and lane accesses, the four atomic ones, `wait`, `notify`) of every size, at offsets and indices on both sides of each edge the function knows (the memory's length, the guard, the reservation, 2^32, 2^64), for a memory of each index type, before and after it grows, under each layout a configuration gives: the default, a guard of one page, no guard, a reservation the memory fills, a large one. Each of millions of calls has to end as the specification says, which knows none of those edges: a trap if `index + offset + size` is past the length, the access otherwise; with the fault address where the access was made, or none where it was compared; and the memory afterwards holding what the stores that did not trap wrote, and nothing else.
 
+### 9.4 Each mechanism an embedder switches on
+
+Each of SUB-2937's mechanisms has a test file of the engine's own, which uses no crate of WasmOS and runs on every host:
+
+| File | What it tests |
+|---|---|
+| `safepoints.rs` | A deadline that yields, at an entry and in a loop, resumed on other host threads; a loop that never ends, stopped from another host thread; the poll function called by name, once for each request, never from itself, not at an unpolled entry; a trap that was asked for; and that without `Config::safepoints` compiled code looks at nothing. |
+| `thread_globals.rs` | A value for each thread; set before a thread runs, read after, copied between threads; the initial value, also for a thread made before the global; an importing module and a function reference in a shared table on the calling thread's values; that a thread-scoped global links only with an import that says so. |
+| `custom_bodies.rs` | A described module with bodies of IR doing everything the facade has, bodies of machine code with a trap site and a relocation, a body that takes the poll itself, descriptions and bodies that are wrong, and a host function that compiles a module and adds it to the running store. |
+| `faults.rs` | The program counter and address of a trap; the registers (a value of each kind that was live at the fault is found in them), the frames with module, function and source location, and the words of each frame, which chain to the next; a fault that is redirected to its stub; and machine code that reaches a safepoint by reading the thread's page. |
+| `embedder.rs` | A provider's memory used by compiled code and by the engine through the provider, with a range the provider refuses; a memory of another layout refused; the limiter asked for each kind, refusing, and given everything back; nested calls back up to the cap, on one stack budget, with a callee that suspends and yields. |
+| `cache.rs` | A module saved, loaded and run, with traps, libcalls, segments and a start function; a miss for another build or other settings; an error for a damaged file; extensions kept. |
+
+The machine code in these tests is made by Cranelift, used by the test as an embedder would use a code generator of its own (`tests/common/`), so the same test runs on both architectures.
+
+That **a module with none of it switched on behaves as the specification says** is the suite of §9.1 as it always ran. The suite also runs a third time with safepoints, the safepoint page, source locations and capture all on, and has to pass the same directives: what an embedder switches on for the engine changes nothing a module can observe.
+
 ## 10. The crates
 
 | Crate | What | Depends on |
 |---|---|---|
-| `wasmos-wasm-compile` (`crates/wasm-compile`) | The module model, validation, translation, compilation, linking, trampolines, the layout contract. No `unsafe`. Never runs code. | `cranelift-codegen`, `cranelift-frontend`, `cranelift-native`, `wasmparser` |
+| `wasmos-wasm-compile` (`crates/wasm-compile`) | The module model and its extensions, validation, translation, bodies that are not Wasm, compilation, linking, trampolines, the layout contract, an artifact as bytes. No `unsafe`. Never runs code. | `cranelift-codegen`, `cranelift-frontend`, `cranelift-native`, `wasmparser` |
 | `wasmos-wasm-engine` (`crates/wasm-engine`) | The runtime and the embedding API. | `wasmos-wasm-compile`; `libc` on Unix, `windows-sys` on Windows |
 
 The split is the one between what can be safe and what cannot, and between what an ahead-of-time compiler would need and what only a process that runs code needs.
@@ -426,13 +571,12 @@ None of this is built. Each is a place the design already has.
 | What | Where it goes |
 |---|---|
 | Fuel | The word at offset 8 of the thread context, checked at the safepoints (§3.7). |
-| Stopping a thread from outside | A word of the thread context, read at the safepoints. |
 | Releasing a module and its instances from a live store (SUB-2943) | A generation in handles and slots (§4.3). |
 | Exception handling (SUB-2936) | The validator's features and the translator; the manifest moves its scripts to `has`. |
 | Shared memories, and `wait` and `notify` that block (SUB-2939) | `parse.rs` refuses the declaration; `translate/atomics.rs` has the two instructions as what they are on a memory that is not shared. The atomic accesses are already the host's. |
-| Pages the embedder protects, a memory the embedder gives, a memory that moves | `FuncEnv::address` and `MemoryPlan` (§3.4): the embedder's memory is asked `MemoryPlan::admits`, and a memory that moves takes the compared form. |
-| Freezing a thread and continuing it elsewhere, what the kernel needs for `fork` (SUB-2937) | A thread's stack is the engine's own mapping and its registers are saved in one place. |
-| Storing compiled code | An `Artifact` holds no address (§5.2). |
+| A memory that moves | `FuncEnv::address` and `MemoryPlan` (§3.4): it takes the compared form. |
+| Mapping the code cache on Windows | `sys/windows.rs` (`map_file`), which answers that it does not, so the text is read (§5.4). |
+| A registers or frames capture that differs by thread or by trap | `Config::capture` is the engine's; the room is made with each thread (§7.4). |
 | Spectre hardening (SUB-2944) | The explicit bounds comparisons in `FuncEnv`: of an access with a memory's length (the form of §3.4 that compares), and of a table index. |
 | Code larger than 128 MiB on arm64 (SUB-2942, before the cutover) | Veneers in `link.rs`. |
 
@@ -446,6 +590,8 @@ Linux, macOS and Windows, on x86-64 (requiring SSE4.1, including SSE3 and SSSE3;
 | Faults | signals | signals (`SIGBUS` for protection) | vectored exception handler |
 | Stacks | mapping and assembly switch | mapping and assembly switch | fibers |
 | Instruction cache (arm64) | cache maintenance instructions | `sys_icache_invalidate` | `FlushInstructionCache` |
+| Registers at a fault | `ucontext_t`; the vector registers from `fpregs` (x86-64) or the `fpsimd` record (arm64) | `ucontext_t` | `CONTEXT` |
+| Code cache | text mapped from the file | text mapped from the file | text read |
 
 On macOS the engine maps code writable, then executable, without `MAP_JIT`; a process under the hardened runtime without the entitlement for unsigned executable memory cannot publish code, and gets `Error::Resource`.
 

@@ -43,7 +43,7 @@ pub(super) fn operator(cx: &mut Cx<'_, '_>, op: &Operator<'_>) -> Result<(), Com
             cx.s.popn(params.len())?;
             cx.b.switch_to_block(body);
             cx.push_block_params(body);
-            cx.env.safepoint(&mut cx.b);
+            cx.env.safepoint(&mut cx.b, cx.poll)?;
         }
         Operator::If { blockty } => open_if(cx, *blockty)?,
         Operator::Else => else_(cx)?,

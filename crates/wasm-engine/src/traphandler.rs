@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use wasmos_wasm_compile::TrapCode;
 
-use crate::registry;
-use crate::thread::ThreadState;
+use crate::capture::Machine;
+use crate::registry::{self, Site};
+use crate::thread_state::ThreadState;
 
 /// The registers that are set for a thread to continue after a trap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +20,16 @@ pub(crate) struct Registers {
     pub(crate) pc: usize,
     pub(crate) sp: usize,
     pub(crate) fp: usize,
+}
+
+/// How a thread continues after a fault that was the engine's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Resume {
+    /// In its entry trampoline, with that frame: a trap.
+    Unwind(Registers),
+    /// At another instruction of the same function, with every other register as it is: a
+    /// redirection.
+    Jump(usize),
 }
 
 /// A fault as a host reports it.
@@ -61,14 +72,19 @@ impl Drop for Entered {
     }
 }
 
-/// Called by the host's fault handler with the program counter of a fault. If the fault is
-/// a trap of compiled code, records it in the thread and returns where the thread continues:
-/// in the entry trampoline it was last called through. Otherwise `None`, and the fault is
-/// not the engine's.
-pub(crate) fn on_fault(pc: usize, fault: Fault) -> Option<Registers> {
-    // Only an instruction the compiler listed can trap. A fault anywhere else, in the
-    // host's code or in compiled code where none was expected, is a bug to be seen.
-    let code = registry::trap_at(pc)?;
+/// Called by the host's fault handler with the thread a fault interrupted. If the fault is
+/// the engine's, says where the thread continues: for a trap of compiled code, which is
+/// recorded in the thread, in the entry trampoline it was last called through; for a
+/// redirection, where the code said. Otherwise `None`, and the fault is not the engine's.
+pub(crate) fn on_fault(machine: &dyn Machine, fault: Fault) -> Option<Resume> {
+    let [pc, ..] = machine.position();
+    // Only an instruction the compiler or the embedder listed can fault. A fault anywhere
+    // else, in the host's code or in compiled code where none was expected, is a bug to be
+    // seen.
+    let code = match registry::site_at(pc)? {
+        Site::Redirect(to) => return Some(Resume::Jump(to)),
+        Site::Trap(code) => code,
+    };
     let fault_address = match fault {
         Fault::Access { address } => {
             if code != TrapCode::MemoryOutOfBounds {
@@ -81,8 +97,9 @@ pub(crate) fn on_fault(pc: usize, fault: Fault) -> Option<Registers> {
     CURRENT
         .try_with(|current| {
             let current = current.try_borrow().ok()?;
-            current.as_ref()?.trapped(code, fault_address)
+            current.as_ref()?.trapped(code, fault_address, machine)
         })
         .ok()
         .flatten()
+        .map(Resume::Unwind)
 }

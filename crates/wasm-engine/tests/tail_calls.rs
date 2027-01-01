@@ -209,7 +209,7 @@ fn a_trap_after_a_chain_unwinds_to_the_embedder() {
     let func = f.func("then-trap");
     for chain in [0, 1, 2, LONG] {
         let err = f.thread.call(func, &[Val::I64(chain), Val::I64(0)]).unwrap_err();
-        let trap = *err.as_trap().unwrap();
+        let trap = err.as_trap().unwrap().clone();
         assert_eq!(trap.code(), TrapCode::MemoryOutOfBounds);
         assert_eq!(trap.fault_address(), Some(0xffff_fff8));
         assert_eq!(f.call("count", &[3, 0]).unwrap(), 3);

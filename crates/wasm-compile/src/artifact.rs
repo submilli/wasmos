@@ -49,6 +49,28 @@ pub struct LibcallSite {
     pub libcall: Libcall,
 }
 
+/// A fault that is not a trap: execution continues somewhere else, with nothing unwound
+/// (`docs/wasm-engine.md` §7.5). Only a body given as machine code has any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Redirect {
+    /// The offset of the instruction that faults.
+    pub from: u32,
+    /// The offset execution continues at.
+    pub to: u32,
+}
+
+/// The source location of a range of code, as its body recorded it: for a Wasm body the
+/// offset of the instruction in the binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Location {
+    /// The offset of the first byte of the range.
+    pub start: u32,
+    /// The offset after its last byte.
+    pub end: u32,
+    /// The location.
+    pub loc: u32,
+}
+
 /// Machine code, linked within itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Code {
@@ -60,6 +82,10 @@ pub struct Code {
     pub libcalls: Vec<LibcallSite>,
     /// The alignment the text has to be loaded at, a power of two.
     pub align: u32,
+    /// Every redirection, sorted by the offset of the fault.
+    pub redirects: Vec<Redirect>,
+    /// Every source location that was recorded, sorted by offset.
+    pub locations: Vec<Location>,
 }
 
 /// A compiled module.

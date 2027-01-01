@@ -13,6 +13,7 @@ use wasmos_wasm_compile::{
     TrapCode,
 };
 
+use crate::cells::Cells;
 use crate::context::Context;
 use crate::entry;
 use crate::error::Error;
@@ -21,9 +22,9 @@ use crate::global::{Global, GlobalData};
 use crate::instance::{Extern, InstanceData};
 use crate::memory::{Memory, MemoryData};
 use crate::module::Module;
+use crate::provider::Allocation;
 use crate::store::{Handle, Store};
 use crate::table::{Table, TableData};
-use crate::thread::{self, Thread};
 use crate::trap::Trap;
 
 const LAYOUT: Error = Error::Internal("the instance layout does not match the module");
@@ -79,7 +80,11 @@ fn resolve(store: &Store, module: &Module, given: &[Extern]) -> Result<Imports, 
             }
             (ImportKind::Global(ty), Extern::Global(global)) => {
                 let data = store.global(global.0)?;
-                if data.ty() != *ty {
+                // A global is of a thread or it is not: code that reads the one cannot be
+                // given the other (`docs/wasm-engine.md` §3.8).
+                let at = index(imports.globals.len())?;
+                let scoped = matches!(module.layout().global(at), Some(GlobalPlace::Thread(_)));
+                if data.ty() != *ty || data.slot().is_some() != scoped {
                     return Err(wrong());
                 }
                 imports.globals.push((*global, data));
@@ -169,23 +174,27 @@ fn record_in(context: &Context, layout: &InstanceLayout, imports: &Imports, func
     context.address_of(layout.func_ref(func)?)
 }
 
+/// The value of a global a constant expression reads: an imported one that is immutable,
+/// so never one of a thread.
 fn global_in(
+    store: &Store,
     context: &Context,
     layout: &InstanceLayout,
     imports: &Imports,
     global: u32,
 ) -> Option<[u64; 2]> {
     if let Some((_, data)) = usize::try_from(global).ok().and_then(|i| imports.globals.get(i)) {
-        return data.get_cell();
+        return data.get_cell(store);
     }
     match layout.global(global)? {
         GlobalPlace::Inline(offset) => context.get_pair(offset),
-        GlobalPlace::Indirect(_) => None,
+        GlobalPlace::Indirect(_) | GlobalPlace::Thread(_) => None,
     }
 }
 
 /// Fills in everything of the context but the word that names its owner.
 fn fill(
+    store: &Store,
     context: &Context,
     module: &Module,
     imports: &Imports,
@@ -223,18 +232,26 @@ fn fill(
         put(context, after(record, func_ref::CONTEXT), context.address())?;
         context.set(after(record, func_ref::TYPE_ID).ok_or(LAYOUT)?, ty.id).ok_or(LAYOUT)?;
     }
-    let global_cell = |g| global_in(context, layout, imports, g);
+    let global_cell = |g| global_in(store, context, layout, imports, g);
     let record_of = |f| record_in(context, layout, imports, f);
     for (at, init) in
         (0..desc.globals.len()).zip(imported_then(&imports.globals, &desc.global_inits))
     {
         match (layout.global(index(at)?).ok_or(LAYOUT)?, init) {
-            (GlobalPlace::Indirect(offset), Init::Imported(data)) => {
-                put(context, Some(offset), data.address().ok_or(LAYOUT)?)?;
+            // The address of the cell, or for a global of a thread its place in a
+            // thread's block.
+            (GlobalPlace::Indirect(offset) | GlobalPlace::Thread(offset), Init::Imported(data)) => {
+                context.set(offset, data.address().ok_or(LAYOUT)?).ok_or(LAYOUT)?;
             }
             (GlobalPlace::Inline(offset), Init::Defined(expr)) => {
                 let cell = eval_const(expr, &global_cell, &record_of)?;
                 context.set_pair(offset, cell).ok_or(LAYOUT)?;
+            }
+            // A global of a thread that the module defines: the store gives it a place,
+            // and every thread of the store starts with its initial value there.
+            (GlobalPlace::Thread(offset), Init::Defined(expr)) => {
+                let slot = store.add_scoped(eval_const(expr, &global_cell, &record_of)?)?;
+                context.set(offset, Cells::offset(slot)).ok_or(LAYOUT)?;
             }
             _ => return Err(LAYOUT),
         }
@@ -270,13 +287,14 @@ fn eval_offset(
     })
 }
 
+/// Instantiates `module` up to its start function, which is returned for the caller to
+/// run on a thread of the store.
 pub(crate) fn instantiate(
     store: &Store,
     module: &Module,
     given: &[Extern],
-    thread: &mut Thread,
-) -> Result<Handle, Error> {
-    if !store.engine().same(module.engine()) || !store.same(thread.store()) {
+) -> Result<(Handle, Option<Arc<FuncData>>), Error> {
+    if !store.engine().same(module.engine()) {
         return Err(Error::WrongStore);
     }
     let desc = module.desc();
@@ -288,22 +306,30 @@ pub(crate) fn instantiate(
         imports.tables.iter().map(|(_, t)| Arc::clone(t)).collect();
     let mut memories: Vec<Arc<MemoryData>> =
         imports.memories.iter().map(|(_, m)| Arc::clone(m)).collect();
+    // What the instance keeps for as long as the store lives: its context, and a word for
+    // each element of its segments.
+    let kept = desc.elements.iter().map(|segment| match &segment.items {
+        ElementItems::Funcs(funcs) => funcs.len() as u64,
+        ElementItems::Exprs(exprs) => exprs.len() as u64,
+    });
+    let kept = kept.fold(u64::from(layout.size()), |sum, len| sum.saturating_add(len.saturating_mul(8)));
+    let charge = store.ledger().charge(Allocation::Instance, kept)?;
     for ty in desc.tables.iter().skip(imports.tables.len()) {
-        tables.push(Arc::new(TableData::new(ty, 0)?));
+        tables.push(Arc::new(TableData::new(ty, 0, store.ledger())?));
     }
     let plan = store.engine().compiler().memory_plan();
     for ty in desc.memories.iter().skip(imports.memories.len()) {
-        memories.push(Arc::new(MemoryData::new(ty, plan)?));
+        memories.push(Arc::new(MemoryData::new(ty, plan, store.memory_provider())?));
     }
 
     let context = Context::new(layout.size());
-    fill(&context, module, &imports, &tables, &memories)?;
+    fill(store, &context, module, &imports, &tables, &memories)?;
 
     // Evaluate element segments (active and passive; declarative segments stay empty and dropped).
     let mut elems = Vec::with_capacity(desc.elements.len());
     let mut elem_dropped = Vec::with_capacity(desc.elements.len());
     {
-        let global_bits = |g| global_in(&context, layout, &imports, g);
+        let global_bits = |g| global_in(store, &context, layout, &imports, g);
         let record_of = |f| record_in(&context, layout, &imports, f);
         for segment in &desc.elements {
             if matches!(segment.kind, ElementKind::Declared) {
@@ -335,7 +361,7 @@ pub(crate) fn instantiate(
     let mut active_elems = Vec::new();
     let mut active_data = Vec::new();
     {
-        let global_bits = |g| global_in(&context, layout, &imports, g);
+        let global_bits = |g| global_in(store, &context, layout, &imports, g);
         let record_of = |f| record_in(&context, layout, &imports, f);
         for (seg_idx, segment) in desc.elements.iter().enumerate() {
             if let ElementKind::Active { table, offset } = &segment.kind {
@@ -401,9 +427,7 @@ pub(crate) fn instantiate(
         instance.drop_data(seg);
     }
 
-    if let Some(start) = desc.start {
-        let start = instance.func_data(start)?;
-        thread.run_job(Box::new(move |thread| thread::call(thread, &start, &[])))?;
-    }
-    Ok(handle)
+    let start = desc.start.map(|start| instance.func_data(start)).transpose()?;
+    charge.keep();
+    Ok((handle, start))
 }

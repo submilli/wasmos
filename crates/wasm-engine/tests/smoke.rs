@@ -65,7 +65,7 @@ fn traps_come_back() {
     );
     let code = |thread: &mut Thread, name: &str, args: &[Val]| {
         let func = instance.func(&store, name).unwrap().unwrap();
-        let trap = *thread.call(func, args).unwrap_err().as_trap().unwrap();
+        let trap = thread.call(func, args).unwrap_err().as_trap().unwrap().clone();
         (trap.code(), trap.fault_address())
     };
     assert_eq!(code(&mut thread, "unreachable", &[]), (TrapCode::Unreachable, None));

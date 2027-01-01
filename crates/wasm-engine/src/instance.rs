@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use wasmos_wasm_compile::layout::{func_ref, GlobalPlace};
+use wasmos_wasm_compile::layout::{func_ref, GlobalPlace, VALUE_SLOT};
 use wasmos_wasm_compile::ExternKind;
 
 use crate::context::Context;
@@ -17,7 +17,7 @@ use crate::memory::{Memory, MemoryData};
 use crate::module::Module;
 use crate::store::{Handle, Store};
 use crate::table::{Table, TableData};
-use crate::thread::Thread;
+use crate::thread::{self, Thread};
 
 /// Something an instance imports or exports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -244,12 +244,19 @@ impl InstanceData {
             return Ok(Global(handle));
         }
         let missing = Error::Internal("a global the instance does not have");
-        let ty = index.and_then(|index| self.module.desc().globals.get(index));
-        let (Some(ty), Some(GlobalPlace::Inline(offset))) = (ty, self.module.layout().global(global))
-        else {
-            return Err(missing);
+        let ty = index.and_then(|index| self.module.desc().globals.get(index)).ok_or(missing)?;
+        let data = match self.module.layout().global(global) {
+            Some(GlobalPlace::Inline(offset)) => GlobalData::inline(*ty, self, offset),
+            // The context has where the global is in a thread's block.
+            Some(GlobalPlace::Thread(offset)) => {
+                let place = self.context.get(offset);
+                let slot = place.and_then(|place| place.checked_div(u64::from(VALUE_SLOT)));
+                let slot = slot.and_then(|slot| u32::try_from(slot).ok());
+                GlobalData::scoped(*ty, slot.ok_or(Error::Internal("a global without its place"))?)
+            }
+            _ => return Err(Error::Internal("a global the instance does not have")),
         };
-        let handle = store.add_global(Arc::new(GlobalData::inline(*ty, self, offset)))?;
+        let handle = store.add_global(Arc::new(data))?;
         Ok(Global(self.remember(key, handle)))
     }
 
@@ -296,7 +303,14 @@ impl Instance {
         imports: &[Extern],
         thread: &mut Thread,
     ) -> Result<Self, Error> {
-        instantiate::instantiate(store, module, imports, thread).map(Self)
+        if !store.same(thread.store()) {
+            return Err(Error::WrongStore);
+        }
+        let (handle, start) = instantiate::instantiate(store, module, imports)?;
+        if let Some(start) = start {
+            thread.run_job(Box::new(move |thread| thread::call(thread, &start, &[])))?;
+        }
+        Ok(Self(handle))
     }
 
     /// The export called `name`, if the instance has one.

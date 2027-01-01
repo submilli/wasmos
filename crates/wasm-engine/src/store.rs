@@ -11,14 +11,16 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use crate::cells::Cells;
 use crate::engine::Engine;
 use crate::error::Error;
 use crate::func::{Func, FuncData};
 use crate::global::GlobalData;
 use crate::instance::InstanceData;
 use crate::memory::MemoryData;
+use crate::provider::{Ledger, MemoryProvider, StoreOptions};
 use crate::table::TableData;
 
 /// Every store of the process has its own number, so that a handle cannot be taken for one
@@ -44,6 +46,12 @@ struct Inner {
     id: u64,
     engine: Engine,
     objects: Mutex<Objects>,
+    /// Who provides the store's memories, if not the engine.
+    memory: Option<Arc<dyn MemoryProvider>>,
+    /// What the store's limiter allowed.
+    ledger: Arc<Ledger>,
+    /// The thread-scoped globals of the store, and the threads that have a value of each.
+    scoped: Mutex<Scoped>,
 }
 
 #[derive(Default)]
@@ -55,6 +63,15 @@ struct Objects {
     globals: Vec<Arc<GlobalData>>,
     /// The handle of each function that has one, by the address of its record.
     by_record: HashMap<usize, Handle>,
+}
+
+/// The thread-scoped globals of a store (`docs/wasm-engine.md` §3.8).
+#[derive(Default)]
+struct Scoped {
+    /// The value a thread starts with, for each global, by its place in a thread's block.
+    initial: Vec<[u64; 2]>,
+    /// The block of every thread of the store that is alive.
+    threads: Vec<Weak<Cells>>,
 }
 
 fn put<T>(id: u64, items: &mut Vec<Arc<T>>, item: Arc<T>) -> Result<Handle, Error> {
@@ -75,9 +92,84 @@ fn take<T>(id: u64, items: &[Arc<T>], handle: Handle) -> Result<Arc<T>, Error> {
 impl Store {
     /// An empty store.
     pub fn new(engine: &Engine) -> Self {
+        Self::with(engine, StoreOptions::default())
+    }
+
+    /// An empty store whose memories or whose allocations are the embedder's to decide
+    /// (`docs/wasm-engine.md` §4.6).
+    pub fn with(engine: &Engine, options: StoreOptions) -> Self {
         let id = NEXT_STORE.fetch_add(1, Ordering::Relaxed);
-        let inner = Inner { id, engine: engine.clone(), objects: Mutex::default() };
+        let inner = Inner {
+            id,
+            engine: engine.clone(),
+            objects: Mutex::default(),
+            memory: options.memory,
+            ledger: Arc::new(Ledger::new(options.limiter)),
+            scoped: Mutex::default(),
+        };
         Self { inner: Arc::new(inner) }
+    }
+
+    /// Who provides the store's memories, if not the engine.
+    pub(crate) fn memory_provider(&self) -> Option<&Arc<dyn MemoryProvider>> {
+        self.inner.memory.as_ref()
+    }
+
+    /// What the store's limiter is asked through.
+    pub(crate) fn ledger(&self) -> &Arc<Ledger> {
+        &self.inner.ledger
+    }
+
+    fn scoped(&self) -> MutexGuard<'_, Scoped> {
+        // Held to copy words, never while code runs.
+        self.inner.scoped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A place for a new thread-scoped global, which every thread of the store, alive or
+    /// yet to be made, starts with `initial` in.
+    pub(crate) fn add_scoped(&self, initial: [u64; 2]) -> Result<u32, Error> {
+        let mut scoped = self.scoped();
+        let slot = u32::try_from(scoped.initial.len()).unwrap_or(u32::MAX);
+        if slot >= self.inner.engine.config().thread_globals {
+            let why = format!("a store can have {slot} thread-scoped globals (`Config::thread_globals`)");
+            return Err(Error::Resource(std::io::Error::new(std::io::ErrorKind::OutOfMemory, why)));
+        }
+        scoped.initial.push(initial);
+        scoped.threads.retain(|cells| match cells.upgrade() {
+            Some(cells) => cells.set(slot, initial).is_some(),
+            None => false,
+        });
+        Ok(slot)
+    }
+
+    /// The value a new thread starts with in a thread-scoped global.
+    pub(crate) fn scoped_initial(&self, slot: u32) -> Option<[u64; 2]> {
+        let slot = usize::try_from(slot).ok()?;
+        self.scoped().initial.get(slot).copied()
+    }
+
+    pub(crate) fn set_scoped_initial(&self, slot: u32, value: [u64; 2]) -> Option<()> {
+        let slot = usize::try_from(slot).ok()?;
+        *self.scoped().initial.get_mut(slot)? = value;
+        Some(())
+    }
+
+    /// How many thread-scoped globals the store has.
+    pub(crate) fn scoped_count(&self) -> u32 {
+        u32::try_from(self.scoped().initial.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The block of a new thread: every global at its initial value, and kept up with the
+    /// globals the store gets later.
+    pub(crate) fn new_cells(&self) -> Result<Arc<Cells>, Error> {
+        let cells = Arc::new(Cells::new(self.inner.engine.config().thread_globals)?);
+        let mut scoped = self.scoped();
+        for (slot, initial) in scoped.initial.iter().enumerate() {
+            let slot = u32::try_from(slot).map_err(|_| Error::Internal("thread-scoped globals"))?;
+            cells.set(slot, *initial).ok_or(Error::Internal("a global outside a thread's block"))?;
+        }
+        scoped.threads.push(Arc::downgrade(&cells));
+        Ok(cells)
     }
 
     /// The engine of the store.

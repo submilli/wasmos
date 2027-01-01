@@ -41,6 +41,16 @@ mod windows;
 #[cfg(windows)]
 use windows as imp;
 
+thread_local! {
+    /// A byte of each host thread, whose address tells the thread from every other.
+    static HOST_THREAD: u8 = const { 0 };
+}
+
+/// A number no other live host thread has, or zero while the thread ends.
+fn host_thread() -> usize {
+    HOST_THREAD.try_with(|mark| std::ptr::from_ref(mark) as usize).unwrap_or(0)
+}
+
 /// What runs on a coroutine's stack.
 pub(crate) type Body = Box<dyn FnOnce() + Send>;
 
@@ -54,6 +64,10 @@ struct Shared {
     finished: AtomicBool,
     /// The lowest address of the stack that can be used.
     stack_low: AtomicUsize,
+    /// The address one past the stack.
+    stack_high: AtomicUsize,
+    /// The host thread that is running the coroutine, by [`host_thread`], or zero.
+    runner: AtomicUsize,
     /// What the host's way of switching keeps.
     switch: imp::Switch,
 }
@@ -85,6 +99,8 @@ impl Coroutine {
             running: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             stack_low: AtomicUsize::new(0),
+            stack_high: AtomicUsize::new(0),
+            runner: AtomicUsize::new(0),
             switch: imp::Switch::default(),
         });
         let stack = imp::Stack::new(size, &shared)?;
@@ -99,7 +115,9 @@ impl Coroutine {
             return Ok(true);
         }
         self.shared.running.store(true, Ordering::Release);
+        self.shared.runner.store(host_thread(), Ordering::Release);
         let switched = self.stack.switch_in(&self.shared);
+        self.shared.runner.store(0, Ordering::Release);
         self.shared.running.store(false, Ordering::Release);
         switched?;
         Ok(self.shared.finished.load(Ordering::Acquire))
@@ -135,6 +153,21 @@ impl Suspender {
     /// Whether the coroutine is the stack that is running.
     pub(crate) fn running(&self) -> bool {
         self.shared.running.load(Ordering::Acquire)
+    }
+
+    /// The word of the coroutine's stack at `address`, for the host thread that is running
+    /// the coroutine: what runs on the stack, and the fault handler of what runs on it.
+    /// `None` for any other caller, for an address outside the stack, and for one that is
+    /// not a multiple of 8.
+    ///
+    /// The stack cannot go away under the read: the coroutine is inside `resume`, which
+    /// borrows it, for as long as this host thread is its runner.
+    pub(crate) fn peek(&self, address: usize) -> Option<u64> {
+        let me = host_thread();
+        if me == 0 || self.shared.runner.load(Ordering::Acquire) != me || !address.is_multiple_of(8) {
+            return None;
+        }
+        imp::peek(&self.shared, address)
     }
 
     /// The lowest address of the stack that can be used. Known once the coroutine runs.

@@ -1,21 +1,23 @@
 //! The compiler: a Wasm binary in, an [`Artifact`] out (`docs/wasm-engine.md` §5).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::hash::{Hash, Hasher};
 
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::{self, ExternalName, GlobalValueData, LibCall, MemFlagsData};
+use cranelift_codegen::ir::{ExternalName, LibCall};
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, FinalizedRelocTarget};
-use wasmparser::FuncValidatorAllocations;
 
-use crate::artifact::{Artifact, Libcall, TrapSite};
+use crate::artifact::{Artifact, Libcall, Location, TrapSite};
+use crate::body::FunctionSource;
 use crate::error::CompileError;
-use crate::layout::{thread, InstanceLayout, MemoryPlan};
+use crate::jobs::{self, Job};
+use crate::layout::{InstanceLayout, MemoryPlan};
 use crate::link::{self, Body, Relocation, Target};
+use crate::module::ModuleDesc;
+use crate::options::ModuleOptions;
 use crate::parse;
-use crate::translate::{wasm_signature, ModuleEnv, Translator, FUNC_NAMESPACE};
+use crate::translate::{ModuleEnv, FUNC_NAMESPACE};
 use crate::trap::TrapCode;
 
 /// What a compiler is made with.
@@ -27,12 +29,19 @@ pub struct Options {
     /// compiler runs on. Code for the least x86-64 calls the runtime to round a float, so
     /// tests use this to reach that path.
     pub baseline: bool,
+    /// Compiled code checks a deadline and the embedder's requests at every function entry
+    /// and loop header (`docs/wasm-engine.md` §3.7). Off, it checks nothing and cannot be
+    /// stopped from outside.
+    pub safepoints: bool,
+    /// A Wasm body records where in the binary each of its instructions came from, for
+    /// the frames of a backtrace. Costs memory for every module.
+    pub locations: bool,
 }
 
 /// Compiles modules for the host it runs on.
 pub struct Compiler {
     isa: OwnedTargetIsa,
-    memory: MemoryPlan,
+    options: Options,
 }
 
 fn setting(err: settings::SetError) -> CompileError {
@@ -94,12 +103,36 @@ impl Compiler {
             .finish(settings::Flags::new(flags))
             .map_err(|err| CompileError::UnsupportedHost(err.to_string()))?;
         check_host_isa(&*isa, options.baseline)?;
-        Ok(Self { isa, memory: options.memory })
+        Ok(Self { isa, options: *options })
     }
 
     /// What compiled code assumes of a memory. The runtime has to provide it.
     pub fn memory_plan(&self) -> MemoryPlan {
-        self.memory
+        self.options.memory
+    }
+
+    /// What this compiler was made with.
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
+    /// A number that differs between two compilers whose code differs for the same module:
+    /// it covers the build of this crate, the target with every setting, and the options.
+    /// What a stored artifact is checked against (`docs/wasm-engine.md` §5.4).
+    pub fn fingerprint(&self) -> u64 {
+        // The hasher's keys are fixed, so the same build gives the same number in every
+        // process.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        env!("WASMOS_WASM_COMPILE_FINGERPRINT").hash(&mut hasher);
+        self.isa.triple().to_string().hash(&mut hasher);
+        self.isa.flags().to_string().hash(&mut hasher);
+        for flag in self.isa.isa_flags() {
+            flag.name.hash(&mut hasher);
+            (flag.as_bool(), flag.as_num(), flag.as_enum()).hash(&mut hasher);
+        }
+        let Options { memory, baseline, safepoints, locations } = self.options;
+        (memory.guard, memory.reservation64, baseline, safepoints, locations).hash(&mut hasher);
+        hasher.finish()
     }
 
     pub(crate) fn isa(&self) -> &dyn cranelift_codegen::isa::TargetIsa {
@@ -124,6 +157,11 @@ impl Compiler {
             let code = TrapCode::from_ir(trap.code)
                 .ok_or(CompileError::Internal("a trap site with a code of no trap"))?;
             body.traps.push(TrapSite { offset: trap.offset, code });
+        }
+        for range in buffer.get_srclocs_sorted() {
+            if !range.loc.is_default() {
+                body.locations.push(Location { start: range.start, end: range.end, loc: range.loc.bits() });
+            }
         }
         for reloc in buffer.relocs() {
             let target = match &reloc.target {
@@ -164,147 +202,63 @@ impl Compiler {
         Ok(body)
     }
 
-    /// Validates and compiles a module.
-    pub fn compile(&self, wasm: &[u8]) -> Result<Artifact, CompileError> {
-        let parse::Parsed { desc, bodies } = parse::parse(wasm)?;
-        let layout = InstanceLayout::new(&desc)?;
-        let module = ModuleEnv {
-            desc: &desc,
-            layout: &layout,
-            memory: self.memory,
+    fn module_env<'m>(&self, desc: &'m ModuleDesc, layout: &'m InstanceLayout) -> ModuleEnv<'m> {
+        ModuleEnv {
+            desc,
+            layout,
+            memory: self.options.memory,
             ptr: self.isa.pointer_type(),
             host_call_conv: self.isa.default_call_conv(),
             frontend: self.isa.frontend_config(),
             has_round: self.isa.has_round(),
             has_pshufb: self.isa.name() != "x86_64" || self.isa.has_x86_pshufb_lowering(),
-        };
+            safepoints: self.options.safepoints,
+            locations: self.options.locations,
+        }
+    }
+
+    fn finish(
+        &self,
+        desc: ModuleDesc,
+        jobs: Vec<Job<'_>>,
+        source: Option<&dyn FunctionSource>,
+    ) -> Result<Artifact, CompileError> {
+        let layout = InstanceLayout::new(&desc)?;
+        let module = self.module_env(&desc, &layout);
         let imported = desc.imported_funcs;
-        let compiled = self.compile_bodies(&module, bodies)?;
+        let compiled = jobs::compile_bodies(self, &module, jobs, source)?;
         let linked = link::link(&compiled, |func| {
             usize::try_from(func.checked_sub(imported)?).ok()
         })?;
         Ok(Artifact { funcs: linked.offsets, code: linked.code, desc, layout })
     }
 
-    /// Compiles every body, on as many threads as the host has processors.
-    fn compile_bodies(
+    /// Validates and compiles a module as the specification has it.
+    pub fn compile(&self, wasm: &[u8]) -> Result<Artifact, CompileError> {
+        self.compile_with(wasm, &ModuleOptions::default())
+    }
+
+    /// Validates and compiles a module, with the extensions `options` names in it.
+    pub fn compile_with(
         &self,
-        module: &ModuleEnv<'_>,
-        bodies: Vec<parse::Body<'_>>,
-    ) -> Result<Vec<Body>, CompileError> {
-        let count = bodies.len();
-        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(count);
-        let queue = Mutex::new(bodies.into_iter().enumerate());
-        let done: Mutex<Vec<Option<Body>>> = Mutex::new((0..count).map(|_| None).collect());
-        let failed = AtomicBool::new(false);
-        let error: Mutex<Option<CompileError>> = Mutex::new(None);
-
-        let work = || {
-            let mut worker = Worker::new();
-            loop {
-                if failed.load(Ordering::Relaxed) {
-                    return;
-                }
-                let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
-                let Some((position, body)) = next else { return };
-                match worker.function(self, module, position, body) {
-                    Ok(body) => {
-                        let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(slot) = done.get_mut(position) {
-                            *slot = Some(body);
-                        }
-                    }
-                    Err(err) => {
-                        failed.store(true, Ordering::Relaxed);
-                        error.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(err);
-                        return;
-                    }
-                }
-            }
-        };
-        if workers <= 1 {
-            work();
-        } else {
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(work);
-                }
-            });
-        }
-
-        if let Some(err) = error.into_inner().unwrap_or_else(PoisonError::into_inner) {
-            return Err(err);
-        }
-        done.into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
-            .into_iter()
-            .collect::<Option<Vec<Body>>>()
-            .ok_or(CompileError::Internal("a function was not compiled"))
-    }
-}
-
-/// What one compiling thread keeps between functions.
-struct Worker {
-    translator: Translator,
-    ctx: Context,
-    allocations: FuncValidatorAllocations,
-}
-
-impl Worker {
-    fn new() -> Self {
-        Self {
-            translator: Translator::new(),
-            ctx: Context::new(),
-            allocations: FuncValidatorAllocations::default(),
-        }
+        wasm: &[u8],
+        options: &ModuleOptions,
+    ) -> Result<Artifact, CompileError> {
+        let parse::Parsed { mut desc, bodies } = parse::parse(wasm)?;
+        desc.extensions = options.resolve(&desc)?;
+        self.finish(desc, bodies.into_iter().map(Job::Wasm).collect(), None)
     }
 
-    /// Validates, translates and compiles the `position`-th function the module defines.
-    fn function(
-        &mut self,
-        compiler: &Compiler,
-        module: &ModuleEnv<'_>,
-        position: usize,
-        body: parse::Body<'_>,
-    ) -> Result<Body, CompileError> {
-        let unknown = CompileError::Internal("a body for a function the module does not have");
-        let index = u32::try_from(position)
-            .ok()
-            .and_then(|position| position.checked_add(module.desc.imported_funcs))
-            .ok_or(unknown)?;
-        let ty = module
-            .desc
-            .func_type(index)
-            .ok_or(CompileError::Internal("a body for a function the module does not have"))?;
-
-        self.ctx.clear();
-        let func = &mut self.ctx.func;
-        func.name = ir::UserFuncName::user(FUNC_NAMESPACE, index);
-        func.signature = wasm_signature(module.ptr, ty);
-        // The stack limit is the first word of the thread context, and the thread context
-        // is the parameter Cranelift can read in a prologue (`wasm_signature`).
-        let thread_ctx = func.create_global_value(GlobalValueData::VMContext);
-        let flags = func.dfg.mem_flags.insert_unchecked(MemFlagsData::trusted());
-        let limit = func.create_global_value(GlobalValueData::Load {
-            base: thread_ctx,
-            offset: thread::STACK_LIMIT.into(),
-            global_type: module.ptr,
-            flags,
-        });
-        func.stack_limit = Some(limit);
-
-        let allocations = std::mem::take(&mut self.allocations);
-        let mut validator = body.validator.into_validator(allocations);
-        let translated = self.translator.translate(
-            module,
-            &mut validator,
-            &body.body,
-            ty,
-            func,
-        );
-        self.allocations = validator.into_allocations();
-        translated?;
-        compiler.emit(&mut self.ctx)
+    /// Validates a module that is described by a structure and compiles it, with the
+    /// bodies of its functions from `source` (`docs/wasm-engine.md` §5.5).
+    pub fn compile_desc(
+        &self,
+        desc: ModuleDesc,
+        source: &dyn FunctionSource,
+    ) -> Result<Artifact, CompileError> {
+        desc.validate()?;
+        let jobs = (0..desc.defined_funcs()).map(|_| Job::Custom).collect();
+        self.finish(desc, jobs, Some(source))
     }
 }
 

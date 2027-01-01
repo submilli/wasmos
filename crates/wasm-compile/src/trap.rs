@@ -35,13 +35,16 @@ pub enum TrapCode {
     /// An access (`table.get`, `table.set`, `table.fill`, `table.copy`, `table.init`, or an
     /// active element segment) outside a table.
     TableOutOfBounds = 13,
+    /// The embedder asked for the thread to stop at a safepoint
+    /// (`docs/wasm-engine.md` §3.7). Never raised by compiled code itself.
+    Interrupted = 14,
 }
 
 const USER_BASE: u8 = 1;
 
 impl TrapCode {
     /// Every code, for tables and tests.
-    pub const ALL: [TrapCode; 13] = [
+    pub const ALL: [TrapCode; 14] = [
         TrapCode::Unreachable,
         TrapCode::MemoryOutOfBounds,
         TrapCode::IntegerDivideByZero,
@@ -55,6 +58,7 @@ impl TrapCode {
         TrapCode::UnalignedAtomic,
         TrapCode::ExpectedSharedMemory,
         TrapCode::TableOutOfBounds,
+        TrapCode::Interrupted,
     ];
 
     /// The code from its number, as an artifact or a trap record holds it.
@@ -64,7 +68,7 @@ impl TrapCode {
 
     /// The Cranelift code a trapping instruction carries for this trap. The ones Cranelift
     /// raises by itself have codes of its own; the rest are user codes.
-    pub(crate) fn to_ir(self) -> ir::TrapCode {
+    pub fn to_ir(self) -> ir::TrapCode {
         match self {
             Self::StackExhausted => ir::TrapCode::STACK_OVERFLOW,
             Self::MemoryOutOfBounds => ir::TrapCode::HEAP_OUT_OF_BOUNDS,
@@ -78,14 +82,15 @@ impl TrapCode {
             | Self::Host
             | Self::UnalignedAtomic
             | Self::ExpectedSharedMemory
-            | Self::TableOutOfBounds => {
+            | Self::TableOutOfBounds
+            | Self::Interrupted => {
                 ir::TrapCode::unwrap_user((self as u8).saturating_add(USER_BASE))
             }
         }
     }
 
     /// The trap a site of compiled code stands for, from the code Cranelift recorded there.
-    pub(crate) fn from_ir(code: ir::TrapCode) -> Option<Self> {
+    pub fn from_ir(code: ir::TrapCode) -> Option<Self> {
         Self::ALL.iter().copied().find(|candidate| candidate.to_ir() == code)
     }
 }

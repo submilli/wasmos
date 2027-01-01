@@ -173,7 +173,7 @@ fn a_narrow_compare_exchange_compares_what_is_in_memory() {
 fn an_address_that_is_not_aligned_is_a_trap() {
     both(|mut f| {
         for index in [1, 2, 4, 7, 0xffff] {
-            let trap = *f.at("load", index).unwrap_err().as_trap().unwrap();
+            let trap = f.at("load", index).unwrap_err().as_trap().unwrap().clone();
             // It is found by a test, not by a fault, so it has no address.
             assert_eq!((trap.code(), trap.fault_address()), (TrapCode::UnalignedAtomic, None));
             assert_eq!(trap.to_string(), "unaligned atomic");
@@ -197,7 +197,7 @@ fn wait_traps_and_notify_wakes_nobody() {
     both(|mut f| {
         assert_eq!(f.at("notify", 0).unwrap(), vec![Val::I32(0)]);
         assert_eq!(f.at("notify", 0xfffc).unwrap(), vec![Val::I32(0)]);
-        let trap = |result: Result<Vec<Val>, Error>| *result.unwrap_err().as_trap().unwrap();
+        let trap = |result: Result<Vec<Val>, Error>| result.unwrap_err().as_trap().unwrap().clone();
         for wait in ["wait32", "wait64"] {
             let unshared = trap(f.at(wait, 0));
             let expected = (TrapCode::ExpectedSharedMemory, None);

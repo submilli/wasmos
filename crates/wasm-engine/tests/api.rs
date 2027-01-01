@@ -226,7 +226,7 @@ fn calls_are_checked_against_the_type() {
     let peek = instance.func(&store, "peek").unwrap().unwrap();
     assert!(matches!(thread.call(peek, &[]), Err(Error::Arguments(_))));
     assert!(matches!(thread.call(peek, &[Val::I64(0)]), Err(Error::Arguments(_))));
-    let trap = *thread.call(peek, &[Val::I32(-1)]).unwrap_err().as_trap().unwrap();
+    let trap = thread.call(peek, &[Val::I32(-1)]).unwrap_err().as_trap().unwrap().clone();
     assert_eq!(trap.code(), TrapCode::MemoryOutOfBounds);
     // A host function that returns the wrong type is an error, not a wrong value.
     let liar = Func::new(&store, FuncType::new([], [ValType::I32]), |_, _, results| {

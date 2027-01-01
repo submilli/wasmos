@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use wasmos_wasm_compile::layout::MemoryPlan;
@@ -11,6 +13,7 @@ use wasmos_wasm_compile::{AddrType, Compiler, FuncType, Options};
 use crate::code::CodeMemory;
 use crate::config::{Config, MIN_HOST_STACK};
 use crate::error::Error;
+use crate::registry::CodeInfo;
 use crate::sys;
 
 /// A compiler for this host and the function types it has seen. Cheap to clone; every
@@ -25,6 +28,9 @@ struct Inner {
     compiler: Compiler,
     /// Every function type a module or a host function of this engine has, by type.
     types: Mutex<HashMap<FuncType, Arc<TypeInfo>>>,
+    /// The epoch: what a thread's deadline is compared with at a safepoint. Compiled code
+    /// reads it through its address, which is the same for as long as the engine lives.
+    epoch: AtomicU64,
 }
 
 /// A function type as the engine knows it.
@@ -74,16 +80,49 @@ impl Engine {
                 )));
             }
         }
-        let options = Options { memory, baseline: config.baseline };
+        let options = Options {
+            memory,
+            baseline: config.baseline,
+            safepoints: config.safepoints,
+            locations: config.locations,
+        };
         let compiler = Compiler::for_host(&options)?;
         sys::install_fault_handler()?;
-        let inner = Inner { config: *config, compiler, types: Mutex::new(HashMap::new()) };
+        let types = Mutex::new(HashMap::new());
+        let inner = Inner { config: *config, compiler, types, epoch: AtomicU64::new(0) };
         Ok(Self { inner: Arc::new(inner) })
     }
 
     /// What the engine was made with.
     pub fn config(&self) -> &Config {
         &self.inner.config
+    }
+
+    /// The engine's epoch: a counter the embedder advances, which a thread's deadline is
+    /// measured in (`docs/wasm-engine.md` §3.7).
+    pub fn epoch(&self) -> u64 {
+        self.inner.epoch.load(Ordering::Acquire)
+    }
+
+    /// Advances the epoch by one. Every thread whose deadline it reaches yields at its next
+    /// safepoint. Cheap, and callable from any host thread: a ticker calls it.
+    pub fn increment_epoch(&self) {
+        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The address of the epoch, for a thread's context.
+    pub(crate) fn epoch_address(&self) -> usize {
+        self.inner.epoch.as_ptr() as usize
+    }
+
+    /// A number that differs between two engines whose compiled modules cannot stand in
+    /// for each other's: another build, another host, another setting
+    /// (`docs/wasm-engine.md` §5.4).
+    pub fn fingerprint(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.inner.compiler.fingerprint().hash(&mut hasher);
+        env!("WASMOS_WASM_ENGINE_FINGERPRINT").hash(&mut hasher);
+        hasher.finish()
     }
 
     pub(crate) fn compiler(&self) -> &Compiler {
@@ -113,7 +152,9 @@ impl Engine {
         let published = info.trampolines.get_or_init(|| {
             let trampolines =
                 self.inner.compiler.trampolines(&info.ty).map_err(|err| err.to_string())?;
-            let code = CodeMemory::publish(&trampolines.code).map_err(|err| err.to_string())?;
+            let info = CodeInfo { traps: trampolines.code.traps.clone(), ..CodeInfo::default() };
+            let code = CodeMemory::publish(&trampolines.code, Arc::new(info))
+                .map_err(|err| err.to_string())?;
             let missing = || "a trampoline outside its code".to_string();
             let entry = code.address(trampolines.entry).ok_or_else(missing)?;
             let host = code.address(trampolines.host).ok_or_else(missing)?;

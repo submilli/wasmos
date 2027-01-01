@@ -50,8 +50,10 @@ impl Stack {
         mapping.write(offset, &bytes).ok_or_else(too_large)?;
         let sp = mapping.base().checked_add(offset).ok_or_else(too_large)?;
         let low = mapping.base().checked_add(guard).ok_or_else(too_large)?;
+        let high = mapping.base().checked_add(len).ok_or_else(too_large)?;
         shared.switch.child_sp.store(sp, Ordering::Release);
         shared.stack_low.store(low, Ordering::Release);
+        shared.stack_high.store(high, Ordering::Release);
         Ok(Self { _mapping: mapping })
     }
 
@@ -74,6 +76,20 @@ pub(super) fn switch_out(shared: &Shared) {
     // running, and `main` runs nowhere else), so `to` is where `switch_in` saved the
     // resumer's registers, in a frame that is waiting for exactly this switch.
     unsafe { arch::switch(shared.switch.child_sp.as_ptr(), to, 0) };
+}
+
+/// The word at `address`, a multiple of 8, if it is in the stack.
+pub(super) fn peek(shared: &Shared, address: usize) -> Option<u64> {
+    let low = shared.stack_low.load(Ordering::Acquire);
+    let high = shared.stack_high.load(Ordering::Acquire);
+    if address < low || address.checked_add(8)? > high {
+        return None;
+    }
+    // SAFETY: the word is inside the stack's mapping above its guard, all of which is
+    // readable for as long as the mapping is there, and the caller is the host thread
+    // that runs the coroutine (`Suspender::peek`), inside the `resume` that borrows it.
+    // The address is aligned, and what is read is plain words.
+    Some(unsafe { (address as *const u64).read_volatile() })
 }
 
 type Main = extern "C" fn(usize, usize) -> !;

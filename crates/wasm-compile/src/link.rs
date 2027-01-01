@@ -3,7 +3,7 @@
 
 use cranelift_codegen::binemit::Reloc;
 
-use crate::artifact::{Code, Libcall, LibcallSite, TrapSite};
+use crate::artifact::{Code, Libcall, LibcallSite, Location, Redirect, TrapSite};
 use crate::error::CompileError;
 
 /// What a relocation refers to.
@@ -31,9 +31,14 @@ pub(crate) struct Body {
     pub(crate) align: u32,
     pub(crate) relocs: Vec<Relocation>,
     pub(crate) traps: Vec<TrapSite>,
+    pub(crate) redirects: Vec<Redirect>,
+    pub(crate) locations: Vec<Location>,
 }
 
 const TOO_LARGE: CompileError = CompileError::TooLarge("the module's code");
+fn outside() -> CompileError {
+    CompileError::Body("a body names a place outside itself".to_string())
+}
 
 fn patch<const N: usize>(
     text: &mut [u8],
@@ -111,10 +116,29 @@ pub(crate) fn link(
 
     let mut traps = Vec::new();
     let mut libcalls = Vec::new();
+    let mut redirects = Vec::new();
+    let mut locations = Vec::new();
     for (body, start) in bodies.iter().zip(&offsets) {
+        let len = u32::try_from(body.bytes.len()).map_err(|_| TOO_LARGE)?;
+        // An offset a body gives is inside the body, whoever wrote it.
+        let place = |offset: u32, limit: u32| {
+            let inside = (offset <= limit).then_some(offset);
+            inside.and_then(|offset| start.checked_add(offset)).ok_or_else(outside)
+        };
         for trap in &body.traps {
-            let offset = start.checked_add(trap.offset).ok_or(TOO_LARGE)?;
+            let offset = place(trap.offset, len.saturating_sub(1))?;
             traps.push(TrapSite { offset, code: trap.code });
+        }
+        for redirect in &body.redirects {
+            let from = place(redirect.from, len.saturating_sub(1))?;
+            redirects.push(Redirect { from, to: place(redirect.to, len.saturating_sub(1))? });
+        }
+        for location in &body.locations {
+            if location.start > location.end {
+                return Err(outside());
+            }
+            let (start, end) = (place(location.start, len)?, place(location.end, len)?);
+            locations.push(Location { start, end, loc: location.loc });
         }
         for reloc in &body.relocs {
             let site = start.checked_add(reloc.offset).ok_or(TOO_LARGE)?;
@@ -135,5 +159,7 @@ pub(crate) fn link(
         }
     }
     traps.sort_by_key(|trap| trap.offset);
-    Ok(Linked { code: Code { text, traps, libcalls, align }, offsets })
+    redirects.sort_by_key(|redirect| redirect.from);
+    locations.sort_by_key(|location| location.start);
+    Ok(Linked { code: Code { text, traps, libcalls, align, redirects, locations }, offsets })
 }

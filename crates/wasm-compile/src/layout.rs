@@ -28,8 +28,34 @@ pub mod thread {
     pub const ENTRY_FP: i32 = 24;
     /// Where that entry continues when the code it called traps.
     pub const ENTRY_PC: i32 = 32;
+    /// The address of the engine's epoch: a 64-bit counter the embedder advances. The same
+    /// for as long as the thread lives.
+    pub const EPOCH: i32 = 40;
+    /// The epoch at which the thread leaves compiled code at its next safepoint, all ones
+    /// for never. A request from outside (a poll, a trap, a yield) writes zero here, so one
+    /// comparison finds both (`docs/wasm-engine.md` §3.7).
+    pub const DEADLINE: i32 = 48;
+    /// The address of the thread's cells for thread-scoped globals. The same for as long
+    /// as the thread lives (`docs/wasm-engine.md` §3.8).
+    pub const GLOBALS: i32 = 56;
+    /// The address of the thread's safepoint page, or zero if threads have none: a page
+    /// that can be read unless something is asked of the thread. A body given as machine
+    /// code reads it to reach a safepoint by a fault (`docs/wasm-engine.md` §3.7).
+    pub const SAFEPOINT_PAGE: i32 = 64;
     /// How many words compiled code knows of. The runtime may keep more after them.
-    pub const WORDS: usize = 5;
+    pub const WORDS: usize = 9;
+}
+
+/// What the safepoint builtin answers ([`builtin::SAFEPOINT`]).
+pub mod safepoint {
+    /// Go on.
+    pub const CONTINUE: i32 = 0;
+    /// The embedder asked for a poll, and the caller said it can run one: run it, then go
+    /// on.
+    pub const POLL: i32 = 1;
+    /// Stop: the caller executes a trap of code `Host`, and what ends the call is in the
+    /// thread.
+    pub const TRAP: i32 = 2;
 }
 
 /// Offsets into the context of a host function, which a host function's record has where an
@@ -88,8 +114,13 @@ pub mod builtin {
     pub const TABLE_INIT: u32 = 8;
     /// `elem.drop`: `fn(instance, thread, seg: u32)`.
     pub const ELEM_DROP: u32 = 9;
+    /// The slow half of a safepoint: `fn(instance, thread, can_poll: i32) -> i32`, called
+    /// when the epoch has reached the thread's deadline word. It yields to the embedder if
+    /// the deadline passed, and answers one of [`super::safepoint`]: go on, run the poll
+    /// action (only when `can_poll` is not zero), or trap.
+    pub const SAFEPOINT: u32 = 10;
     /// How many builtins there are.
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 11;
 }
 
 /// Offsets within one entry of the imported-functions array of an instance context.
@@ -124,8 +155,8 @@ pub mod instance {
 /// | imported functions | 24 bytes | the code address, context, and function record address |
 /// | tables | 16 bytes | the address of the first element, the address of the length word |
 /// | memories | 16 bytes | the address of byte 0, the address of the length word (bytes) |
-/// | imported globals | 8 bytes | the address of the global's cell |
-/// | defined globals | 16 bytes | the cell itself |
+/// | imported globals | 8 bytes | the address of the global's cell; for a thread-scoped one, the offset of its cell in a thread's block |
+/// | defined globals | 16 bytes | the cell itself; for a thread-scoped one, that offset in the first word |
 /// | function records | 32 bytes | one per function of [`ModuleDesc::escaping_funcs`] |
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceLayout {
@@ -139,6 +170,8 @@ pub struct InstanceLayout {
     size: u32,
     counts: Counts,
     escaping: Vec<u32>,
+    /// The thread-scoped globals, sorted.
+    thread_globals: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +234,7 @@ impl InstanceLayout {
             size,
             counts,
             escaping,
+            thread_globals: desc.extensions.thread_globals.clone(),
         })
     }
 
@@ -242,13 +276,16 @@ impl InstanceLayout {
 
     /// Where global `global` is reached from.
     pub fn global(&self, global: u32) -> Option<GlobalPlace> {
+        let scoped = self.thread_globals.binary_search(&global).is_ok();
         if global < self.counts.imported_globals {
             let offset = Self::entry(self.imported_globals, global, self.counts.imported_globals, 8)?;
-            return Some(GlobalPlace::Indirect(offset));
+            let place = if scoped { GlobalPlace::Thread(offset) } else { GlobalPlace::Indirect(offset) };
+            return Some(place);
         }
         let defined = global.checked_sub(self.counts.imported_globals)?;
         let limit = self.counts.globals.checked_sub(self.counts.imported_globals)?;
-        Self::entry(self.defined_globals, defined, limit, 16).map(GlobalPlace::Inline)
+        let offset = Self::entry(self.defined_globals, defined, limit, 16)?;
+        Some(if scoped { GlobalPlace::Thread(offset) } else { GlobalPlace::Inline(offset) })
     }
 
     /// Where the record of function `func` is, if the module keeps one for it.
@@ -271,6 +308,9 @@ pub enum GlobalPlace {
     Inline(i32),
     /// The address of the cell is in the instance context at this offset.
     Indirect(i32),
+    /// The global is thread-scoped: the instance context has, at this offset, how far the
+    /// cell is from the start of a thread's block of cells ([`thread::GLOBALS`]).
+    Thread(i32),
 }
 
 /// What the compiler assumes of every memory (`docs/wasm-engine.md` §3.4).

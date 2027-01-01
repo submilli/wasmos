@@ -5,7 +5,7 @@ use std::ptr::NonNull;
 
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-    PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READWRITE,
+    PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
@@ -41,6 +41,23 @@ pub(super) fn protect_executable(base: NonNull<u8>, len: usize) -> io::Result<()
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Makes pages that hold nothing readable, or inaccessible.
+pub(super) fn protect_page(base: NonNull<u8>, len: usize, readable: bool) -> io::Result<()> {
+    let access = if readable { PAGE_READONLY } else { PAGE_NOACCESS };
+    // SAFETY: the range is a whole reservation of this module's that nothing is stored in.
+    // Committing it again is allowed and gives it this protection.
+    let base = unsafe { VirtualAlloc(base.as_ptr().cast(), len, MEM_COMMIT, access) };
+    if base.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Files are not mapped on Windows yet: the caller reads the file.
+pub(super) fn map_file(_file: &std::fs::File, _offset: u64, _len: usize) -> io::Result<Option<NonNull<u8>>> {
+    Ok(None)
 }
 
 pub(super) fn release(base: NonNull<u8>, _len: usize) {

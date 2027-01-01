@@ -117,6 +117,24 @@ pub(super) fn switch_out(shared: &Shared) {
     unsafe { SwitchToFiber(parent) };
 }
 
+/// The word at `address`, a multiple of 8, if it is in the part of the stack that is in
+/// use.
+pub(super) fn peek(shared: &Shared, address: usize) -> Option<u64> {
+    // An exception handler runs on the stack of the code that faulted, below it. So
+    // everything from here up to the top of the stack is memory the stack has used, which
+    // is committed; below here it may not be.
+    let here = 0u64;
+    let low = std::ptr::from_ref(&here) as usize;
+    let high = shared.stack_high.load(Ordering::Acquire);
+    if address < low || address.checked_add(8)? > high {
+        return None;
+    }
+    // SAFETY: the word is in the fiber's stack between this frame and its top, which is
+    // committed, and the caller is the host thread that runs the fiber
+    // (`Suspender::peek`), inside the `resume` that borrows it. The address is aligned.
+    Some(unsafe { (address as *const u64).read_volatile() })
+}
+
 /// The first function on a coroutine's stack.
 unsafe extern "system" fn main(data: *mut c_void) {
     // SAFETY: `data` is the `Arc::as_ptr` given to `CreateFiberEx`. The `Coroutine` that
@@ -126,6 +144,7 @@ unsafe extern "system" fn main(data: *mut c_void) {
     // SAFETY: both are valid places for a word. On a fiber this gives the fiber's stack.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
     shared.stack_low.store(low, Ordering::Release);
+    shared.stack_high.store(high, Ordering::Release);
     shared.run();
     switch_out(shared);
     // A finished coroutine is never resumed, and a fiber's routine must not return: that

@@ -3,10 +3,13 @@
 //!
 //! This half of the translator is not ported. It is the contract of [`crate::layout`] written
 //! as Cranelift IR, and it is the only place that knows the contract. Calls are in
-//! [`calls`]; memories and globals are here.
+//! [`calls`], globals and safepoints in [`state`]; memories are here.
 
 mod bulk;
 mod calls;
+mod state;
+
+pub(crate) use state::Poll;
 
 use std::collections::HashMap;
 
@@ -20,7 +23,7 @@ use cranelift_frontend::FunctionBuilder;
 
 use super::simd::canonicalize_v128;
 use crate::error::CompileError;
-use crate::layout::{builtin, instance, GlobalPlace, InstanceLayout, MemoryPlan, VALUE_SLOT};
+use crate::layout::{builtin, instance, InstanceLayout, MemoryPlan, VALUE_SLOT};
 use crate::module::ModuleDesc;
 use crate::trap::TrapCode;
 use crate::types::{AddrType, FuncType, ValType};
@@ -101,6 +104,8 @@ pub(crate) struct FuncEnv<'m> {
     memory: MemoryPlan,
     pub(crate) ptr: ir::Type,
     host_call_conv: CallConv,
+    /// Whether safepoints check anything (`Options::safepoints`).
+    safepoints: bool,
     /// The instance context this function was called with.
     pub(crate) vmctx: Value,
     /// The thread context this function was called with.
@@ -126,6 +131,7 @@ impl<'m> FuncEnv<'m> {
         memory: MemoryPlan,
         ptr: ir::Type,
         host_call_conv: CallConv,
+        safepoints: bool,
         vmctx: Value,
         thread: Value,
         ret_ptr: Option<Value>,
@@ -138,6 +144,7 @@ impl<'m> FuncEnv<'m> {
             memory,
             ptr,
             host_call_conv,
+            safepoints,
             vmctx,
             thread,
             ret_ptr,
@@ -403,48 +410,4 @@ impl<'m> FuncEnv<'m> {
             AddrType::I64 => old,
         })
     }
-
-    fn global_place(
-        &self,
-        b: &mut FunctionBuilder<'_>,
-        global: u32,
-    ) -> Result<(Value, i32, ir::Type), CompileError> {
-        let ty = usize::try_from(global)
-            .ok()
-            .and_then(|global| self.desc.globals.get(global))
-            .ok_or(CompileError::Internal("a global the module does not have"))?;
-        let ty = value_type(ty.content);
-        Ok(match self.layout.global(global).ok_or(LAYOUT)? {
-            GlobalPlace::Inline(offset) => (self.vmctx, offset, ty),
-            GlobalPlace::Indirect(offset) => (self.field(b, offset), 0, ty),
-        })
-    }
-
-    /// `global.get`.
-    pub(crate) fn global_get(
-        &mut self,
-        b: &mut FunctionBuilder<'_>,
-        global: u32,
-    ) -> Result<Value, CompileError> {
-        let (base, offset, ty) = self.global_place(b, global)?;
-        Ok(b.ins().load(ty, plain(), base, offset))
-    }
-
-    /// `global.set`.
-    pub(crate) fn global_set(
-        &mut self,
-        b: &mut FunctionBuilder<'_>,
-        global: u32,
-        value: Value,
-    ) -> Result<(), CompileError> {
-        let (base, offset, _) = self.global_place(b, global)?;
-        b.ins().store(plain(), value, base, offset);
-        Ok(())
-    }
-
-    /// A safepoint: the start of a function or of a loop's body (`docs/wasm-engine.md` §3.7).
-    ///
-    /// Nothing is emitted here yet. It is where a check of fuel, of a deadline or of a
-    /// request to stop will go, which is why every loop header and every entry calls it.
-    pub(crate) fn safepoint(&mut self, _b: &mut FunctionBuilder<'_>) {}
 }

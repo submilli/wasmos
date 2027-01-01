@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use manifest::{Manifest, Verdict};
-use wasmos_wasm_engine::{Config, Engine, Error, Module};
+use wasmos_wasm_engine::{Capture, Config, Engine, Error, Module};
 
 /// A copy of a suite, and the manifest that goes with it.
 struct Suite {
@@ -181,7 +181,7 @@ fn run(engine: &Engine, suite: &Suite, manifest: &Manifest, path: &str) -> Repor
     report
 }
 
-fn run_suite(suite: &Suite) {
+fn run_suite(suite: &Suite, config: &Config) {
     let manifest = suite.manifest();
     let scripts = suite.scripts();
     let unlisted: Vec<&String> =
@@ -191,7 +191,7 @@ fn run_suite(suite: &Suite) {
         manifest.files.keys().filter(|path| !scripts.contains(path)).collect();
     assert!(gone.is_empty(), "scripts the manifest lists and the suite lacks: {gone:?}");
 
-    let engine = Engine::new(&Config::default()).unwrap();
+    let engine = Engine::new(config).unwrap();
     let next = AtomicUsize::new(0);
     let reports: Mutex<BTreeMap<String, Report>> = Mutex::new(BTreeMap::new());
     let workers = std::thread::available_parallelism().map_or(4, usize::from);
@@ -260,12 +260,23 @@ fn run_suite(suite: &Suite) {
 
 #[test]
 fn testsuite() {
-    run_suite(&TESTSUITE);
+    run_suite(&TESTSUITE, &Config::default());
 }
 
 #[test]
 fn testsuite_1_0() {
-    run_suite(&TESTSUITE_1_0);
+    run_suite(&TESTSUITE_1_0, &Config::default());
+}
+
+/// What an embedder switches on changes nothing of what a module does
+/// (`docs/wasm-engine.md` §2.1): the suite again, with safepoints in every function and
+/// loop, a safepoint page for every thread, source locations, and traps that capture.
+#[test]
+fn testsuite_with_the_embedders_mechanisms_on() {
+    let capture = Capture { registers: true, frames: 8, stack_words: 64 };
+    let config =
+        Config { safepoints: true, safepoint_page: true, locations: true, capture, ..Config::default() };
+    run_suite(&TESTSUITE, &config);
 }
 
 /// Prints, for every script, the features its modules need, in the manifest's form. Not a

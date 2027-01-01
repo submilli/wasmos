@@ -270,7 +270,7 @@ fn a_host_function_has_its_stack_at_the_limit() {
     let (descend, depth, reset) = (export("descend"), export("depth"), export("reset"));
 
     // How deep the stack goes: descend until it is exhausted.
-    let trap = *thread.call(descend, &[Val::I32(i32::MAX)]).unwrap_err().as_trap().unwrap();
+    let trap = thread.call(descend, &[Val::I32(i32::MAX)]).unwrap_err().as_trap().unwrap().clone();
     assert_eq!(trap.code(), TrapCode::StackExhausted);
     let Val::I32(deepest) = thread.call(depth, &[]).unwrap()[0] else { panic!("an i32") };
     assert!(deepest > 1000, "only {deepest} frames fit");
@@ -305,7 +305,7 @@ fn a_host_function_raises_a_trap_or_an_error() {
     let run = instance.func(&store, "run").unwrap().unwrap();
     let after = instance.func(&store, "after").unwrap().unwrap();
 
-    let trap = *thread.call(run, &[Val::I32(0)]).unwrap_err().as_trap().unwrap();
+    let trap = thread.call(run, &[Val::I32(0)]).unwrap_err().as_trap().unwrap().clone();
     assert_eq!(trap.code(), TrapCode::Unreachable);
     assert!(matches!(thread.call(run, &[Val::I32(1)]), Err(Error::Host(err)) if err.to_string() == "the host says no"));
     // Neither went on past the call.
@@ -354,4 +354,23 @@ fn rounding_on_a_baseline_processor() {
     assert_eq!(call("trunc", Val::f64(-1.75)), Val::f64(-1.0));
     assert_eq!(call("nearest", Val::f32(2.5)), Val::f32(2.0));
     assert_eq!(call("nearest", Val::f32(3.5)), Val::f32(4.0));
+}
+
+#[test]
+fn a_trap_the_embedder_asks_for_at_a_safepoint() {
+    let engine = Engine::new(&Config { safepoints: true, ..Config::default() }).unwrap();
+    let store = Store::new(&engine);
+    let module = Module::new(&engine, &wat::parse_str(MODULE).unwrap()).unwrap();
+    let mut thread = Thread::new(&store).unwrap();
+    let instance = Instance::new(&store, &module, &[], &mut thread).unwrap();
+    let div = instance.func(&store, "div_u").unwrap().unwrap();
+    thread.handle().request_trap();
+    let error = thread.call(div, &[Val::I32(6), Val::I32(3)]).unwrap_err();
+    let trap = error.as_trap().unwrap();
+    assert_eq!((trap.code(), trap.fault_address()), (TrapCode::Interrupted, None));
+    assert_eq!(trap.to_string(), "interrupted");
+    // It was asked once: the thread runs again, and its own traps are its own.
+    assert_eq!(thread.call(div, &[Val::I32(6), Val::I32(3)]).unwrap(), vec![Val::I32(2)]);
+    let error = thread.call(div, &[Val::I32(6), Val::I32(0)]).unwrap_err();
+    assert_eq!(error.as_trap().unwrap().code(), TrapCode::IntegerDivideByZero);
 }

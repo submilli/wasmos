@@ -42,7 +42,9 @@ fn the_thread_context_is_the_documented_one() {
     assert_eq!(layout::thread::ENTRY_SP, 16);
     assert_eq!(layout::thread::ENTRY_FP, 24);
     assert_eq!(layout::thread::ENTRY_PC, 32);
-    assert_eq!(layout::thread::WORDS, 5);
+    assert_eq!((layout::thread::EPOCH, layout::thread::DEADLINE), (40, 48));
+    assert_eq!((layout::thread::GLOBALS, layout::thread::SAFEPOINT_PAGE), (56, 64));
+    assert_eq!(layout::thread::WORDS, 9);
     assert_eq!((layout::func_ref::CODE, layout::func_ref::CONTEXT), (0, 8));
     assert_eq!((layout::func_ref::TYPE_ID, layout::func_ref::SIZE), (16, 32));
     assert_eq!(layout::VALUE_SLOT, 16);

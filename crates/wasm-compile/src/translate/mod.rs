@@ -20,13 +20,13 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use wasmparser::{FuncValidator, FunctionBody, Operator, ValidatorResources};
 
-pub(crate) use env::{uses_ret_ptr, value_type, wasm_signature, FUNC_NAMESPACE};
+pub(crate) use env::{uses_ret_ptr, value_type, wasm_signature, FuncEnv, Poll, FUNC_NAMESPACE};
+pub(crate) use memory::guest;
 
 use crate::error::CompileError;
 use crate::layout::{InstanceLayout, MemoryPlan};
 use crate::module::ModuleDesc;
 use crate::types::{FuncType, ValType};
-use env::FuncEnv;
 use stack::Stacks;
 
 /// What every function of a module is translated against.
@@ -39,6 +39,42 @@ pub(crate) struct ModuleEnv<'m> {
     pub(crate) frontend: cranelift_codegen::isa::TargetFrontendConfig,
     pub(crate) has_round: bool,
     pub(crate) has_pshufb: bool,
+    /// Whether safepoints check anything.
+    pub(crate) safepoints: bool,
+    /// Whether a Wasm body records where in the binary each instruction came from.
+    pub(crate) locations: bool,
+}
+
+impl<'m> ModuleEnv<'m> {
+    /// What a function being built is translated against.
+    pub(crate) fn func_env(&self, vmctx: Value, thread: Value, ret_ptr: Option<Value>) -> FuncEnv<'m> {
+        FuncEnv::new(
+            self.desc,
+            self.layout,
+            self.memory,
+            self.ptr,
+            self.host_call_conv,
+            self.safepoints,
+            vmctx,
+            thread,
+            ret_ptr,
+            self.has_round,
+            self.has_pshufb,
+        )
+    }
+
+    /// What the safepoints of function `func` do when a poll is asked for: at its entry,
+    /// and at its loops. The poll function does not poll itself.
+    pub(crate) fn polls(&self, func: u32) -> (Poll, Poll) {
+        let extensions = &self.desc.extensions;
+        match extensions.poll {
+            Some(poll) if poll != func => {
+                let at_entry = extensions.unpolled.binary_search(&func).is_err();
+                (if at_entry { Poll::Call(poll) } else { Poll::None }, Poll::Call(poll))
+            }
+            _ => (Poll::None, Poll::None),
+        }
+    }
 }
 
 /// State kept between functions so that its allocations are reused.
@@ -54,6 +90,8 @@ pub(crate) struct Cx<'m, 'f> {
     pub(crate) env: FuncEnv<'m>,
     /// The variable of each local, parameters first.
     locals: Vec<Variable>,
+    /// What a loop's safepoint does when a poll is asked for.
+    pub(crate) poll: Poll,
 }
 
 impl Cx<'_, '_> {
@@ -284,6 +322,7 @@ impl Translator {
         validator: &mut FuncValidator<ValidatorResources>,
         body: &FunctionBody<'_>,
         ty: &FuncType,
+        index: u32,
         func: &mut ir::Function,
     ) -> Result<(), CompileError> {
         let invalid = |e: wasmparser::BinaryReaderError| CompileError::invalid(&e);
@@ -346,26 +385,22 @@ impl Translator {
             }
         }
 
-        let env = FuncEnv::new(
-            module.desc,
-            module.layout,
-            module.memory,
-            module.ptr,
-            module.host_call_conv,
-            vmctx,
-            thread,
-            ret_ptr,
-            module.has_round,
-            module.has_pshufb,
-        );
-        let mut cx = Cx { b, s: &mut self.stacks, env, locals };
-        cx.env.safepoint(&mut cx.b);
+        let env = module.func_env(vmctx, thread, ret_ptr);
+        let (at_entry, at_loops) = module.polls(index);
+        let mut cx = Cx { b, s: &mut self.stacks, env, locals, poll: at_loops };
+        cx.env.safepoint(&mut cx.b, at_entry)?;
 
         let mut ops = wasmparser::OperatorsReader::new(reader);
         while !ops.eof() {
             let offset = ops.original_position();
             let op = ops.read().map_err(malformed)?;
             validator.op(offset, &op).map_err(invalid)?;
+            if module.locations {
+                // Where the instruction is in the binary, which is what a frame of a
+                // backtrace gives for it.
+                let loc = u32::try_from(offset).unwrap_or(u32::MAX);
+                cx.b.set_srcloc(ir::SourceLoc::new(loc));
+            }
             cx.operator(&op)?;
         }
         ops.finish().map_err(malformed)?;

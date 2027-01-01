@@ -203,12 +203,13 @@ fn unsafe_in_the_runtime_half_is_only_in_the_listed_modules() {
 
 /// The sandbox is one function: `FuncEnv::address` turns an index into a memory and an
 /// offset into an address that is inside the memory's reservation or its guard, and
-/// nothing else in the translator makes an address of guest memory
-/// (`docs/wasm-engine.md` §3.4).
+/// nothing else in the compiler makes an address of guest memory
+/// (`docs/wasm-engine.md` §3.4). A body an embedder builds is handed the address of the
+/// same function (`BodyCx::heap_addr`, §4.4).
 #[test]
 fn guest_memory_is_addressed_by_one_function() {
     let root = workspace_root();
-    let (access, atomic) = ("translate/memory.rs", "translate/atomics.rs");
+    let (access, atomic, facade) = ("translate/memory.rs", "translate/atomics.rs", "src/body.rs");
     let accesses = |src: &str| -> Vec<String> {
         let uses = src.lines().filter(|line| line.contains("guest()") && !line.contains("fn guest()"));
         uses.map(|line| line.trim().to_string()).collect()
@@ -238,6 +239,13 @@ fn guest_memory_is_addressed_by_one_function() {
             assert_eq!(src.matches(".address(").count(), 1, "{file}: only `atomic_address` asks");
             let asks = "cx.env.address(&mut cx.b, memarg.memory, index, memarg.offset, size)";
             assert!(src.contains(&format!("\n    {asks}\n}}")), "{file}: `atomic_address` ends so");
+        } else if file.ends_with(facade) {
+            // What a body of the embedder's is given is that function's address, and the
+            // flags of an access to guest memory with it.
+            let asks = "let address = self.env.address(self.builder, memory, index, offset, size)?;";
+            assert_eq!(src.matches(".address(").count(), 1, "{file}: only `heap_addr` asks");
+            assert!(src.contains(&format!("{asks}\n        Ok((address, guest()))")), "{file}");
+            assert_eq!(accesses(&src).len(), 1, "{file}: the flags go with that address only");
         } else {
             assert!(!src.contains(".address("), "{file} must not make an address of guest memory");
             assert!(!src.contains("guest()"), "{file} must not access guest memory");

@@ -27,6 +27,40 @@ pub struct Config {
     /// Compile for the least processor of the host's architecture instead of the one the
     /// engine runs on. Tests use it to reach code that only an old processor gets.
     pub baseline: bool,
+    /// Compiled code checks a deadline and the embedder's requests at every function entry
+    /// and loop header (`docs/wasm-engine.md` §3.7). Off, which is the default, it checks
+    /// nothing: a thread runs until its function returns, and cannot be made to yield,
+    /// poll or stop from outside.
+    pub safepoints: bool,
+    /// Every thread has a page that is made inaccessible while something is asked of the
+    /// thread, so that a body given as machine code can reach a safepoint by a fault
+    /// instead of a comparison (`docs/wasm-engine.md` §3.7). Its address is in the thread
+    /// context.
+    pub safepoint_page: bool,
+    /// How many thread-scoped globals a store can have (`docs/wasm-engine.md` §3.8). Every
+    /// thread reserves 16 bytes of address space for each.
+    pub thread_globals: u32,
+    /// How many calls from a host function back into compiled code can be inside one
+    /// another on a thread (`docs/wasm-engine.md` §6.6). One more is a trap, as a stack
+    /// that is exhausted is.
+    pub entry_depth: u32,
+    /// A Wasm body records where in the binary each instruction came from, for the frames
+    /// of a trap. Costs memory for every module.
+    pub locations: bool,
+    /// What a trap keeps of the thread at its fault (`docs/wasm-engine.md` §7.4).
+    pub capture: Capture,
+}
+
+/// What a trap keeps of the thread at its fault, beyond the program counter. The room for
+/// it is made with each thread, so nothing is allocated when a fault happens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capture {
+    /// The registers at the fault.
+    pub registers: bool,
+    /// The most frames of compiled code a trap records, innermost first. Zero for none.
+    pub frames: u32,
+    /// The most words of stack a trap records, over all of its frames. Zero for none.
+    pub stack_words: u32,
 }
 
 impl Default for Config {
@@ -37,6 +71,12 @@ impl Default for Config {
             stack_size: 2 * 1024 * 1024,
             host_stack: 512 * 1024,
             baseline: false,
+            safepoints: false,
+            safepoint_page: false,
+            thread_globals: 4096,
+            entry_depth: 128,
+            locations: false,
+            capture: Capture::default(),
         }
     }
 }

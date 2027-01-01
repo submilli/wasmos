@@ -13,7 +13,7 @@ use crate::engine::TypeInfo;
 use crate::entry;
 use crate::error::Error;
 use crate::store::{Handle, Store};
-use crate::thread::ThreadState;
+use crate::thread_state::ThreadState;
 use crate::val::{Slot, Val};
 
 /// A function of a store, compiled or the host's: what is needed to call it and to put it

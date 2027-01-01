@@ -57,6 +57,11 @@ impl Context {
         Some(())
     }
 
+    /// Reads the word at `offset`, a multiple of 8 inside the context.
+    pub(crate) fn get(&self, offset: i32) -> Option<u64> {
+        Some(self.word(offset)?.load(Ordering::Acquire))
+    }
+
     /// Writes a 16-byte cell at `offset`, a multiple of 16 inside the context.
     pub(crate) fn set_pair(&self, offset: i32, [lo, hi]: [u64; 2]) -> Option<()> {
         let [w0, w1] = &self.pair(offset)?.0;

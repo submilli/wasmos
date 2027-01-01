@@ -2,8 +2,14 @@
 
 use crate::error::Error;
 use crate::func::Func;
+use crate::global::Global;
+use crate::instance::{Extern, Instance};
+use crate::instantiate;
+use crate::module::Module;
+use crate::safepoint::ThreadHandle;
 use crate::store::Store;
-use crate::thread::{self, ThreadState};
+use crate::thread;
+use crate::thread_state::ThreadState;
 use crate::val::Val;
 
 /// The thread that called a host function.
@@ -42,5 +48,36 @@ impl<'a> Caller<'a> {
     /// then has to return that error, so that the stack unwinds.
     pub fn suspend(&mut self) -> Result<(), Error> {
         self.thread.suspend()
+    }
+
+    /// Instantiates `module` in the thread's store, from inside the host function, and
+    /// runs its start function on this thread. This is how code that was compiled while
+    /// the store runs is added to it (`docs/wasm-engine.md` §5.5).
+    pub fn instantiate(&mut self, module: &Module, imports: &[Extern]) -> Result<Instance, Error> {
+        let (handle, start) = instantiate::instantiate(self.thread.store(), module, imports)?;
+        if let Some(start) = start {
+            thread::call(self.thread, &start, &[])?;
+        }
+        Ok(Instance(handle))
+    }
+
+    /// The calling thread's value of a thread-scoped global.
+    pub fn global(&self, global: Global) -> Result<Val, Error> {
+        self.thread.global(global)
+    }
+
+    /// Changes the calling thread's value of a thread-scoped global.
+    pub fn set_global(&mut self, global: Global, value: Val) -> Result<(), Error> {
+        self.thread.set_global(global, value)
+    }
+
+    /// As [`Thread::yield_after`](crate::Thread::yield_after), for the calling thread.
+    pub fn yield_after(&mut self, ticks: Option<u64>) {
+        self.thread.yield_after(ticks);
+    }
+
+    /// A way to ask something of the calling thread from another host thread.
+    pub fn handle(&self) -> ThreadHandle {
+        self.thread.handle()
     }
 }

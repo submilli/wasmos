@@ -166,6 +166,24 @@ pub struct DataSegment {
     pub bytes: Vec<u8>,
 }
 
+/// What a module has that WebAssembly does not (`docs/wasm-engine.md` §2.1). Everything
+/// is empty for a module as the specification has it, which is what the parser makes; an
+/// embedder switches each on, by [`ModuleOptions`](crate::ModuleOptions) for a Wasm binary
+/// or here for a module it describes itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Extensions {
+    /// The globals whose value belongs to a thread: compiled code reads such a global from
+    /// the thread it runs on, not from the instance. Indices into [`ModuleDesc::globals`],
+    /// imported or defined; sorted, each once, and each of a mutable global.
+    pub thread_globals: Vec<u32>,
+    /// The function compiled code calls at a safepoint when the embedder asked for a poll:
+    /// imported or defined, of type `[] -> []`. `None`: code of this module runs no poll.
+    pub poll: Option<u32>,
+    /// The functions whose entry runs no poll, whatever was asked for: those that run
+    /// before the thread is ready for one. Sorted, each once. Their loops still do.
+    pub unpolled: Vec<u32>,
+}
+
 /// A module, but for the bodies of its functions.
 ///
 /// Every index space lists its imports first, as the specification has it: `funcs[i]` for
@@ -202,6 +220,8 @@ pub struct ModuleDesc {
     pub imported_memories: u32,
     /// How many of `globals` are imported.
     pub imported_globals: u32,
+    /// What the module has beyond WebAssembly. Empty unless an embedder asked.
+    pub extensions: Extensions,
 }
 
 impl ModuleDesc {

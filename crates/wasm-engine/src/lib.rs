@@ -29,7 +29,10 @@
 //! is checked by `crates/vm/tests/architecture_guards_engine.rs`. Every block has a
 //! `// SAFETY:` comment and holds one unsafe operation.
 
+mod cache;
 mod caller;
+mod capture;
+mod cells;
 mod code;
 mod config;
 mod context;
@@ -44,7 +47,9 @@ mod instantiate;
 mod libcalls;
 mod memory;
 mod module;
+mod provider;
 mod registry;
+mod safepoint;
 #[allow(unsafe_code)]
 mod stack;
 mod store;
@@ -52,12 +57,14 @@ mod store;
 mod sys;
 mod table;
 mod thread;
+mod thread_state;
 mod trap;
 mod traphandler;
 mod val;
 
 pub use caller::Caller;
-pub use config::{Config, MIN_HOST_STACK};
+pub use capture::{Frame, Registers, GPRS, VECTORS};
+pub use config::{Capture, Config, MIN_HOST_STACK};
 pub use engine::Engine;
 pub use error::Error;
 pub use func::{Func, HostFn};
@@ -65,6 +72,10 @@ pub use global::Global;
 pub use instance::{Extern, Instance};
 pub use memory::Memory;
 pub use module::{ExportType, ImportType, Module};
+pub use provider::{
+    Allocation, Limiter, LinearMemory, MemoryLayout, MemoryProvider, StoreOptions,
+};
+pub use safepoint::ThreadHandle;
 pub use store::Store;
 pub use table::Table;
 pub use thread::{Progress, Thread};
@@ -73,4 +84,12 @@ pub use val::{ExternRef, Val};
 pub use wasmos_wasm_compile::{
     AddrType, CompileError, ExternType, FuncType, GlobalType, Limits, MemoryType, RefType,
     TableType, TrapCode, ValType, MAX_PAGES, MAX_PAGES64, PAGE_SIZE,
+};
+/// What a module that is not a Wasm binary is made of: its description, and who writes
+/// the bodies of its functions (`docs/wasm-engine.md` §5.5).
+pub use wasmos_wasm_compile::{
+    cranelift_codegen, cranelift_frontend, layout, BodyCx, ConstExpr, ConstOp, DataKind,
+    DataSegment, ElementItems, ElementKind, ElementSegment, Export, Extensions, ExternKind,
+    FunctionSource, Import, ImportKind, Location, MachineCode, MachineCx, MachineReloc,
+    ModuleDesc, ModuleOptions, Redirect, RelocKind, TrapSite,
 };

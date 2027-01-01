@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use wasmos_wasm_compile::{AddrType, Limits, RefType, TableType};
 
 use crate::error::Error;
+use crate::provider::{Allocation, Ledger};
 use crate::store::{Handle, Store};
 use crate::sys::{self, Mapping};
 use crate::val::Val;
@@ -35,10 +36,23 @@ pub(crate) struct TableData {
     addr: AddrType,
     /// Taken to grow.
     growing: Mutex<()>,
+    /// Who is asked before the table grows, and what it allowed for the table as it was
+    /// made and for its growth.
+    ledger: Arc<Ledger>,
+    allowed: [AtomicU64; 2],
+}
+
+impl Drop for TableData {
+    fn drop(&mut self) {
+        let [made, grown] = &self.allowed;
+        self.ledger.release(Allocation::Table, made.load(Ordering::Acquire));
+        self.ledger.release(Allocation::TableGrowth, grown.load(Ordering::Acquire));
+    }
 }
 
 impl TableData {
-    pub(crate) fn new(ty: &TableType, init: u64) -> Result<Self, Error> {
+    /// A table of `ty` with every element `init`, if the store's limiter allows it.
+    pub(crate) fn new(ty: &TableType, init: u64, ledger: &Arc<Ledger>) -> Result<Self, Error> {
         let Limits { min, max } = ty.limits;
         let addr_max = ty.max_elements();
         if min > addr_max || max.is_some_and(|max| min > max || max > addr_max) {
@@ -48,6 +62,7 @@ impl TableData {
             let why = format!("a table of {min} elements exceeds limit {MAX_ELEMENTS}");
             return Err(Error::Resource(std::io::Error::new(std::io::ErrorKind::OutOfMemory, why)));
         }
+        let charge = ledger.charge(Allocation::Table, min.saturating_mul(8))?;
         let effective_max = max.unwrap_or(MAX_ELEMENTS).min(MAX_ELEMENTS);
         let mapping = if effective_max == 0 {
             None
@@ -78,6 +93,7 @@ impl TableData {
             }
             Some(mapping)
         };
+        charge.keep();
         Ok(Self {
             mapping,
             length: AtomicU64::new(min),
@@ -86,6 +102,8 @@ impl TableData {
             element: ty.element,
             addr: ty.addr,
             growing: Mutex::new(()),
+            ledger: Arc::clone(ledger),
+            allowed: [AtomicU64::new(min.saturating_mul(8)), AtomicU64::new(0)],
         })
     }
 
@@ -137,6 +155,8 @@ impl TableData {
         let old = self.len();
         let new = old.checked_add(delta).filter(|new| *new <= self.max)?;
         if delta > 0 {
+            let asked = delta.saturating_mul(8);
+            let charge = self.ledger.charge(Allocation::TableGrowth, asked).ok()?;
             let mapping = self.mapping.as_ref()?;
             let bytes = new.checked_mul(8).and_then(|b| usize::try_from(b).ok())?;
             let committed = sys::round_to_pages(bytes)?;
@@ -148,6 +168,10 @@ impl TableData {
                 }
             }
             self.length.store(new, Ordering::Release);
+            charge.keep();
+            if let Some(grown) = self.allowed.get(1) {
+                grown.fetch_add(asked, Ordering::AcqRel);
+            }
         }
         Some(old)
     }
@@ -243,7 +267,7 @@ impl Table {
             )));
         }
         let bits = init.to_bits_in(store)?;
-        store.add_table(Arc::new(TableData::new(&ty, bits)?)).map(Self)
+        store.add_table(Arc::new(TableData::new(&ty, bits, store.ledger())?)).map(Self)
     }
 
     /// The type of the table as it is now.
