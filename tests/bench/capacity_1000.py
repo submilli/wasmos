@@ -138,16 +138,20 @@ def _run_capacity_bench(
     cache_mode: str,
     concurrency: list[int],
     single_waves: int,
+    step_rounds: int = 1,
     warmup: int,
     vcpus: int,
     memory_mb: int,
+    task_size_gib: int | None = None,
     admission_percent: int,
     workers: int,
+    single_threaded_caller: bool = False,
     module_cache_mb: int,
     disk_cache_mb: int,
     idle_hold_ms: int,
     teardown_rounds: int,
     teardown_batch: int,
+    teardown_only: bool = False,
     timeout_secs: int,
 ) -> dict[str, Any]:
     cli_workload = workload.replace("_", "-")
@@ -166,6 +170,8 @@ def _run_capacity_bench(
         ",".join(str(n) for n in concurrency),
         "--single-waves",
         str(single_waves),
+        "--step-rounds",
+        str(step_rounds),
         "--warmup",
         str(warmup),
         "--vcpus",
@@ -189,10 +195,17 @@ def _run_capacity_bench(
         "--timeout-secs",
         str(timeout_secs),
     ]
+    if task_size_gib is not None:
+        argv += ["--task-size-gib", str(task_size_gib)]
+    if single_threaded_caller:
+        argv.append("--single-threaded-caller")
+    if teardown_only:
+        argv.append("--teardown-only")
     if cache_dir is not None:
         argv += ["--cache-dir", str(cache_dir)]
+    tag = "teardown" if teardown_only else f"steps={concurrency} rounds={step_rounds}"
     print(
-        f"  [wasmos] workload={workload} mode={cache_mode} steps={concurrency} mem={memory_mb}MiB ...",
+        f"  [wasmos] workload={workload} mode={cache_mode} {tag} mem={memory_mb}MiB ...",
         flush=True,
     )
     proc = subprocess.run(argv, capture_output=True, text=True, check=False)
@@ -202,6 +215,59 @@ def _run_capacity_bench(
             f"stderr: {proc.stderr}\nstdout: {proc.stdout[:500]}"
         )
     return json.loads(proc.stdout)
+
+
+def _aggregate_disk_cache_runs(reps: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(reps) <= 1:
+        return reps[0]
+    first_vals: list[float] = []
+    total_vals: list[float] = []
+    thrs: list[float] = []
+    walls: list[float] = []
+    order_key: list[tuple[float, int]] = []
+    for idx, rep in enumerate(reps):
+        s0 = rep["steps"][0]
+        f = s0["first_output_ms"].get("p50_ms")
+        t = s0["total_ms"].get("p50_ms")
+        if f is not None:
+            first_vals.append(f)
+        if t is not None:
+            total_vals.append(t)
+        thrs.append(s0["throughput_oses_per_sec"])
+        walls.append(s0["wall_ms"])
+        order_key.append((f if f is not None else float("inf"), idx))
+    order_key.sort()
+    chosen = reps[order_key[len(order_key) // 2][1]]
+
+    def _triple(vals: list[float]) -> tuple[float | None, float | None, float | None]:
+        if not vals:
+            return None, None, None
+        s = sorted(vals)
+        return round(s[0], 3), round(s[len(s) // 2], 3), round(s[-1], 3)
+
+    t_min, t_med, t_max = _triple(thrs)
+    w_min, w_med, w_max = _triple(walls)
+    f_min, f_med, f_max = _triple(first_vals)
+    tot_min, tot_med, tot_max = _triple(total_vals)
+    chosen["steps"][0]["spread"] = {
+        "rounds": len(reps),
+        "throughput_min_oses_per_sec": t_min,
+        "throughput_median_oses_per_sec": t_med,
+        "throughput_max_oses_per_sec": t_max,
+        "wall_min_ms": w_min,
+        "wall_median_ms": w_med,
+        "wall_max_ms": w_max,
+        "first_output_p50_min_ms": f_min,
+        "first_output_p50_median_ms": f_med,
+        "first_output_p50_max_ms": f_max,
+        "total_p50_min_ms": tot_min,
+        "total_p50_median_ms": tot_med,
+        "total_p50_max_ms": tot_max,
+        "per_round_throughput": thrs,
+        "per_round_first_output_p50_ms": [r["steps"][0]["first_output_ms"].get("p50_ms") for r in reps],
+        "per_round_total_p50_ms": [r["steps"][0]["total_ms"].get("p50_ms") for r in reps],
+    }
+    return chosen
 
 
 def _provision_images(wasmos_bin: Path, store_dir: Path, images: list[str]) -> dict[str, Any]:
@@ -266,11 +332,18 @@ def main() -> int:
     parser.add_argument("--pull", action="store_true", help="Run separate remote image pull phase first")
     parser.add_argument("--workloads", default="", help="Comma-separated workload subset")
     parser.add_argument("--steps", default="", help="Comma-separated concurrency steps")
+    parser.add_argument("--rounds", type=int, default=None, help="Repeated rounds per concurrency step for spread")
     parser.add_argument("--single-waves", type=int, default=None)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--vcpus", type=int, default=1)
+    parser.add_argument("--task-size-gib", type=int, default=None, help="Override TASK_SIZE in GiB (power of two)")
     parser.add_argument("--admission-percent", type=int, default=80)
     parser.add_argument("--workers", type=int, default=max(2, os.cpu_count() or 4))
+    parser.add_argument(
+        "--single-threaded-caller",
+        action="store_true",
+        help="Drive Os::start and console draining from a single-threaded Tokio runtime",
+    )
     parser.add_argument("--module-cache-mb", type=int, default=512)
     parser.add_argument("--disk-cache-mb", type=int, default=2048)
     parser.add_argument("--idle-hold-ms", type=int, default=None)
@@ -293,6 +366,7 @@ def main() -> int:
     if args.smoke:
         workloads = ["idle_shell", "shell_pipeline"]
         steps = [1, 10]
+        step_rounds = 2 if args.rounds is None else max(1, args.rounds)
         single_waves = 3 if args.single_waves is None else args.single_waves
         idle_hold_ms = 150 if args.idle_hold_ms is None else args.idle_hold_ms
         teardown_rounds = 3 if args.teardown_rounds is None else args.teardown_rounds
@@ -309,6 +383,7 @@ def main() -> int:
             if args.steps
             else [1, 10, 100, 1000]
         )
+        step_rounds = 5 if args.rounds is None else max(1, args.rounds)
         single_waves = 5 if args.single_waves is None else args.single_waves
         idle_hold_ms = 2000 if args.idle_hold_ms is None else args.idle_hold_ms
         teardown_rounds = 5 if args.teardown_rounds is None else args.teardown_rounds
@@ -362,11 +437,14 @@ def main() -> int:
                 cache_mode="empty_cache",
                 concurrency=[1],
                 single_waves=1,
+                step_rounds=1,
                 warmup=0,
                 vcpus=args.vcpus,
                 memory_mb=mem_mb,
+                task_size_gib=args.task_size_gib,
                 admission_percent=args.admission_percent,
                 workers=args.workers,
+                single_threaded_caller=args.single_threaded_caller,
                 module_cache_mb=args.module_cache_mb,
                 disk_cache_mb=args.disk_cache_mb,
                 idle_hold_ms=min(idle_hold_ms, 250),
@@ -384,30 +462,37 @@ def main() -> int:
 
             # 2. Populated disk cache (fresh Host, warm .cwasm disk cache, N=1 + N=10)
             disk_steps = [n for n in steps if n <= 10] or [1]
-            disk_rep = _run_capacity_bench(
-                bench_bin,
-                workload=w,
-                image=img,
-                store_dir=store_dir,
-                cache_dir=disk_cache_by_image[img],
-                cache_mode="populated_disk_cache",
-                concurrency=disk_steps,
-                single_waves=1,
-                warmup=0,
-                vcpus=args.vcpus,
-                memory_mb=mem_mb,
-                admission_percent=args.admission_percent,
-                workers=args.workers,
-                module_cache_mb=args.module_cache_mb,
-                disk_cache_mb=args.disk_cache_mb,
-                idle_hold_ms=min(idle_hold_ms, 250),
-                teardown_rounds=0,
-                teardown_batch=0,
-                timeout_secs=args.timeout_secs,
-            )
-            wasmos_results[w]["populated_disk_cache"] = disk_rep
+            disk_rounds = 1 if args.smoke else min(step_rounds, 3)
+            disk_reps = [
+                _run_capacity_bench(
+                    bench_bin,
+                    workload=w,
+                    image=img,
+                    store_dir=store_dir,
+                    cache_dir=disk_cache_by_image[img],
+                    cache_mode="populated_disk_cache",
+                    concurrency=disk_steps,
+                    single_waves=1,
+                    step_rounds=1,
+                    warmup=0,
+                    vcpus=args.vcpus,
+                    memory_mb=mem_mb,
+                    task_size_gib=args.task_size_gib,
+                    admission_percent=args.admission_percent,
+                    workers=args.workers,
+                    single_threaded_caller=args.single_threaded_caller,
+                    module_cache_mb=args.module_cache_mb,
+                    disk_cache_mb=args.disk_cache_mb,
+                    idle_hold_ms=min(idle_hold_ms, 250),
+                    teardown_rounds=0,
+                    teardown_batch=0,
+                    timeout_secs=args.timeout_secs,
+                )
+                for _ in range(disk_rounds)
+            ]
+            wasmos_results[w]["populated_disk_cache"] = _aggregate_disk_cache_runs(disk_reps)
 
-            # 3. Prepared in-memory host (full concurrency steps + repeated teardown retention)
+            # 3. Prepared in-memory host (full concurrency steps with multi-round spread)
             prep_rep = _run_capacity_bench(
                 bench_bin,
                 workload=w,
@@ -417,18 +502,50 @@ def main() -> int:
                 cache_mode="prepared_in_memory",
                 concurrency=steps,
                 single_waves=single_waves,
+                step_rounds=step_rounds,
                 warmup=args.warmup,
                 vcpus=args.vcpus,
                 memory_mb=mem_mb,
+                task_size_gib=args.task_size_gib,
                 admission_percent=args.admission_percent,
                 workers=args.workers,
+                single_threaded_caller=args.single_threaded_caller,
                 module_cache_mb=args.module_cache_mb,
                 disk_cache_mb=args.disk_cache_mb,
                 idle_hold_ms=idle_hold_ms,
-                teardown_rounds=teardown_rounds,
-                teardown_batch=teardown_batch,
+                teardown_rounds=0,
+                teardown_batch=0,
                 timeout_secs=args.timeout_secs,
             )
+
+            # 4. Repeated teardown retention in a clean Host process (uncontaminated by N=1,000 peak)
+            if teardown_rounds > 0:
+                ret_rep = _run_capacity_bench(
+                    bench_bin,
+                    workload=w,
+                    image=img,
+                    store_dir=store_dir,
+                    cache_dir=disk_cache_by_image[img],
+                    cache_mode="prepared_in_memory",
+                    concurrency=[teardown_batch],
+                    single_waves=1,
+                    step_rounds=1,
+                    warmup=args.warmup,
+                    vcpus=args.vcpus,
+                    memory_mb=mem_mb,
+                    task_size_gib=args.task_size_gib,
+                    admission_percent=args.admission_percent,
+                    workers=args.workers,
+                    single_threaded_caller=args.single_threaded_caller,
+                    module_cache_mb=args.module_cache_mb,
+                    disk_cache_mb=args.disk_cache_mb,
+                    idle_hold_ms=min(idle_hold_ms, 50),
+                    teardown_rounds=teardown_rounds,
+                    teardown_batch=teardown_batch,
+                    teardown_only=True,
+                    timeout_secs=args.timeout_secs,
+                )
+                prep_rep["teardown_retention"] = ret_rep["teardown_retention"]
             wasmos_results[w]["prepared_in_memory"] = prep_rep
 
         baselines: dict[str, Any] = {}
@@ -439,13 +556,14 @@ def main() -> int:
                 "microvm": probe_microvm_baseline(),
             }
         else:
-            print("  [baseline] running native host processes ...", flush=True)
+            print(f"  [baseline] running native host processes (rounds={step_rounds}) ...", flush=True)
             baselines["native"] = run_native_baselines(
                 workloads,
                 steps,
                 single_waves,
                 idle_hold_ms,
                 float(args.timeout_secs),
+                step_rounds=step_rounds,
             )
             if skip_docker:
                 baselines["container"] = {
@@ -471,11 +589,14 @@ def main() -> int:
         "benchmark_config": {
             "workloads": workloads,
             "concurrency_steps": steps,
+            "step_rounds": step_rounds,
             "single_waves": single_waves,
             "warmup": args.warmup,
             "vcpus": args.vcpus,
+            "task_size_gib": args.task_size_gib,
             "admission_policy": f"host_share({args.admission_percent}%)",
             "workers": args.workers,
+            "single_threaded_caller": args.single_threaded_caller,
             "module_cache_mb": args.module_cache_mb,
             "disk_cache_mb": args.disk_cache_mb,
             "idle_hold_ms": idle_hold_ms,

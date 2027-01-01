@@ -12,7 +12,7 @@ use wasmos_vm::{
     host_cpu_time,
 };
 
-use crate::metrics::{CpuWindow, PeakSampler, ResourceSnapshot};
+use crate::metrics::{CpuWindow, LiveOsGuard, PeakHandle, PeakSampler, ResourceSnapshot};
 use crate::report::{
     OutcomeCounts, PerOsStatus, PerOsTiming, StepReport, build_memory_breakdown, build_step_report,
     classify_outcome, push_err, record_status,
@@ -22,6 +22,7 @@ use crate::workloads::build_os_config;
 
 struct LiveIdleOs {
     handle: OsHandle,
+    _live_guard: LiveOsGuard,
     writer: ConsoleWriter,
     reader: ConsoleReader,
     buf: Vec<u8>,
@@ -52,6 +53,7 @@ pub async fn run_idle_step(
     let mut total_ns = Vec::with_capacity(concurrency);
 
     let sampler = PeakSampler::start(Arc::clone(host), Duration::from_millis(1));
+    let peak_handle = sampler.handle();
     let boot_cpu_before = host_cpu_time();
     let step_start = Instant::now();
 
@@ -59,7 +61,16 @@ pub async fn run_idle_step(
 
     let mut boot_set = JoinSet::new();
     for (os, writer, reader, t0, c_ns) in created {
-        boot_set.spawn(boot_idle_os(os, writer, reader, t0, c_ns, params));
+        boot_set.spawn(boot_idle_os(
+            Arc::clone(host),
+            peak_handle.clone(),
+            os,
+            writer,
+            reader,
+            t0,
+            c_ns,
+            params,
+        ));
     }
 
     let mut live: Vec<LiveIdleOs> = Vec::with_capacity(outcomes.admitted);
@@ -70,11 +81,9 @@ pub async fn run_idle_step(
                 outcomes.idle_live = outcomes.idle_live.saturating_add(1);
                 live.push(item);
             }
-            Ok(Err((c_ns, s_ns, status))) => {
-                create_ns.push(c_ns);
-                if let Some(s) = s_ns {
+            Ok(Err((s_ns, status))) => {
+                if s_ns.is_some() {
                     outcomes.started = outcomes.started.saturating_add(1);
-                    start_ns.push(s);
                 }
                 record_status(&mut outcomes, status);
             }
@@ -122,21 +131,24 @@ pub async fn run_idle_step(
     while let Some(joined) = wake_set.join_next().await {
         match joined {
             Ok(res) => {
-                create_ns.push(res.create_ns);
-                if let Some(v) = res.start_ns {
-                    start_ns.push(v);
-                }
-                if let Some(v) = res.first_output_ns {
-                    first_output_ns.push(v);
-                }
-                if let Some(v) = res.exit_ns {
-                    exit_ns.push(v);
-                }
-                if let Some(v) = res.teardown_ns {
-                    teardown_ns.push(v);
-                }
-                if let Some(v) = res.total_ns {
-                    total_ns.push(v);
+                // Record latency percentiles strictly over succeeded OSes.
+                if matches!(res.outcome_status, PerOsStatus::Ok) {
+                    create_ns.push(res.create_ns);
+                    if let Some(v) = res.start_ns {
+                        start_ns.push(v);
+                    }
+                    if let Some(v) = res.first_output_ns {
+                        first_output_ns.push(v);
+                    }
+                    if let Some(v) = res.exit_ns {
+                        exit_ns.push(v);
+                    }
+                    if let Some(v) = res.teardown_ns {
+                        teardown_ns.push(v);
+                    }
+                    if let Some(v) = res.total_ns {
+                        total_ns.push(v);
+                    }
                 }
                 guest_cpu_total = guest_cpu_total.saturating_add(res.guest_cpu_ns);
                 record_status(&mut outcomes, res.outcome_status);
@@ -255,21 +267,26 @@ async fn create_idle_wave(
     created
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn boot_idle_os(
+    host: Arc<Host>,
+    peak: PeakHandle,
     os: Os,
     writer: ConsoleWriter,
     mut reader: ConsoleReader,
     t0: Instant,
     create_ns: u128,
     params: RunParams,
-) -> Result<LiveIdleOs, (u128, Option<u128>, PerOsStatus)> {
+) -> Result<LiveIdleOs, (Option<u128>, PerOsStatus)> {
     let t_start = Instant::now();
     let handle = match tokio::time::timeout(params.timeout, os.start()).await {
         Ok(Ok(h)) => h,
-        Ok(Err(e)) => return Err((create_ns, None, PerOsStatus::StartFailed(e.to_string()))),
-        Err(_) => return Err((create_ns, None, PerOsStatus::TimedOut)),
+        Ok(Err(e)) => return Err((None, PerOsStatus::StartFailed(e.to_string()))),
+        Err(_) => return Err((None, PerOsStatus::TimedOut)),
     };
     let start_ns = t_start.elapsed().as_nanos();
+    let live_guard = peak.enter_live_os();
+    peak.sample_fast(&host);
     let marker = params.workload.idle_ready_marker();
     let mut buf = Vec::new();
     let mut first_ns: Option<u128> = None;
@@ -289,6 +306,7 @@ async fn boot_idle_os(
     match tokio::time::timeout(params.timeout, wait_ready).await {
         Ok(true) => Ok(LiveIdleOs {
             handle,
+            _live_guard: live_guard,
             writer,
             reader,
             buf,
@@ -299,8 +317,8 @@ async fn boot_idle_os(
         }),
         Ok(false) => {
             let out = handle.wait().await;
+            drop(live_guard);
             Err((
-                create_ns,
                 Some(start_ns),
                 classify_outcome(params.workload, &out.outcome, &buf, &out.stderr),
             ))
@@ -308,7 +326,8 @@ async fn boot_idle_os(
         Err(_) => {
             handle.kill();
             let _ = handle.wait().await;
-            Err((create_ns, Some(start_ns), PerOsStatus::TimedOut))
+            drop(live_guard);
+            Err((Some(start_ns), PerOsStatus::TimedOut))
         }
     }
 }
@@ -352,7 +371,7 @@ async fn wake_and_teardown_idle_os(mut item: LiveIdleOs, params: RunParams) -> P
             first_output_ns: Some(item.first_output_ns),
             exit_ns: None,
             teardown_ns: None,
-            total_ns: Some(item.t0.elapsed().as_nanos()),
+            total_ns: None,
             guest_cpu_ns: 0,
             guest_budget_peak: 0,
             outcome_status: PerOsStatus::TimedOut,

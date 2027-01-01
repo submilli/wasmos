@@ -32,17 +32,42 @@ pub struct OutcomeCounts {
 #[derive(Clone, Debug, Serialize)]
 pub struct MemoryBreakdown {
     pub concurrent_oses_denominator: usize,
+    pub peak_live_oses: usize,
     pub shared_baseline_rss_bytes: Option<u64>,
     pub shared_baseline_private_bytes: Option<u64>,
     pub shared_baseline_shared_bytes: Option<u64>,
     pub peak: PeakMemorySample,
     pub incremental_rss_total_bytes: Option<u64>,
     pub incremental_rss_per_os_bytes: Option<u64>,
+    pub incremental_rss_per_live_os_bytes: Option<u64>,
     pub incremental_private_total_bytes: Option<u64>,
     pub incremental_private_per_os_bytes: Option<u64>,
+    pub incremental_private_per_live_os_bytes: Option<u64>,
     pub committed_per_os_bytes: Option<u64>,
+    pub committed_per_live_os_bytes: Option<u64>,
     pub guest_budget_peak_sum_bytes: u64,
     pub guest_budget_peak_per_os_bytes: Option<u64>,
+}
+
+/// Spread across repeated rounds of a concurrency step (min / median / max + per-round values).
+#[derive(Clone, Debug, Serialize)]
+pub struct StepSpread {
+    pub rounds: usize,
+    pub throughput_min_oses_per_sec: f64,
+    pub throughput_median_oses_per_sec: f64,
+    pub throughput_max_oses_per_sec: f64,
+    pub wall_min_ms: f64,
+    pub wall_median_ms: f64,
+    pub wall_max_ms: f64,
+    pub first_output_p50_min_ms: Option<f64>,
+    pub first_output_p50_median_ms: Option<f64>,
+    pub first_output_p50_max_ms: Option<f64>,
+    pub total_p50_min_ms: Option<f64>,
+    pub total_p50_median_ms: Option<f64>,
+    pub total_p50_max_ms: Option<f64>,
+    pub per_round_throughput: Vec<f64>,
+    pub per_round_first_output_p50_ms: Vec<Option<f64>>,
+    pub per_round_total_p50_ms: Vec<Option<f64>>,
 }
 
 /// Complete machine-readable report for one concurrency step.
@@ -63,6 +88,8 @@ pub struct StepReport {
     pub idle_cpu: Option<CpuWindow>,
     pub memory: MemoryBreakdown,
     pub post_teardown: ResourceSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spread: Option<StepSpread>,
 }
 
 /// One round in the repeated-teardown retention probe.
@@ -170,6 +197,12 @@ pub fn build_memory_breakdown(
     guest_budget_peak_sum_bytes: u64,
 ) -> MemoryBreakdown {
     let denom = u64::try_from(denom_oses).ok().filter(|&n| n > 0);
+    let peak_live = if peak.peak_live_oses > 0 {
+        peak.peak_live_oses
+    } else {
+        denom_oses
+    };
+    let live_denom = u64::try_from(peak_live).ok().filter(|&n| n > 0);
     let inc_rss = match (peak.peak_rss_bytes, base.rss_bytes) {
         (Some(p), Some(b)) => Some(p.saturating_sub(b)),
         _ => None,
@@ -180,21 +213,152 @@ pub fn build_memory_breakdown(
     };
     MemoryBreakdown {
         concurrent_oses_denominator: denom_oses,
+        peak_live_oses: peak_live,
         shared_baseline_rss_bytes: base.rss_bytes,
         shared_baseline_private_bytes: base.private_bytes,
         shared_baseline_shared_bytes: base.shared_bytes,
         incremental_rss_total_bytes: inc_rss,
         incremental_rss_per_os_bytes: inc_rss.and_then(|v| denom.and_then(|d| v.checked_div(d))),
+        incremental_rss_per_live_os_bytes: inc_rss
+            .and_then(|v| live_denom.and_then(|d| v.checked_div(d))),
         incremental_private_total_bytes: inc_priv,
         incremental_private_per_os_bytes: inc_priv
             .and_then(|v| denom.and_then(|d| v.checked_div(d))),
+        incremental_private_per_live_os_bytes: inc_priv
+            .and_then(|v| live_denom.and_then(|d| v.checked_div(d))),
         committed_per_os_bytes: denom
+            .and_then(|d| peak.peak_committed_address_space_bytes.checked_div(d)),
+        committed_per_live_os_bytes: live_denom
             .and_then(|d| peak.peak_committed_address_space_bytes.checked_div(d)),
         guest_budget_peak_sum_bytes,
         guest_budget_peak_per_os_bytes: denom
             .and_then(|d| guest_budget_peak_sum_bytes.checked_div(d)),
         peak,
     }
+}
+
+fn f64_min_med_max(values: &[f64]) -> Option<(f64, f64, f64)> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let min = *sorted.first()?;
+    let med = *sorted.get(sorted.len() / 2)?;
+    let max = *sorted.last()?;
+    Some((min, med, max))
+}
+
+/// Combines repeated rounds of the same concurrency step into the median-throughput
+/// representative report plus min/median/max spread across rounds.
+pub fn aggregate_step_rounds(mut rounds: Vec<StepReport>) -> StepReport {
+    if rounds.len() <= 1 {
+        return rounds.pop().unwrap_or_else(|| {
+            build_step_report(
+                0,
+                0,
+                OutcomeCounts::default(),
+                0,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                CpuWindow::default(),
+                None,
+                MemoryBreakdown {
+                    concurrent_oses_denominator: 0,
+                    peak_live_oses: 0,
+                    shared_baseline_rss_bytes: None,
+                    shared_baseline_private_bytes: None,
+                    shared_baseline_shared_bytes: None,
+                    peak: PeakMemorySample::default(),
+                    incremental_rss_total_bytes: None,
+                    incremental_rss_per_os_bytes: None,
+                    incremental_rss_per_live_os_bytes: None,
+                    incremental_private_total_bytes: None,
+                    incremental_private_per_os_bytes: None,
+                    incremental_private_per_live_os_bytes: None,
+                    committed_per_os_bytes: None,
+                    committed_per_live_os_bytes: None,
+                    guest_budget_peak_sum_bytes: 0,
+                    guest_budget_peak_per_os_bytes: None,
+                },
+                ResourceSnapshot {
+                    rss_bytes: None,
+                    private_bytes: None,
+                    shared_bytes: None,
+                    cpu_user_ms: None,
+                    cpu_system_ms: None,
+                    cpu_total_ms: None,
+                    live_address_spaces: 0,
+                    committed_address_space_bytes: 0,
+                    os_count: 0,
+                    admitted_memory_bytes: 0,
+                    active_epoch_runs: 0,
+                    module_cache_entries: 0,
+                    module_cache_bytes: 0,
+                    module_cache_hits: 0,
+                    module_cache_misses: 0,
+                    disk_cache_hits: None,
+                    disk_cache_misses: None,
+                    open_fds: None,
+                },
+            )
+        });
+    }
+
+    let per_round_throughput: Vec<f64> =
+        rounds.iter().map(|r| r.throughput_oses_per_sec).collect();
+    let per_round_wall: Vec<f64> = rounds.iter().map(|r| r.wall_ms).collect();
+    let per_round_first_output_p50_ms: Vec<Option<f64>> =
+        rounds.iter().map(|r| r.first_output_ms.p50_ms).collect();
+    let per_round_total_p50_ms: Vec<Option<f64>> =
+        rounds.iter().map(|r| r.total_ms.p50_ms).collect();
+
+    let (thr_min, thr_med, thr_max) =
+        f64_min_med_max(&per_round_throughput).unwrap_or((0.0, 0.0, 0.0));
+    let (wall_min, wall_med, wall_max) =
+        f64_min_med_max(&per_round_wall).unwrap_or((0.0, 0.0, 0.0));
+    let first_vals: Vec<f64> = per_round_first_output_p50_ms
+        .iter()
+        .copied()
+        .flatten()
+        .collect();
+    let total_vals: Vec<f64> = per_round_total_p50_ms.iter().copied().flatten().collect();
+    let first_spread = f64_min_med_max(&first_vals);
+    let total_spread = f64_min_med_max(&total_vals);
+
+    let mut order: Vec<usize> = (0..rounds.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ta = rounds.get(a).map_or(0.0, |r| r.throughput_oses_per_sec);
+        let tb = rounds.get(b).map_or(0.0, |r| r.throughput_oses_per_sec);
+        ta.total_cmp(&tb)
+    });
+    let median_idx = order.get(order.len() / 2).copied().unwrap_or(0);
+    let spread = StepSpread {
+        rounds: rounds.len(),
+        throughput_min_oses_per_sec: thr_min,
+        throughput_median_oses_per_sec: thr_med,
+        throughput_max_oses_per_sec: thr_max,
+        wall_min_ms: wall_min,
+        wall_median_ms: wall_med,
+        wall_max_ms: wall_max,
+        first_output_p50_min_ms: first_spread.map(|v| v.0),
+        first_output_p50_median_ms: first_spread.map(|v| v.1),
+        first_output_p50_max_ms: first_spread.map(|v| v.2),
+        total_p50_min_ms: total_spread.map(|v| v.0),
+        total_p50_median_ms: total_spread.map(|v| v.1),
+        total_p50_max_ms: total_spread.map(|v| v.2),
+        per_round_throughput,
+        per_round_first_output_p50_ms,
+        per_round_total_p50_ms,
+    };
+
+    let mut chosen = rounds.swap_remove(median_idx);
+    chosen.spread = Some(spread);
+    chosen
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -237,5 +401,6 @@ pub fn build_step_report(
         idle_cpu,
         memory,
         post_teardown,
+        spread: None,
     }
 }

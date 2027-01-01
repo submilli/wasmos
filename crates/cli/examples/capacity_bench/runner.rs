@@ -10,7 +10,7 @@ use wasmos_kernel::vfs::BaseImage;
 use wasmos_vm::{ConsoleReader, Host, KernelError, Os, console_output, host_cpu_time};
 
 use crate::idle::run_idle_step;
-use crate::metrics::{CpuWindow, PeakSampler, ResourceSnapshot};
+use crate::metrics::{CpuWindow, PeakHandle, PeakSampler, ResourceSnapshot};
 use crate::report::{
     OutcomeCounts, PerOsStatus, PerOsTiming, StepReport, TeardownRetentionReport, TeardownRound,
     build_memory_breakdown, build_step_report, classify_outcome, push_err, record_status,
@@ -66,6 +66,8 @@ async fn run_busy_step(
     let mut max_admitted_in_wave: usize = 0;
 
     let sampler = PeakSampler::start(Arc::clone(host), Duration::from_millis(1));
+    let peak_handle = sampler.handle();
+    let sample_rss_inline = concurrency <= 10;
     let cpu_before = host_cpu_time();
     let step_start = Instant::now();
 
@@ -76,28 +78,43 @@ async fn run_busy_step(
 
         let mut set = JoinSet::new();
         for (os, out_rx, t0, c_ns) in created {
-            set.spawn(run_one_busy_os(os, out_rx, t0, c_ns, params));
+            set.spawn(run_one_busy_os(
+                Arc::clone(host),
+                peak_handle.clone(),
+                sample_rss_inline,
+                os,
+                out_rx,
+                t0,
+                c_ns,
+                params,
+            ));
         }
         let mut wave_budget_peak: u64 = 0;
         while let Some(joined) = set.join_next().await {
             match joined {
                 Ok(res) => {
-                    create_ns.push(res.create_ns);
-                    if let Some(v) = res.start_ns {
+                    if res.start_ns.is_some() {
                         outcomes.started = outcomes.started.saturating_add(1);
-                        start_ns.push(v);
                     }
-                    if let Some(v) = res.first_output_ns {
-                        first_output_ns.push(v);
-                    }
-                    if let Some(v) = res.exit_ns {
-                        exit_ns.push(v);
-                    }
-                    if let Some(v) = res.teardown_ns {
-                        teardown_ns.push(v);
-                    }
-                    if let Some(v) = res.total_ns {
-                        total_ns.push(v);
+                    // Record latency percentiles strictly over succeeded OSes so failed/timed-out
+                    // runs never skew p50/p95/p99.
+                    if matches!(res.outcome_status, PerOsStatus::Ok) {
+                        create_ns.push(res.create_ns);
+                        if let Some(v) = res.start_ns {
+                            start_ns.push(v);
+                        }
+                        if let Some(v) = res.first_output_ns {
+                            first_output_ns.push(v);
+                        }
+                        if let Some(v) = res.exit_ns {
+                            exit_ns.push(v);
+                        }
+                        if let Some(v) = res.teardown_ns {
+                            teardown_ns.push(v);
+                        }
+                        if let Some(v) = res.total_ns {
+                            total_ns.push(v);
+                        }
                     }
                     guest_cpu_ns = guest_cpu_ns.saturating_add(res.guest_cpu_ns);
                     wave_budget_peak = wave_budget_peak.saturating_add(res.guest_budget_peak);
@@ -218,7 +235,11 @@ async fn create_busy_wave(
     created
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_one_busy_os(
+    host: Arc<Host>,
+    peak: PeakHandle,
+    sample_rss_inline: bool,
     os: Os,
     mut out_rx: ConsoleReader,
     t0: Instant,
@@ -235,7 +256,7 @@ async fn run_one_busy_os(
                 first_output_ns: None,
                 exit_ns: None,
                 teardown_ns: None,
-                total_ns: Some(t0.elapsed().as_nanos()),
+                total_ns: None,
                 guest_cpu_ns: 0,
                 guest_budget_peak: 0,
                 outcome_status: PerOsStatus::StartFailed(e.to_string()),
@@ -248,7 +269,7 @@ async fn run_one_busy_os(
                 first_output_ns: None,
                 exit_ns: None,
                 teardown_ns: None,
-                total_ns: Some(t0.elapsed().as_nanos()),
+                total_ns: None,
                 guest_cpu_ns: 0,
                 guest_budget_peak: 0,
                 outcome_status: PerOsStatus::TimedOut,
@@ -256,6 +277,12 @@ async fn run_one_busy_os(
         }
     };
     let s_ns = t_start.elapsed().as_nanos();
+    let _live_guard = peak.enter_live_os();
+    if sample_rss_inline {
+        peak.sample_once(&host);
+    } else {
+        peak.sample_fast(&host);
+    }
 
     let drain = async {
         let mut stdout = Vec::new();
@@ -263,8 +290,18 @@ async fn run_one_busy_os(
         while let Some(chunk) = out_rx.recv().await {
             if first_ns.is_none() && !chunk.is_empty() {
                 first_ns = Some(t0.elapsed().as_nanos());
+                if sample_rss_inline {
+                    peak.sample_once(&host);
+                } else {
+                    peak.sample_fast(&host);
+                }
             }
             stdout.extend_from_slice(&chunk);
+        }
+        if sample_rss_inline {
+            peak.sample_once(&host);
+        } else {
+            peak.sample_fast(&host);
         }
         let exit_at = Instant::now();
         let exit_ns = exit_at.duration_since(t0).as_nanos();
@@ -296,7 +333,7 @@ async fn run_one_busy_os(
             first_output_ns: None,
             exit_ns: None,
             teardown_ns: None,
-            total_ns: Some(t0.elapsed().as_nanos()),
+            total_ns: None,
             guest_cpu_ns: 0,
             guest_budget_peak: 0,
             outcome_status: PerOsStatus::TimedOut,
@@ -305,6 +342,8 @@ async fn run_one_busy_os(
 }
 
 /// Runs repeated create -> execute -> teardown rounds to quantify retained host resources.
+/// Performs one warmup batch of `batch_size` OSes before capturing the retention baseline so
+/// one-time allocator slabs for that batch size are settled before measuring retention.
 pub async fn run_teardown_retention(
     host: &Arc<Host>,
     base_image: &Arc<BaseImage>,
@@ -312,6 +351,10 @@ pub async fn run_teardown_retention(
     rounds: usize,
     batch_size: usize,
 ) -> TeardownRetentionReport {
+    let pre_warmup = ResourceSnapshot::capture(host);
+    if batch_size > 0 {
+        let _ = run_step(host, base_image, params, batch_size, 1, &pre_warmup).await;
+    }
     let baseline = ResourceSnapshot::capture(host);
     let mut history = Vec::with_capacity(rounds);
     for r in 1..=rounds {

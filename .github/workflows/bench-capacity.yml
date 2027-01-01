@@ -10,6 +10,9 @@ on:
       steps:
         description: Comma-separated concurrency steps
         default: "1,10,100,1000"
+      rounds:
+        description: Repeated rounds per concurrency step
+        default: "5"
       admission_percent:
         description: Host memory admission share (percent)
         default: "80"
@@ -47,18 +50,33 @@ jobs:
       - name: Build release wasmos CLI and capacity_bench harness
         run: cargo build --release -p wasmos-cli --bin wasmos --example capacity_bench
 
+      - name: Provision Docker baseline images (Linux only, outside benchmark timing)
+        if: runner.os == 'Linux'
+        run: |
+          if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+            docker pull busybox:1.38-musl
+            docker pull python:3-alpine
+            docker pull node:22-alpine
+          fi
+
       - name: Run opt-in full capacity suite (provisioning separated)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          CONTAINER_CAP=10
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            CONTAINER_CAP=100
+          fi
           python3 tests/bench/capacity_1000.py \
             --bench target/release/examples/capacity_bench \
             --wasmos target/release/wasmos \
             --store-dir target/capacity-store \
             --pull \
             --steps "${{ inputs.steps }}" \
+            --rounds "${{ inputs.rounds }}" \
             --admission-percent "${{ inputs.admission_percent }}" \
             --idle-hold-ms "${{ inputs.idle_hold_ms }}" \
+            --container-max-concurrency "$CONTAINER_CAP" \
             --json bench-capacity-${{ matrix.target }}.json \
             --report bench-capacity-${{ matrix.target }}.md
           cat bench-capacity-${{ matrix.target }}.md >> "$GITHUB_STEP_SUMMARY"

@@ -28,7 +28,7 @@ use wasmos_vm::{
 };
 
 use crate::metrics::{ResourceSnapshot, ns_to_ms};
-use crate::report::{StepReport, TeardownRetentionReport};
+use crate::report::{StepReport, TeardownRetentionReport, aggregate_step_rounds};
 use crate::runner::{RunParams, run_step, run_teardown_retention};
 use crate::workloads::WorkloadKind;
 
@@ -58,6 +58,10 @@ struct Args {
     /// Number of waves executed for concurrency == 1 (for p50/p95/p99 sampling).
     #[arg(long, default_value_t = 1)]
     single_waves: usize,
+    /// Number of repeated rounds executed per concurrency step in `prepared-in-memory` mode
+    /// to capture median and min-max spread across runs.
+    #[arg(long, default_value_t = 1)]
+    step_rounds: usize,
     /// Warmup runs executed before timed steps in `prepared-in-memory` mode.
     #[arg(long, default_value_t = 2)]
     warmup: usize,
@@ -66,6 +70,10 @@ struct Args {
     /// Per-OS memory limit in MiB (defaults to workload minimum safe limit).
     #[arg(long)]
     memory_mb: Option<u64>,
+    /// Per-process virtual address reservation (`TASK_SIZE`) in GiB (must be a power of two;
+    /// defaults to `DEFAULT_TASK_SIZE`).
+    #[arg(long)]
+    task_size_gib: Option<u64>,
     /// Admission policy: percent of host memory (`HostShare`), unless `--admission-bytes` or
     /// `--admission-unlimited` is passed.
     #[arg(long, default_value_t = DEFAULT_HOST_MEMORY_SHARE)]
@@ -90,6 +98,10 @@ struct Args {
     teardown_rounds: usize,
     #[arg(long, default_value_t = 10)]
     teardown_batch: usize,
+    /// Run only the repeated-teardown retention probe (skipping concurrency steps) so retention
+    /// is measured in a clean `Host` process without prior N=1,000 allocator high-water marks.
+    #[arg(long, default_value_t = false)]
+    teardown_only: bool,
     #[arg(long, default_value_t = 120)]
     timeout_secs: u64,
     #[arg(long)]
@@ -106,6 +118,8 @@ struct HostConfigReport {
     admission_cost_per_os_bytes: u64,
     admission_policy: String,
     admission_capacity_bytes: Option<u64>,
+    address_space_capacity_bytes: Option<u64>,
+    max_processes: Option<u64>,
     host_memory_bytes: Option<u64>,
     host_mapping_limit: Option<u64>,
     host_open_files_limit: Option<u64>,
@@ -187,11 +201,15 @@ fn run_cli() -> Result<(), String> {
         )
     };
 
+    let task_size = args
+        .task_size_gib
+        .map_or(DEFAULT_TASK_SIZE, |gib| gib.saturating_mul(1 << 30));
+
     let host_cfg = HostConfig {
         cache_dir: args.cache_dir.as_deref(),
         disk_cache_max_bytes,
         module_cache_bytes,
-        task_size: DEFAULT_TASK_SIZE,
+        task_size,
         workers,
         fiber_stack_size: DEFAULT_FIBER_STACK_SIZE,
         memory_admission,
@@ -223,6 +241,8 @@ fn run_cli() -> Result<(), String> {
         admission_cost_per_os_bytes: admission_cost(memory_max),
         admission_policy,
         admission_capacity_bytes: limits.admission_capacity,
+        address_space_capacity_bytes: limits.address_space_capacity,
+        max_processes: limits.max_processes(host.task_size()),
         host_memory_bytes: limits.memory,
         host_mapping_limit: limits.mappings,
         host_open_files_limit: limits.open_files,
@@ -254,6 +274,12 @@ fn run_cli() -> Result<(), String> {
     }
     .map_err(|e| format!("build caller runtime: {e}"))?;
 
+    let step_rounds = if args.cache_mode == CacheMode::PreparedInMemory {
+        args.step_rounds.max(1)
+    } else {
+        1
+    };
+
     let (snapshot_shared_baseline, steps, teardown_retention) = rt.block_on(async {
         if args.cache_mode == CacheMode::PreparedInMemory && args.warmup > 0 {
             let warm_params = RunParams {
@@ -272,11 +298,18 @@ fn run_cli() -> Result<(), String> {
         }
         let shared_baseline = ResourceSnapshot::capture(&host);
 
-        let mut reports = Vec::with_capacity(steps_list.len());
-        for &n in &steps_list {
-            let waves = if n == 1 { args.single_waves.max(1) } else { 1 };
-            let rep = run_step(&host, &base_image, params, n, waves, &shared_baseline).await;
-            reports.push(rep);
+        let mut reports = Vec::with_capacity(if args.teardown_only { 0 } else { steps_list.len() });
+        if !args.teardown_only {
+            for &n in &steps_list {
+                let waves = if n == 1 { args.single_waves.max(1) } else { 1 };
+                let mut round_reps = Vec::with_capacity(step_rounds);
+                for _ in 0..step_rounds {
+                    let rep =
+                        run_step(&host, &base_image, params, n, waves, &shared_baseline).await;
+                    round_reps.push(rep);
+                }
+                reports.push(aggregate_step_rounds(round_reps));
+            }
         }
 
         let retention = if args.teardown_rounds > 0 {

@@ -32,6 +32,28 @@ def _fmt_lat(summary: dict[str, Any] | None) -> str:
     return f"{_ms(summary.get('p50_ms'))} / {_ms(summary.get('p95_ms'))} / {_ms(summary.get('p99_ms'))}"
 
 
+def _fmt_thr_spread(val: float, spread: dict[str, Any] | None, min_key: str, max_key: str) -> str:
+    if not spread or spread.get("rounds", 1) <= 1:
+        return f"{val:.2f}"
+    lo = spread.get(min_key)
+    hi = spread.get(max_key)
+    if lo is None or hi is None:
+        return f"{val:.2f}"
+    return f"{val:.2f} ({lo:.2f}–{hi:.2f})"
+
+
+def _fmt_ms_spread(val: float | None, spread: dict[str, Any] | None, min_key: str, max_key: str) -> str:
+    if val is None:
+        return "n/a"
+    if not spread or spread.get("rounds", 1) <= 1:
+        return _ms(val)
+    lo = spread.get(min_key)
+    hi = spread.get(max_key)
+    if lo is None or hi is None:
+        return _ms(val)
+    return f"{val:.2f} ({lo:.2f}–{hi:.2f})"
+
+
 def render_markdown_report(data: dict[str, Any]) -> str:
     env = data["environment"]
     cfg = data["benchmark_config"]
@@ -66,9 +88,11 @@ def render_markdown_report(data: dict[str, Any]) -> str:
     lines.append(f"| Per-OS vCPUs | `{cfg.get('vcpus')}` |")
     lines.append(f"| Admission Policy | `{cfg.get('admission_policy')}` |")
     lines.append(f"| Concurrency Steps | `{cfg.get('concurrency_steps')}` |")
+    if cfg.get("step_rounds"):
+        lines.append(f"| Rounds per Step | `{cfg.get('step_rounds')}` (median + min–max spread) |")
     lines.append(f"| Single-OS Waves / Warmup | `{cfg.get('single_waves')}` waves / `{cfg.get('warmup')}` warmup |")
     lines.append(f"| Idle Hold Window | `{cfg.get('idle_hold_ms')} ms` |")
-    lines.append(f"| Teardown Retention Probe | `{cfg.get('teardown_rounds')}` rounds x `{cfg.get('teardown_batch')}` OSes |")
+    lines.append(f"| Teardown Retention Probe | `{cfg.get('teardown_rounds')}` rounds x `{cfg.get('teardown_batch')}` OSes (clean Host, 1 warmup batch) |")
     lines.append(f"| Module Cache / Disk Cache | `{cfg.get('module_cache_mb')} MiB` / `{cfg.get('disk_cache_mb')} MiB` |")
     if first_rep and "config" in first_rep:
         hc = first_rep["config"]
@@ -76,9 +100,25 @@ def render_markdown_report(data: dict[str, Any]) -> str:
         fiber_mib = hc.get("fiber_stack_size_bytes", 0) / (1024 ** 2)
         admit_gib = (hc.get("admission_capacity_bytes") or 0) / (1024 ** 3)
         lines.append(f"| Admission Capacity | `{admit_gib:.2f} GiB` (`OS_OVERHEAD` = `{hc.get('os_overhead_bytes', 0) // (1024 * 1024)} MiB`) |")
-        lines.append(f"| `TASK_SIZE` / Fiber Stack | `{task_gib:.0f} GiB` / `{fiber_mib:.0f} MiB` |")
+        max_procs = hc.get("max_processes")
+        va_note = f" (admits up to `{max_procs}` guest processes)" if max_procs else ""
+        lines.append(f"| `TASK_SIZE` / Fiber Stack | `{task_gib:.0f} GiB`{va_note} / `{fiber_mib:.0f} MiB` |")
         lines.append(f"| Host `RLIMIT_NOFILE` / `max_map_count` | `{hc.get('host_open_files_limit')}` / `{hc.get('host_mapping_limit')}` |")
     lines.append("")
+    if first_rep and "config" in first_rep:
+        hc = first_rep["config"]
+        task_gib = hc.get("task_size_bytes", 0) / (1024 ** 3)
+        admit_gib = (hc.get("admission_capacity_bytes") or 0) / (1024 ** 3)
+        max_procs = hc.get("max_processes")
+        lines.append(
+            f"**Settings reaching 1,000 concurrent OSes:** With `TASK_SIZE={task_gib:.0f} GiB` "
+            f"(default since SUB-2945{f', admitting up to {max_procs} guest processes per Host' if max_procs else ''}), "
+            f"1,000 concurrent `idle_shell` and `shell_pipeline` OSes (`32 MiB` limit + `2 MiB` overhead = `34 MiB` each, "
+            f"`33.2 GiB` total) fit within both the `{admit_gib:.2f} GiB` memory admission cap and host address space. "
+            f"`python_json` (`66 MiB`/OS) and `node_*` (`258 MiB`/OS) are bounded cleanly by `HostShare` memory admission "
+            f"(`floor({admit_gib:.2f} GiB / cost)`)."
+        )
+        lines.append("")
 
     # Image digests
     digests = data.get("image_digests", {})
@@ -110,6 +150,7 @@ def render_markdown_report(data: dict[str, Any]) -> str:
         "Separates **empty compilation cache** (cold compile from Wasm/ELF), "
         "**populated disk cache** (fresh `Host`, zero-copy `.cwasm` `mmap` load from disk), "
         "and **prepared in-memory host** (pre-loaded `BaseImage` + warm in-memory `ModuleCache`). "
+        "All latency percentiles cover **succeeded OSes only**; multi-round rows report median `(min–max)` across rounds. "
         "For `idle_shell`, `Exit p50` is wake-to-exit latency and `Total p50` includes the idle hold window."
     )
     lines.append("")
@@ -128,16 +169,34 @@ def render_markdown_report(data: dict[str, Any]) -> str:
             if not step1:
                 continue
             img_ms = rep.get("image_load", {}).get("load_ms")
+            sp = step1.get("spread")
+            first_str = _fmt_ms_spread(
+                step1["first_output_ms"].get("p50_ms"),
+                sp,
+                "first_output_p50_min_ms",
+                "first_output_p50_max_ms",
+            )
+            total_str = _fmt_ms_spread(
+                step1["total_ms"].get("p50_ms"),
+                sp,
+                "total_p50_min_ms",
+                "total_p50_max_ms",
+            )
             lines.append(
                 f"| `{workload}` | `{mode_name}` | {_ms(img_ms)} | "
                 f"{_ms(step1['create_ms'].get('p50_ms'))} | {_ms(step1['start_ms'].get('p50_ms'))} | "
-                f"{_ms(step1['first_output_ms'].get('p50_ms'))} | {_ms(step1['exit_ms'].get('p50_ms'))} | "
-                f"{_ms(step1['teardown_ms'].get('p50_ms'))} | {_ms(step1['total_ms'].get('p50_ms'))} |"
+                f"{first_str} | {_ms(step1['exit_ms'].get('p50_ms'))} | "
+                f"{_ms(step1['teardown_ms'].get('p50_ms'))} | {total_str} |"
             )
     lines.append("")
 
     # Concurrency Scaling (Prepared In-Memory Host)
     lines.append("## 4. Concurrency Scaling: Admitted vs. Idle vs. Concurrent Work (Prepared In-Memory Host)")
+    lines.append("")
+    lines.append(
+        "Each concurrency step reports the median-throughput round across repeated runs, with "
+        "`(min–max)` throughput spread across rounds. Latency percentiles are computed over succeeded OSes only."
+    )
     lines.append("")
     lines.append(
         "| Workload | Target N | Admitted | Refused | Idle Live | Succeeded | Failed | "
@@ -171,9 +230,15 @@ def render_markdown_report(data: dict[str, Any]) -> str:
                 else "n/a"
             )
             ceil = "admission" if o["admission_refused"] > 0 else ("runtime" if o["ceiling_hit"] else "none")
+            thr_str = _fmt_thr_spread(
+                s["throughput_oses_per_sec"],
+                s.get("spread"),
+                "throughput_min_oses_per_sec",
+                "throughput_max_oses_per_sec",
+            )
             lines.append(
                 f"| `{workload}` | {s['concurrency']} | {o['admitted']} | {o['admission_refused']} | "
-                f"{idle_live_str} | {o['succeeded']} | {failed} | {s['throughput_oses_per_sec']:.2f} | "
+                f"{idle_live_str} | {o['succeeded']} | {failed} | {thr_str} | "
                 f"{_fmt_lat(s['first_output_ms'])} | {_fmt_lat(s['total_ms'])} | "
                 f"{busy_cpu_str} | {idle_cpu_str} | {ceil} |"
             )
@@ -231,15 +296,16 @@ def render_markdown_report(data: dict[str, Any]) -> str:
     lines.append("")
     lines.append(
         "Distinguishes fixed **shared host baseline** (Engine, Linker, compiled `ModuleCache`, "
-        "unpacked `BaseImage`) from **incremental memory** added per concurrent OS (total RSS, "
-        "private footprint, hostmem committed bytes, and guest budget peak)."
+        "unpacked `BaseImage` after warmup) from **incremental memory** added per simultaneously live OS "
+        "(`Peak Live` = peak booted OSes alive at once; for fast-exiting batches where earlier OSes "
+        "complete before later ones start, `Peak Live` can be smaller than `Admitted`)."
     )
     lines.append("")
     lines.append(
-        "| Workload | Target N | Live/Admitted | Shared Base RSS | Peak RSS | "
-        "Incremental RSS | Incr. RSS / OS | Incr. Private / OS | Committed / OS | Guest Budget Peak / OS |"
+        "| Workload | Target N | Admitted | Peak Live | Shared Base RSS | Peak RSS | "
+        "Incremental RSS | Incr. RSS / Live OS | Incr. Private / Live OS | Committed / Live OS | Guest Budget Peak / OS |"
     )
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for workload, modes in wasmos.items():
         rep = modes.get("prepared_in_memory")
         if not rep:
@@ -250,14 +316,24 @@ def render_markdown_report(data: dict[str, Any]) -> str:
             denom = m.get("concurrent_oses_denominator")
             if denom is None:
                 denom = o["idle_live"] if workload == "idle_shell" else o["admitted"]
+            peak_live = m.get("peak_live_oses") or denom
+            inc_rss_live = m.get("incremental_rss_per_live_os_bytes")
+            if inc_rss_live is None:
+                inc_rss_live = m.get("incremental_rss_per_os_bytes")
+            inc_priv_live = m.get("incremental_private_per_live_os_bytes")
+            if inc_priv_live is None:
+                inc_priv_live = m.get("incremental_private_per_os_bytes")
+            comm_live = m.get("committed_per_live_os_bytes")
+            if comm_live is None:
+                comm_live = m.get("committed_per_os_bytes")
             lines.append(
-                f"| `{workload}` | {s['concurrency']} | {denom} | "
+                f"| `{workload}` | {s['concurrency']} | {denom} | {peak_live} | "
                 f"{_mib(m.get('shared_baseline_rss_bytes'))} | "
                 f"{_mib(m['peak'].get('peak_rss_bytes'))} | "
                 f"{_mib(m.get('incremental_rss_total_bytes'))} | "
-                f"{_kib_or_mib(m.get('incremental_rss_per_os_bytes'))} | "
-                f"{_kib_or_mib(m.get('incremental_private_per_os_bytes'))} | "
-                f"{_kib_or_mib(m.get('committed_per_os_bytes'))} | "
+                f"{_kib_or_mib(inc_rss_live)} | "
+                f"{_kib_or_mib(inc_priv_live)} | "
+                f"{_kib_or_mib(comm_live)} | "
                 f"{_kib_or_mib(m.get('guest_budget_peak_per_os_bytes'))} |"
             )
     lines.append("")
@@ -292,6 +368,14 @@ def render_markdown_report(data: dict[str, Any]) -> str:
     if native.get("status") == "available":
         lines.append("### Native Host Processes")
         lines.append("")
+        nofile = native.get("rlimit_nofile_soft")
+        n_rounds = native.get("step_rounds", 1)
+        if nofile is not None:
+            lines.append(
+                f"Harness raised soft `RLIMIT_NOFILE` to `{nofile}` ({n_rounds} rounds per step; "
+                f"median throughput with `(min–max)` spread)."
+            )
+            lines.append("")
         lines.append(
             "| Workload | Target N | Admitted | Refused | Succeeded | Throughput (proc/s) | "
             "First Out p50/p95/p99 (ms) | Total p50/p95/p99 (ms) | Ceiling |"
@@ -303,9 +387,15 @@ def render_markdown_report(data: dict[str, Any]) -> str:
                 continue
             for s in info.get("steps", []):
                 ceil = s.get("ceiling_reason") or "none"
+                thr_str = _fmt_thr_spread(
+                    s["throughput_procs_per_sec"],
+                    s.get("spread"),
+                    "throughput_min_procs_per_sec",
+                    "throughput_max_procs_per_sec",
+                )
                 lines.append(
                     f"| `{w}` | {s['concurrency']} | {s['admitted']} | {s['admission_refused']} | "
-                    f"{s['succeeded']} | {s['throughput_procs_per_sec']:.2f} | "
+                    f"{s['succeeded']} | {thr_str} | "
                     f"{_fmt_lat(s['first_output_ms'])} | {_fmt_lat(s['total_ms'])} | {ceil} |"
                 )
         lines.append("")

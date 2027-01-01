@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -180,118 +180,152 @@ pub struct PeakMemorySample {
     pub peak_shared_bytes: Option<u64>,
     pub peak_committed_address_space_bytes: u64,
     pub peak_live_address_spaces: usize,
+    pub peak_live_oses: usize,
     pub peak_admitted_memory_bytes: u64,
 }
 
-/// Background sampler tracking high-water RSS, private footprint, and committed bytes.
+#[derive(Default)]
+struct PeakCounters {
+    peak_rss: AtomicU64,
+    peak_private: AtomicU64,
+    peak_shared: AtomicU64,
+    peak_committed: AtomicU64,
+    peak_spaces: AtomicU64,
+    peak_admitted: AtomicU64,
+    current_live_oses: AtomicUsize,
+    peak_live_oses: AtomicUsize,
+}
+
+impl PeakCounters {
+    fn sample_fast(&self, host: &Host) {
+        self.peak_committed
+            .fetch_max(host.committed_address_space_bytes(), Ordering::Relaxed);
+        self.peak_spaces.fetch_max(
+            u64::try_from(host.live_address_spaces()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.peak_admitted
+            .fetch_max(host.admitted_memory(), Ordering::Relaxed);
+    }
+
+    fn sample_full(&self, host: &Host) {
+        if let Some(mem) = host_memory_stats() {
+            self.peak_rss.fetch_max(mem.rss_bytes, Ordering::Relaxed);
+            if let Some(p) = mem.private_bytes {
+                self.peak_private.fetch_max(p, Ordering::Relaxed);
+            }
+            if let Some(s) = mem.shared_bytes {
+                self.peak_shared.fetch_max(s, Ordering::Relaxed);
+            }
+        } else if let Some(rss) = host_rss_bytes() {
+            self.peak_rss.fetch_max(rss, Ordering::Relaxed);
+        }
+        self.sample_fast(host);
+    }
+}
+
+/// Cloneable handle passed into per-OS tasks so peak live OSes and committed memory are recorded
+/// while each OS is guaranteed alive (even if it exits faster than the periodic sampler tick).
+#[derive(Clone)]
+pub struct PeakHandle {
+    counters: Arc<PeakCounters>,
+}
+
+impl PeakHandle {
+    /// Marks an OS as booted/live until the returned guard is dropped after teardown.
+    pub fn enter_live_os(&self) -> LiveOsGuard {
+        let now = self
+            .counters
+            .current_live_oses
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        self.counters.peak_live_oses.fetch_max(now, Ordering::Relaxed);
+        LiveOsGuard {
+            counters: Arc::clone(&self.counters),
+        }
+    }
+
+    /// Captures atomic hostmem counters with no OS syscalls.
+    pub fn sample_fast(&self, host: &Host) {
+        self.counters.sample_fast(host);
+    }
+
+    /// Captures RSS/private/shared memory plus atomic hostmem counters.
+    pub fn sample_once(&self, host: &Host) {
+        self.counters.sample_full(host);
+    }
+}
+
+/// RAII guard tracking a currently live (booted) OS.
+pub struct LiveOsGuard {
+    counters: Arc<PeakCounters>,
+}
+
+impl Drop for LiveOsGuard {
+    fn drop(&mut self) {
+        self.counters.current_live_oses.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Background sampler tracking high-water RSS, private footprint, live OSes, and committed bytes.
 pub struct PeakSampler {
     stop: Arc<AtomicBool>,
-    peak_rss: Arc<AtomicU64>,
-    peak_private: Arc<AtomicU64>,
-    peak_shared: Arc<AtomicU64>,
-    peak_committed: Arc<AtomicU64>,
-    peak_spaces: Arc<AtomicU64>,
-    peak_admitted: Arc<AtomicU64>,
+    counters: Arc<PeakCounters>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl PeakSampler {
     pub fn start(host: Arc<Host>, interval: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let peak_rss = Arc::new(AtomicU64::new(0));
-        let peak_private = Arc::new(AtomicU64::new(0));
-        let peak_shared = Arc::new(AtomicU64::new(0));
-        let peak_committed = Arc::new(AtomicU64::new(0));
-        let peak_spaces = Arc::new(AtomicU64::new(0));
-        let peak_admitted = Arc::new(AtomicU64::new(0));
+        let counters = Arc::new(PeakCounters::default());
+        counters.sample_full(&host);
 
-        let sampler = Self {
-            stop: Arc::clone(&stop),
-            peak_rss: Arc::clone(&peak_rss),
-            peak_private: Arc::clone(&peak_private),
-            peak_shared: Arc::clone(&peak_shared),
-            peak_committed: Arc::clone(&peak_committed),
-            peak_spaces: Arc::clone(&peak_spaces),
-            peak_admitted: Arc::clone(&peak_admitted),
-            handle: None,
-        };
-        sampler.sample_once(&host);
-
+        let stop_bg = Arc::clone(&stop);
+        let counters_bg = Arc::clone(&counters);
         let handle = tokio::spawn(async move {
-            while !stop.load(Ordering::Relaxed) {
-                record_sample(
-                    &host,
-                    &peak_rss,
-                    &peak_private,
-                    &peak_shared,
-                    &peak_committed,
-                    &peak_spaces,
-                    &peak_admitted,
-                );
+            while !stop_bg.load(Ordering::Relaxed) {
+                counters_bg.sample_full(&host);
                 tokio::time::sleep(interval).await;
             }
         });
         Self {
+            stop,
+            counters,
             handle: Some(handle),
-            ..sampler
+        }
+    }
+
+    pub fn handle(&self) -> PeakHandle {
+        PeakHandle {
+            counters: Arc::clone(&self.counters),
         }
     }
 
     pub fn sample_once(&self, host: &Host) {
-        record_sample(
-            host,
-            &self.peak_rss,
-            &self.peak_private,
-            &self.peak_shared,
-            &self.peak_committed,
-            &self.peak_spaces,
-            &self.peak_admitted,
-        );
+        self.counters.sample_full(host);
     }
 
     pub async fn finish(mut self, host: &Host) -> PeakMemorySample {
-        self.sample_once(host);
+        self.counters.sample_full(host);
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.await;
         }
         let nz = |v: u64| (v > 0).then_some(v);
         PeakMemorySample {
-            peak_rss_bytes: nz(self.peak_rss.load(Ordering::Relaxed)),
-            peak_private_bytes: nz(self.peak_private.load(Ordering::Relaxed)),
-            peak_shared_bytes: nz(self.peak_shared.load(Ordering::Relaxed)),
-            peak_committed_address_space_bytes: self.peak_committed.load(Ordering::Relaxed),
-            peak_live_address_spaces: usize::try_from(self.peak_spaces.load(Ordering::Relaxed))
-                .unwrap_or(usize::MAX),
-            peak_admitted_memory_bytes: self.peak_admitted.load(Ordering::Relaxed),
+            peak_rss_bytes: nz(self.counters.peak_rss.load(Ordering::Relaxed)),
+            peak_private_bytes: nz(self.counters.peak_private.load(Ordering::Relaxed)),
+            peak_shared_bytes: nz(self.counters.peak_shared.load(Ordering::Relaxed)),
+            peak_committed_address_space_bytes: self
+                .counters
+                .peak_committed
+                .load(Ordering::Relaxed),
+            peak_live_address_spaces: usize::try_from(
+                self.counters.peak_spaces.load(Ordering::Relaxed),
+            )
+            .unwrap_or(usize::MAX),
+            peak_live_oses: self.counters.peak_live_oses.load(Ordering::Relaxed),
+            peak_admitted_memory_bytes: self.counters.peak_admitted.load(Ordering::Relaxed),
         }
     }
-}
-
-fn record_sample(
-    host: &Host,
-    peak_rss: &AtomicU64,
-    peak_private: &AtomicU64,
-    peak_shared: &AtomicU64,
-    peak_committed: &AtomicU64,
-    peak_spaces: &AtomicU64,
-    peak_admitted: &AtomicU64,
-) {
-    if let Some(mem) = host_memory_stats() {
-        peak_rss.fetch_max(mem.rss_bytes, Ordering::Relaxed);
-        if let Some(p) = mem.private_bytes {
-            peak_private.fetch_max(p, Ordering::Relaxed);
-        }
-        if let Some(s) = mem.shared_bytes {
-            peak_shared.fetch_max(s, Ordering::Relaxed);
-        }
-    } else if let Some(rss) = host_rss_bytes() {
-        peak_rss.fetch_max(rss, Ordering::Relaxed);
-    }
-    peak_committed.fetch_max(host.committed_address_space_bytes(), Ordering::Relaxed);
-    peak_spaces.fetch_max(
-        u64::try_from(host.live_address_spaces()).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
-    peak_admitted.fetch_max(host.admitted_memory(), Ordering::Relaxed);
 }

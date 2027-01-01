@@ -144,6 +144,64 @@ def _native_cmd_for(workload: str) -> list[str] | None:
     return cmd
 
 
+def _raise_nofile_limit(desired: int = 16384) -> tuple[int, int]:
+    """Raise soft RLIMIT_NOFILE so native 1,000-process idle shells are not artificially capped."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft >= desired:
+        return soft, hard
+    for target in (desired, 10240, 8192, 4096):
+        if target <= soft:
+            break
+        cap = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if cap <= soft:
+            continue
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (cap, hard))
+            return resource.getrlimit(resource.RLIMIT_NOFILE)
+        except (ValueError, OSError):
+            continue
+    return soft, hard
+
+
+def _f_spread(values: list[float]) -> tuple[float | None, float | None, float | None]:
+    if not values:
+        return None, None, None
+    s = sorted(values)
+    return round(s[0], 3), round(s[len(s) // 2], 3), round(s[-1], 3)
+
+
+def _aggregate_native_rounds(rounds: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(rounds) <= 1:
+        return rounds[0]
+    thrs = [r["throughput_procs_per_sec"] for r in rounds]
+    walls = [r["wall_ms"] for r in rounds]
+    first_p50s = [r["first_output_ms"]["p50_ms"] for r in rounds if r["first_output_ms"].get("p50_ms") is not None]
+    total_p50s = [r["total_ms"]["p50_ms"] for r in rounds if r["total_ms"].get("p50_ms") is not None]
+    order = sorted(range(len(rounds)), key=lambda i: rounds[i]["throughput_procs_per_sec"])
+    chosen = dict(rounds[order[len(order) // 2]])
+    t_min, t_med, t_max = _f_spread(thrs)
+    w_min, w_med, w_max = _f_spread(walls)
+    f_min, f_med, f_max = _f_spread(first_p50s)
+    tot_min, tot_med, tot_max = _f_spread(total_p50s)
+    chosen["spread"] = {
+        "rounds": len(rounds),
+        "throughput_min_procs_per_sec": t_min,
+        "throughput_median_procs_per_sec": t_med,
+        "throughput_max_procs_per_sec": t_max,
+        "wall_min_ms": w_min,
+        "wall_median_ms": w_med,
+        "wall_max_ms": w_max,
+        "first_output_p50_min_ms": f_min,
+        "first_output_p50_median_ms": f_med,
+        "first_output_p50_max_ms": f_max,
+        "total_p50_min_ms": tot_min,
+        "total_p50_median_ms": tot_med,
+        "total_p50_max_ms": tot_max,
+        "per_round_throughput": thrs,
+    }
+    return chosen
+
+
 async def _run_native_idle_step(
     cmd: list[str],
     concurrency: int,
@@ -166,7 +224,7 @@ async def _run_native_idle_step(
     first_out_ms: list[float] = []
     exit_ms: list[float] = []
     total_ms: list[float] = []
-    live: list[tuple[asyncio.subprocess.Process, float, bytes]] = []
+    live: list[tuple[asyncio.subprocess.Process, float, float, bytes]] = []
     spawn_failed = 0
     succeeded = 0
     failed = 0
@@ -190,27 +248,27 @@ async def _run_native_idle_step(
             if len(errors) < 5:
                 errors.append(str(exc))
             break
-        start_ms.append((time.perf_counter() - t0) * 1000.0)
-        live.append((proc, t0, b""))
+        s_ms = (time.perf_counter() - t0) * 1000.0
+        live.append((proc, t0, s_ms, b""))
 
-    async def wait_ready(idx: int) -> tuple[int, bool, bytes]:
-        proc, t0, _ = live[idx]
+    async def wait_ready(idx: int) -> tuple[int, bool, float, bytes]:
+        proc, t0, _, _ = live[idx]
         assert proc.stdout is not None
         try:
             line = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout_secs)
-            first_out_ms.append((time.perf_counter() - t0) * 1000.0)
-            return idx, line == b"READY\n", line
+            f_ms = (time.perf_counter() - t0) * 1000.0
+            return idx, line == b"READY\n", f_ms, line
         except Exception as exc:  # noqa: BLE001
             if len(errors) < 5:
                 errors.append(f"ready timeout/err: {exc}")
-            return idx, False, b""
+            return idx, False, 0.0, b""
 
     ready_results = await asyncio.gather(*(wait_ready(i) for i in range(len(live))))
-    ready_live: list[tuple[asyncio.subprocess.Process, float, bytes]] = []
-    for idx, ok, first_bytes in ready_results:
-        proc, t0, _ = live[idx]
+    ready_live: list[tuple[asyncio.subprocess.Process, float, float, float, bytes]] = []
+    for idx, ok, f_ms, first_bytes in ready_results:
+        proc, t0, s_ms, _ = live[idx]
         if ok:
-            ready_live.append((proc, t0, first_bytes))
+            ready_live.append((proc, t0, s_ms, f_ms, first_bytes))
         else:
             failed += 1
             try:
@@ -220,13 +278,19 @@ async def _run_native_idle_step(
                 pass
 
     boot_wall_s = time.perf_counter() - t_step0
-    pids = [p.pid for p, _, _ in ready_live if p.pid is not None]
+    pids = [p.pid for p, _, _, _, _ in ready_live if p.pid is not None]
     rss_before_idle = _sum_pids_rss_bytes(pids)
     await asyncio.sleep(idle_hold_ms / 1000.0)
     rss_after_idle = _sum_pids_rss_bytes(pids)
     peak_rss = max(v for v in (rss_before_idle or 0, rss_after_idle or 0))
 
-    async def wake_one(proc: asyncio.subprocess.Process, t0: float, prefix: bytes) -> bool:
+    async def wake_one(
+        proc: asyncio.subprocess.Process,
+        t0: float,
+        s_ms: float,
+        f_ms: float,
+        prefix: bytes,
+    ) -> bool:
         t_wake = time.perf_counter()
         try:
             assert proc.stdin is not None and proc.stdout is not None
@@ -236,9 +300,13 @@ async def _run_native_idle_step(
             rest = await asyncio.wait_for(proc.stdout.read(), timeout=timeout_secs)
             code = await asyncio.wait_for(proc.wait(), timeout=timeout_secs)
             now = time.perf_counter()
-            exit_ms.append((now - t_wake) * 1000.0)
-            total_ms.append((now - t0) * 1000.0)
-            return _validate("idle_shell", code, prefix + rest)
+            ok = _validate("idle_shell", code, prefix + rest)
+            if ok:
+                start_ms.append(s_ms)
+                first_out_ms.append(f_ms)
+                exit_ms.append((now - t_wake) * 1000.0)
+                total_ms.append((now - t0) * 1000.0)
+            return ok
         except Exception as exc:  # noqa: BLE001
             if len(errors) < 5:
                 errors.append(f"wake err: {exc}")
@@ -249,7 +317,9 @@ async def _run_native_idle_step(
                 pass
             return False
 
-    wake_res = await asyncio.gather(*(wake_one(p, t0, pre) for p, t0, pre in ready_live))
+    wake_res = await asyncio.gather(
+        *(wake_one(p, t0, s_ms, f_ms, pre) for p, t0, s_ms, f_ms, pre in ready_live)
+    )
     for ok in wake_res:
         if ok:
             succeeded += 1
@@ -328,20 +398,23 @@ async def _run_native_busy_step(
             if len(errors) < 5:
                 errors.append(str(exc))
             return False, True
-        start_ms.append((time.perf_counter() - t0) * 1000.0)
+        s_ms = (time.perf_counter() - t0) * 1000.0
         assert proc.stdout is not None
         try:
             first = await asyncio.wait_for(proc.stdout.read(4096), timeout=timeout_secs)
-            if first:
-                first_out_ms.append((time.perf_counter() - t0) * 1000.0)
+            f_ms = (time.perf_counter() - t0) * 1000.0 if first else None
             rest = await asyncio.wait_for(proc.stdout.read(), timeout=timeout_secs)
             t_eof = time.perf_counter()
             code = await asyncio.wait_for(proc.wait(), timeout=timeout_secs)
             t_done = time.perf_counter()
-            exit_ms.append((t_eof - t0) * 1000.0)
-            total_ms.append((t_done - t0) * 1000.0)
             ok = _validate(workload, code, first + rest)
-            if not ok and len(errors) < 5:
+            if ok:
+                start_ms.append(s_ms)
+                if f_ms is not None:
+                    first_out_ms.append(f_ms)
+                exit_ms.append((t_eof - t0) * 1000.0)
+                total_ms.append((t_done - t0) * 1000.0)
+            elif len(errors) < 5:
                 errors.append(f"exit={code} out={(first + rest)[:80]!r}")
             return ok, False
         except Exception as exc:  # noqa: BLE001
@@ -398,8 +471,17 @@ def run_native_baselines(
     single_waves: int,
     idle_hold_ms: int,
     timeout_secs: float,
+    step_rounds: int = 1,
 ) -> dict[str, Any]:
-    out: dict[str, Any] = {"status": "available", "workloads": {}}
+    soft_nofile, hard_nofile = _raise_nofile_limit()
+    rounds = max(1, step_rounds)
+    out: dict[str, Any] = {
+        "status": "available",
+        "rlimit_nofile_soft": soft_nofile,
+        "rlimit_nofile_hard": None if hard_nofile == resource.RLIM_INFINITY else hard_nofile,
+        "step_rounds": rounds,
+        "workloads": {},
+    }
     for w in workloads:
         cmd = _native_cmd_for(w)
         if cmd is None:
@@ -410,12 +492,15 @@ def run_native_baselines(
             continue
         w_steps = []
         for n in steps:
-            if NATIVE_WORKLOADS[w]["idle"]:
-                res = asyncio.run(_run_native_idle_step(cmd, n, idle_hold_ms, timeout_secs))
-            else:
-                waves = single_waves if n == 1 else 1
-                res = asyncio.run(_run_native_busy_step(w, cmd, n, waves, timeout_secs))
-            w_steps.append(res)
+            round_results = []
+            for _ in range(rounds):
+                if NATIVE_WORKLOADS[w]["idle"]:
+                    res = asyncio.run(_run_native_idle_step(cmd, n, idle_hold_ms, timeout_secs))
+                else:
+                    waves = single_waves if n == 1 else 1
+                    res = asyncio.run(_run_native_busy_step(w, cmd, n, waves, timeout_secs))
+                round_results.append(res)
+            w_steps.append(_aggregate_native_rounds(round_results))
         out["workloads"][w] = {"status": "available", "cmd": cmd, "steps": w_steps}
     return out
 
@@ -473,14 +558,17 @@ async def _run_docker_busy_step(
             )
             assert proc.stdout is not None and proc.stderr is not None
             first = await asyncio.wait_for(proc.stdout.read(4096), timeout=timeout_secs)
-            if first:
-                first_out_ms.append((time.perf_counter() - t0) * 1000.0)
+            f_ms = (time.perf_counter() - t0) * 1000.0 if first else None
             rest = await asyncio.wait_for(proc.stdout.read(), timeout=timeout_secs)
             err = await asyncio.wait_for(proc.stderr.read(), timeout=timeout_secs)
             code = await asyncio.wait_for(proc.wait(), timeout=timeout_secs)
-            total_ms.append((time.perf_counter() - t0) * 1000.0)
+            tot_ms = (time.perf_counter() - t0) * 1000.0
             ok = _validate(workload, code, first + rest)
-            if not ok and len(errors) < 5:
+            if ok:
+                if f_ms is not None:
+                    first_out_ms.append(f_ms)
+                total_ms.append(tot_ms)
+            elif len(errors) < 5:
                 errors.append(f"exit={code} out={(first + rest)[:60]!r} err={err[:100]!r}")
             return ok
         except Exception as exc:  # noqa: BLE001
