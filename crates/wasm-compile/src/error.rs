@@ -19,6 +19,12 @@ pub enum CompileError {
         /// The offset in the binary it said it at.
         offset: u64,
     },
+    /// The module is valid, and puts a reference to an exception where the engine keeps
+    /// none: the engine frees an exception when the function that caught it has returned,
+    /// so a reference to one may be the type of a local or of a block and of nothing else
+    /// (`docs/wasm-engine.md` §2.3). Names where it was found. A module that is also not
+    /// valid is reported as that, never as this.
+    ExceptionEscapes(&'static str),
     /// Something is larger than the engine can represent. Names what.
     TooLarge(&'static str),
     /// The host is not one the engine compiles for.
@@ -41,6 +47,11 @@ impl fmt::Display for CompileError {
             Self::Invalid { message, offset } => {
                 write!(f, "invalid module: {message} (at offset {offset:#x})")
             }
+            Self::ExceptionEscapes(place) => write!(
+                f,
+                "a reference to an exception in {place}: it can only be the type of a local \
+                 or of a block"
+            ),
             Self::TooLarge(what) => write!(f, "{what} is too large"),
             Self::UnsupportedHost(why) => write!(f, "unsupported host: {why}"),
             Self::Codegen(why) => write!(f, "code generation failed: {why}"),

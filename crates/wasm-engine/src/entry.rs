@@ -4,7 +4,8 @@
 //! One function calls out: [`invoke`], through a type's entry trampoline. Compiled code calls
 //! back into the shim of every host function and the runtime builtins (`layout::builtin`).
 //! Each receives addresses from compiled code and turns them back into what the runtime put
-//! there, which is the `unsafe` of this file.
+//! there, which is the `unsafe` of this file. Two of them can leave without returning, to
+//! the handler of an exception ([`land`]).
 
 use std::mem::offset_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -16,7 +17,9 @@ use crate::context::Pair;
 use crate::error::Error;
 use crate::func::{FuncData, HostFunc};
 use crate::instance::InstanceData;
+use crate::stack;
 use crate::thread_state::{Pending, ThreadState};
+use crate::unwind::Landing;
 use crate::val::Slot;
 
 /// An entry trampoline: `fn(code, context, thread context, values) -> status`.
@@ -49,6 +52,8 @@ pub(crate) fn invoke(thread: &ThreadState, func: &FuncData, slots: &mut [Slot]) 
     // results, checked above. Compiled code cannot reach outside the store's memories
     // (`docs/wasm-engine.md` §3.4), and a trap comes back as the status.
     let status = unsafe { entry(func.code, func.context, thread.address(), slots.as_mut_ptr()) };
+    // Before the outer entry's words are put back: it frees by this entry's.
+    thread.returned();
     thread.set_entry(outer);
     thread.leave();
     if status == 0 {
@@ -58,15 +63,40 @@ pub(crate) fn invoke(thread: &ThreadState, func: &FuncData, slots: &mut [Slot]) 
     }
 }
 
+/// Continues the thread in the handler at `to`, which the walk of the thread's own frames
+/// found (`unwind.rs`). The caller's frame and every frame of compiled code between it and
+/// the handler's are left as they are.
+///
+/// # Safety
+///
+/// The caller is a function compiled code called on the thread's stack, `to` is what
+/// [`ThreadState::unwind`] or [`ThreadState::raise`] answered for that thread just now,
+/// and the caller holds nothing that has to be dropped or unlocked.
+unsafe fn land(to: Landing) -> ! {
+    // SAFETY: `to` names a handler the engine's tables have for a return address found on
+    // this stack, or the entry trampoline the thread was entered through, each with the
+    // stack and frame pointers of its own frame, which is above the caller's (the walk
+    // only goes up). Compiled code keeps nothing in a register across a call that has a
+    // handler, and the caller holds nothing, which is its contract.
+    unsafe { stack::jump(to.pc, to.sp, to.fp, to.payload) }
+}
+
 /// What a host function's record has for its host context's first word.
 pub(crate) fn host_shim_address() -> usize {
-    type Shim = extern "C" fn(*const HostFunc, *const ThreadState, *mut Slot) -> i32;
+    type Shim = extern "C" fn(*const HostFunc, *const ThreadState, *mut Slot, usize) -> i32;
     host_shim as Shim as usize
 }
 
-/// What a host trampoline calls. Returns 0, or 1 when the host function did not return
-/// normally; what it raised is then in the thread, and the trampoline traps.
-extern "C" fn host_shim(host: *const HostFunc, thread: *const ThreadState, values: *mut Slot) -> i32 {
+/// What a host trampoline calls, with the frame pointer of the trampoline. Returns 0, or 1
+/// when the host function did not return normally; what it raised is then in the thread,
+/// and the trampoline traps. For an exception it does not return: the thread continues in
+/// the handler of whoever called the host function.
+extern "C" fn host_shim(
+    host: *const HostFunc,
+    thread: *const ThreadState,
+    values: *mut Slot,
+    fp: usize,
+) -> i32 {
     // SAFETY: a host trampoline is the code of host functions' records only, and passes the
     // context word of the record it was called through: the address of the `HostFunc`
     // (`Func::new`), which the store keeps for as long as any code of the store can run.
@@ -81,17 +111,24 @@ extern "C" fn host_shim(host: *const HostFunc, thread: *const ThreadState, value
     let slots = unsafe { std::slice::from_raw_parts_mut(values, host.slots()) };
     // A panic cannot unwind through compiled code, which has no unwind tables. It is
     // carried past it as a trap and continues where the thread was entered.
-    match catch_unwind(AssertUnwindSafe(|| host.invoke(thread, slots))) {
-        Ok(Ok(())) => 0,
-        Ok(Err(error)) => {
-            thread.fail(Pending::Error(error));
-            1
-        }
-        Err(panic) => {
-            thread.fail(Pending::Panic(panic));
-            1
-        }
-    }
+    let failed = match catch_unwind(AssertUnwindSafe(|| host.invoke(thread, slots))) {
+        Ok(Ok(())) => return 0,
+        // The host function throws, or passes on what the code it called threw.
+        Ok(Err(Error::Exception(exception))) => match thread.raise(&exception, fp) {
+            Ok(to) => {
+                drop(exception);
+                // SAFETY: compiled code called this function on the thread's stack, `to`
+                // is what `raise` just answered for `fp`, the frame of the trampoline
+                // that called, and nothing is alive here but references and `to`.
+                unsafe { land(to) }
+            }
+            Err(error) => Pending::Error(error),
+        },
+        Ok(Err(error)) => Pending::Error(error),
+        Err(panic) => Pending::Panic(panic),
+    };
+    thread.fail(failed);
+    1
 }
 
 /// The table of builtins that every instance context points at, in the order of
@@ -109,6 +146,9 @@ pub(crate) struct Builtins {
     table_init: extern "C" fn(*const Pair, *const ThreadState, u32, u32, u64, u32, u32) -> i32,
     elem_drop: extern "C" fn(*const Pair, *const ThreadState, u32),
     safepoint: extern "C" fn(*const Pair, *const ThreadState, i32) -> i32,
+    exception_new: extern "C" fn(*const Pair, *const ThreadState, u64, usize) -> usize,
+    exception_hold: extern "C" fn(*const Pair, *const ThreadState, usize, usize, usize, i32),
+    exception_unwind: extern "C" fn(*const Pair, *const ThreadState, usize, usize),
 }
 
 const _: () = assert!(size_of::<Builtins>() == builtin::COUNT * size_of::<usize>());
@@ -123,6 +163,10 @@ const _: () = assert!(offset_of!(Builtins, table_copy) == builtin::TABLE_COPY as
 const _: () = assert!(offset_of!(Builtins, table_init) == builtin::TABLE_INIT as usize * 8);
 const _: () = assert!(offset_of!(Builtins, elem_drop) == builtin::ELEM_DROP as usize * 8);
 const _: () = assert!(offset_of!(Builtins, safepoint) == builtin::SAFEPOINT as usize * 8);
+const _: () = assert!(offset_of!(Builtins, exception_new) == builtin::EXCEPTION_NEW as usize * 8);
+const _: () = assert!(offset_of!(Builtins, exception_hold) == builtin::EXCEPTION_HOLD as usize * 8);
+const _: () =
+    assert!(offset_of!(Builtins, exception_unwind) == builtin::EXCEPTION_UNWIND as usize * 8);
 
 static BUILTINS: Builtins = Builtins {
     memory_grow,
@@ -136,6 +180,9 @@ static BUILTINS: Builtins = Builtins {
     table_init,
     elem_drop,
     safepoint,
+    exception_new,
+    exception_hold,
+    exception_unwind,
 };
 
 /// The address of the table of builtins.
@@ -284,4 +331,54 @@ extern "C" fn safepoint(_context: *const Pair, thread: *const ThreadState, can_p
     // the context (`#[repr(C)]`).
     let thread = unsafe { &*thread };
     thread.at_safepoint(can_poll != 0)
+}
+
+/// `throw`, up to where the exception exists (`docs/wasm-engine.md` §7.6).
+extern "C" fn exception_new(
+    _context: *const Pair,
+    thread: *const ThreadState,
+    tag: u64,
+    fp: usize,
+) -> usize {
+    // SAFETY: compiled code passes on the thread context it was entered with, which
+    // `invoke` made from a `&ThreadState` that outlives the call; `ThreadState` starts with
+    // the context (`#[repr(C)]`).
+    let thread = unsafe { &*thread };
+    thread.exception_new(tag, fp)
+}
+
+/// A clause of a `try_table` gave the frame at `fp` a reference to an exception.
+extern "C" fn exception_hold(
+    _context: *const Pair,
+    thread: *const ThreadState,
+    exception: usize,
+    fp: usize,
+    roots: usize,
+    count: i32,
+) {
+    // SAFETY: compiled code passes on the thread context it was entered with, which
+    // `invoke` made from a `&ThreadState` that outlives the call; `ThreadState` starts with
+    // the context (`#[repr(C)]`).
+    let thread = unsafe { &*thread };
+    thread.exception_hold(exception, fp, roots, count);
+}
+
+/// An exception leaves the frame at `fp`. Returns only if the engine found no way on,
+/// which is then in the thread, and the caller traps.
+extern "C" fn exception_unwind(
+    _context: *const Pair,
+    thread: *const ThreadState,
+    exception: usize,
+    fp: usize,
+) {
+    // SAFETY: compiled code passes on the thread context it was entered with, which
+    // `invoke` made from a `&ThreadState` that outlives the call; `ThreadState` starts with
+    // the context (`#[repr(C)]`).
+    let thread = unsafe { &*thread };
+    if let Some(to) = thread.unwind(exception, fp) {
+        // SAFETY: compiled code called this function on the thread's stack, `to` is what
+        // `unwind` just answered for `fp`, the frame of the function that called, and
+        // nothing is alive here but a reference and `to`.
+        unsafe { land(to) }
+    }
 }

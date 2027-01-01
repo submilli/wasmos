@@ -23,6 +23,7 @@ fn trap_of(message: &str) -> Option<TrapCode> {
         ("call stack exhausted", TrapCode::StackExhausted),
         ("unaligned atomic", TrapCode::UnalignedAtomic),
         ("expected shared memory", TrapCode::ExpectedSharedMemory),
+        ("null exception reference", TrapCode::NullException),
     ];
     known.iter().find(|(text, _)| message.starts_with(text)).map(|(_, code)| *code)
 }

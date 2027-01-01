@@ -166,7 +166,8 @@ impl Compiler {
     }
 
     /// A compiled function `(host context, thread context, params...) -> results` that calls
-    /// the shim the host context names: `fn(host context, thread context, values) -> status`.
+    /// the shim the host context names:
+    /// `fn(host context, thread context, values, frame pointer) -> status`.
     /// A status other than 0 means the host function did not return normally, and the
     /// trampoline traps.
     fn host_trampoline(
@@ -178,7 +179,7 @@ impl Compiler {
         let ptr = self.isa().pointer_type();
         ctx.func.signature = wasm_signature(ptr, ty);
         let mut shim_sig = Signature::new(self.isa().default_call_conv());
-        shim_sig.params.extend([AbiParam::new(ptr); 3]);
+        shim_sig.params.extend([AbiParam::new(ptr); 4]);
         shim_sig.returns.push(AbiParam::new(types::I32));
 
         let mut b = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -208,7 +209,10 @@ impl Compiler {
         let fixed = MemFlagsData::trusted().with_readonly();
         let shim = b.ins().load(ptr, fixed, context, host::SHIM);
         let shim_sig = b.import_signature(shim_sig);
-        let call = b.ins().call_indirect(shim_sig, shim, &[context, thread_ctx, values]);
+        // The shim is told where this frame is: an exception the host function raised goes
+        // on from here, to the handler of whoever called this trampoline.
+        let fp = b.ins().get_frame_pointer(ptr);
+        let call = b.ins().call_indirect(shim_sig, shim, &[context, thread_ctx, values, fp]);
         let status = b.inst_results(call).first().copied().ok_or(BROKEN)?;
         b.ins().trapnz(status, TrapCode::Host.to_ir());
 

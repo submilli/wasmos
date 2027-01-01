@@ -4,13 +4,16 @@
 
 use std::fmt;
 
-/// The type of a reference value (`funcref` or `externref`).
+/// The type of a reference value (`funcref`, `externref` or `exnref`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RefType {
     /// A reference to a function, or null.
     FuncRef,
     /// An opaque host reference, or null.
     ExternRef,
+    /// A reference to an exception, or null. Only a local or a block of a function can
+    /// have this type (`docs/wasm-engine.md` §2.3).
+    ExnRef,
 }
 
 impl RefType {
@@ -19,6 +22,7 @@ impl RefType {
         match self {
             Self::FuncRef => ValType::FuncRef,
             Self::ExternRef => ValType::ExternRef,
+            Self::ExnRef => ValType::ExnRef,
         }
     }
 }
@@ -28,6 +32,7 @@ impl fmt::Display for RefType {
         f.write_str(match self {
             Self::FuncRef => "funcref",
             Self::ExternRef => "externref",
+            Self::ExnRef => "exnref",
         })
     }
 }
@@ -49,6 +54,16 @@ pub enum ValType {
     FuncRef,
     /// An opaque host reference, or null.
     ExternRef,
+    /// A reference to an exception, or null. Only a local or a block of a function can
+    /// have this type (`docs/wasm-engine.md` §2.3).
+    ExnRef,
+}
+
+impl ValType {
+    /// Whether a value of this type is a reference to an exception.
+    pub fn is_exception(self) -> bool {
+        self == Self::ExnRef
+    }
 }
 
 impl fmt::Display for ValType {
@@ -61,6 +76,7 @@ impl fmt::Display for ValType {
             ValType::V128 => "v128",
             ValType::FuncRef => "funcref",
             ValType::ExternRef => "externref",
+            ValType::ExnRef => "exnref",
         })
     }
 }
@@ -89,6 +105,11 @@ impl FuncType {
     /// The result types, in order.
     pub fn results(&self) -> &[ValType] {
         &self.results
+    }
+
+    /// Whether a parameter or a result is a reference to an exception.
+    pub fn has_exception(&self) -> bool {
+        self.params.iter().chain(self.results.iter()).any(|ty| ty.is_exception())
     }
 }
 
@@ -247,6 +268,9 @@ pub enum ExternType {
     Memory(MemoryType),
     /// A global.
     Global(GlobalType),
+    /// A tag: the type of the values an exception with it carries, as the parameters of a
+    /// function type with no results.
+    Tag(FuncType),
 }
 
 /// The bytes of one page of memory.

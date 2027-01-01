@@ -71,6 +71,20 @@ pub struct Location {
     pub loc: u32,
 }
 
+/// A call of compiled code that has a handler: where the thread continues when an
+/// exception reaches the frame that made the call (`docs/wasm-engine.md` §7.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handler {
+    /// The offset the call returns to, which is what the frame below it has as its return
+    /// address.
+    pub ret: u32,
+    /// How far below the frame pointer of the function that made the call its stack
+    /// pointer is while the handler runs.
+    pub frame: u32,
+    /// The offset of the handler.
+    pub handler: u32,
+}
+
 /// Machine code, linked within itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Code {
@@ -86,6 +100,8 @@ pub struct Code {
     pub redirects: Vec<Redirect>,
     /// Every source location that was recorded, sorted by offset.
     pub locations: Vec<Location>,
+    /// Every call that has a handler, sorted by the offset it returns to.
+    pub handlers: Vec<Handler>,
 }
 
 /// A compiled module.

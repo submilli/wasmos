@@ -10,7 +10,7 @@ use crate::error::CompileError;
 use crate::module::{
     ConstExpr, ConstOp, DataKind, ElementItems, ElementKind, ExternKind, ImportKind, ModuleDesc,
 };
-use crate::types::{GlobalType, Limits, RefType, ValType};
+use crate::types::{FuncType, GlobalType, Limits, RefType, ValType};
 
 fn invalid(message: impl Into<String>) -> CompileError {
     CompileError::Invalid { message: message.into(), offset: 0 }
@@ -93,6 +93,7 @@ impl ModuleDesc {
     /// The imports against the index spaces: each space starts with its imports, in order.
     fn validate_imports(&self) -> Result<(), CompileError> {
         let (mut funcs, mut tables, mut memories, mut globals) = (0u32, 0u32, 0u32, 0u32);
+        let mut tags = 0u32;
         let differs = || invalid("an index space does not start with the module's imports");
         for import in &self.imports {
             let counter = match &import.kind {
@@ -120,11 +121,18 @@ impl ModuleDesc {
                     }
                     &mut globals
                 }
+                ImportKind::Tag(ty) => {
+                    if at(&self.tags, tags) != Some(ty) {
+                        return Err(differs());
+                    }
+                    &mut tags
+                }
             };
             *counter = counter.checked_add(1).ok_or(CompileError::TooLarge("module"))?;
         }
         let counts = (self.imported_funcs, self.imported_tables, self.imported_memories);
-        if counts != (funcs, tables, memories) || self.imported_globals != globals {
+        let rest = (self.imported_globals, self.imported_tags);
+        if counts != (funcs, tables, memories) || rest != (globals, tags) {
             return Err(invalid("the counts of imports do not match the imports"));
         }
         Ok(())
@@ -186,16 +194,51 @@ impl ModuleDesc {
         ext.unpolled.iter().try_for_each(|func| self.func_exists(*func))
     }
 
+    /// Where a reference to an exception may not be (`docs/wasm-engine.md` §2.3).
+    ///
+    /// The engine frees an exception when the function that caught it has returned. That
+    /// is right only if no reference to the exception is left by then, so one may be the
+    /// type of a local and of a block's parameters and results, which end with the
+    /// function, and of nothing that outlives it: not a global, not a table, not a
+    /// function's parameters or results, not the values another exception carries. A
+    /// module that is valid and has one there is refused with
+    /// [`CompileError::ExceptionEscapes`].
+    pub fn restriction(&self) -> Result<(), CompileError> {
+        let typed = |ty: &u32| at(&self.types, *ty).is_some_and(FuncType::has_exception);
+        let place = if self.globals.iter().any(|ty| ty.content.is_exception()) {
+            "a global"
+        } else if self.tables.iter().any(|ty| ty.element == RefType::ExnRef) {
+            "a table"
+        } else if self.elements.iter().any(|segment| segment.ty == RefType::ExnRef) {
+            "an element segment"
+        } else if self.funcs.iter().any(typed) {
+            "a function's parameters or results"
+        } else if self.tags.iter().any(typed) {
+            "a tag's parameters"
+        } else {
+            return Ok(());
+        };
+        Err(CompileError::ExceptionEscapes(place))
+    }
+
     /// Checks a description that did not come from the parser: every index names
     /// something, every index space starts with the imports, every constant expression has
-    /// the type its place wants, and the extensions name what they may.
+    /// the type its place wants, the extensions name what they may, and no reference to
+    /// an exception is where it could outlive its function.
     pub fn validate(&self) -> Result<(), CompileError> {
-        for len in [self.types.len(), self.funcs.len(), self.tables.len(), self.globals.len()] {
+        let lens = [self.types.len(), self.funcs.len(), self.tables.len(), self.globals.len()];
+        for len in lens.into_iter().chain([self.tags.len()]) {
             u32::try_from(len).map_err(|_| CompileError::TooLarge("module"))?;
         }
         self.validate_imports()?;
         for ty in &self.funcs {
             at(&self.types, *ty).ok_or_else(|| invalid(format!("unknown type {ty}")))?;
+        }
+        for ty in &self.tags {
+            let ty = at(&self.types, *ty).ok_or_else(|| invalid(format!("unknown type {ty}")))?;
+            if !ty.results().is_empty() {
+                return Err(invalid("a tag whose type has results"));
+            }
         }
         for ty in &self.tables {
             limits("table", &ty.limits, ty.max_elements())?;
@@ -226,6 +269,7 @@ impl ModuleDesc {
                 ExternKind::Table => at(&self.tables, export.index).is_some(),
                 ExternKind::Memory => at(&self.memories, export.index).is_some(),
                 ExternKind::Global => at(&self.globals, export.index).is_some(),
+                ExternKind::Tag => at(&self.tags, export.index).is_some(),
             };
             if !exists {
                 return Err(invalid(format!("the export {} names nothing", export.name)));
@@ -238,6 +282,7 @@ impl ModuleDesc {
             }
         }
         self.validate_segments()?;
-        self.validate_extensions()
+        self.validate_extensions()?;
+        self.restriction()
     }
 }

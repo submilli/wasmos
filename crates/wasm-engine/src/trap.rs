@@ -87,6 +87,7 @@ impl fmt::Display for Trap {
             TrapCode::ExpectedSharedMemory => "expected shared memory",
             TrapCode::TableOutOfBounds => "out of bounds table access",
             TrapCode::Interrupted => "interrupted",
+            TrapCode::NullException => "null exception reference",
         })?;
         match self.fault_address {
             Some(address) => write!(f, " at {address:#x}"),

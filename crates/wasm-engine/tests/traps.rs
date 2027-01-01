@@ -43,6 +43,12 @@ const MODULE: &str = r#"(module
     (table.fill (local.get 0) (ref.null func) (local.get 1)))
   (func (export "memory-copy") (param i32 i32 i32)
     (memory.copy (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "throw-null") (local exnref) (throw_ref (local.get 0)))
+  (func (export "throw-null-inside") (result i32)
+    (block $caught
+      (try_table (catch_all $caught) (throw_ref (ref.null exn)))
+      (return (i32.const 0)))
+    (i32.const 1))
 )"#;
 
 struct Fixture {
@@ -224,6 +230,17 @@ fn table_and_bulk_memory_out_of_bounds() {
     assert_eq!(f.code("table-fill", &[Val::I32(2), Val::I32(3)]), TrapCode::TableOutOfBounds);
     let trap = f.trap("memory-copy", &[Val::I32(0xfff0), Val::I32(0), Val::I32(0x20)]);
     assert_eq!((trap.code(), trap.fault_address()), (TrapCode::MemoryOutOfBounds, None));
+}
+
+/// `throw_ref` of the null reference. It is a trap, so no clause takes it.
+#[test]
+fn null_exception() {
+    let mut f = fixture();
+    for name in ["throw-null", "throw-null-inside"] {
+        let trap = f.trap(name, &[]);
+        assert_eq!((trap.code(), trap.fault_address()), (TrapCode::NullException, None));
+        assert_eq!(trap.to_string(), "null exception reference");
+    }
 }
 
 #[test]

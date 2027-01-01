@@ -76,6 +76,12 @@ impl<'a> Caller<'a> {
         self.thread.yield_after(ticks);
     }
 
+    /// As [`Thread::exceptions_kept`](crate::Thread::exceptions_kept), for the calling
+    /// thread.
+    pub fn exceptions_kept(&self) -> usize {
+        self.thread.exceptions().len()
+    }
+
     /// A way to ask something of the calling thread from another host thread.
     pub fn handle(&self) -> ThreadHandle {
         self.thread.handle()

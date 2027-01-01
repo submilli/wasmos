@@ -5,6 +5,9 @@
 //! to the stack and returns when the function on it calls [`Suspender::suspend`] or returns.
 //! Nothing here knows what runs on the stack; `thread.rs` runs compiled code there.
 //!
+//! A thread also leaves frames of its stack without returning through them, when an
+//! exception goes to a handler: that jump is here too (`jump.rs`).
+//!
 //! On Linux and macOS the stack is a mapping with a guard below it and the switch is a few
 //! instructions that exchange the callee-saved registers (`unix.rs`, and one file per
 //! architecture). On Windows a stack has to be known to the system, so the stack is a fiber
@@ -40,6 +43,9 @@ use aarch64 as arch;
 mod windows;
 #[cfg(windows)]
 use windows as imp;
+
+mod jump;
+pub(crate) use jump::jump;
 
 thread_local! {
     /// A byte of each host thread, whose address tells the thread from every other.

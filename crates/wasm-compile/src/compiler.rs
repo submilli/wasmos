@@ -6,9 +6,9 @@ use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{ExternalName, LibCall};
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_codegen::{Context, FinalizedRelocTarget};
+use cranelift_codegen::{Context, FinalizedMachExceptionHandler, FinalizedRelocTarget};
 
-use crate::artifact::{Artifact, Libcall, Location, TrapSite};
+use crate::artifact::{Artifact, Handler, Libcall, Location, TrapSite};
 use crate::body::FunctionSource;
 use crate::error::CompileError;
 use crate::jobs::{self, Job};
@@ -163,6 +163,19 @@ impl Compiler {
                 body.locations.push(Location { start: range.start, end: range.end, loc: range.loc.bits() });
             }
         }
+        for site in buffer.call_sites() {
+            // The translator gives a call one handler, which takes every exception
+            // (`translate/exceptions.rs`), and a trampoline likewise.
+            let handler = match site.exception_handlers {
+                [] => continue,
+                [FinalizedMachExceptionHandler::Default(handler)] => *handler,
+                _ => return Err(CompileError::Internal("a call with handlers of another shape")),
+            };
+            let frame = site
+                .frame_offset
+                .ok_or(CompileError::Internal("a call with a handler and no frame"))?;
+            body.handlers.push(Handler { ret: site.ret_addr, frame, handler });
+        }
         for reloc in buffer.relocs() {
             let target = match &reloc.target {
                 FinalizedRelocTarget::ExternalName(ExternalName::User(name)) => {
@@ -245,6 +258,15 @@ impl Compiler {
         options: &ModuleOptions,
     ) -> Result<Artifact, CompileError> {
         let parse::Parsed { mut desc, bodies } = parse::parse(wasm)?;
+        if let Err(escapes) = desc.restriction() {
+            // Refused for where it has a reference to an exception only if it is valid:
+            // the bodies are checked first, and what is wrong with one is the error.
+            for body in bodies {
+                let mut validator = body.validator.into_validator(Default::default());
+                validator.validate(&body.body).map_err(|e| CompileError::invalid(&e))?;
+            }
+            return Err(escapes);
+        }
         desc.extensions = options.resolve(&desc)?;
         self.finish(desc, bodies.into_iter().map(Job::Wasm).collect(), None)
     }

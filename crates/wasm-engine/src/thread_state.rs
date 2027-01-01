@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use wasmos_wasm_compile::layout::thread as ctx;
 use wasmos_wasm_compile::TrapCode;
@@ -12,6 +12,7 @@ use wasmos_wasm_compile::TrapCode;
 use crate::capture::{Buffers, Details, Machine};
 use crate::cells::Cells;
 use crate::error::Error;
+use crate::exception::Exceptions;
 use crate::global::Global;
 use crate::safepoint::{Safepoint, ThreadHandle};
 use crate::stack::Suspender;
@@ -35,7 +36,7 @@ pub(crate) struct ThreadState {
     /// the addresses of the thread's globals and of its safepoint page.
     context: [AtomicU64; ctx::WORDS],
     /// The trap the fault handler recorded: a `TrapCode`, or 0.
-    trap: AtomicU8,
+    pub(crate) trap: AtomicU8,
     /// Whether that trap has a fault address, and the address.
     fault_known: AtomicBool,
     fault_address: AtomicU64,
@@ -44,6 +45,8 @@ pub(crate) struct ThreadState {
     /// Set when the thread is being dropped.
     cancelled: AtomicBool,
     pending: Mutex<Option<Pending>>,
+    /// The exceptions the thread's code has thrown and may still have a reference to.
+    exceptions: Mutex<Exceptions>,
     /// The way off the thread's stack, known once the stack exists.
     pub(crate) suspender: OnceLock<Suspender>,
     store: Store,
@@ -72,6 +75,7 @@ impl ThreadState {
             fault_pc: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             pending: Mutex::new(None),
+            exceptions: Mutex::default(),
             suspender: OnceLock::new(),
             store: store.clone(),
             cells,
@@ -188,6 +192,12 @@ impl ThreadState {
         self.fault_known.store(fault_address.is_some(), Ordering::Release);
         self.trap.store(code as u8, Ordering::Release);
         Some(to)
+    }
+
+    /// The thread's exceptions. Held only to look at them, never while code of the thread
+    /// runs or a frame is left.
+    pub(crate) fn exceptions(&self) -> MutexGuard<'_, Exceptions> {
+        self.exceptions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Keeps what a host function raised until the entry trampoline has returned.

@@ -123,6 +123,7 @@ fn machine_body(compiler: &Compiler, module: &ModuleEnv<'_>, code: MachineCode) 
         traps: code.traps,
         redirects: code.redirects,
         locations: code.locations,
+        handlers: Vec::new(),
     })
 }
 

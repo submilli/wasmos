@@ -9,7 +9,7 @@ use wasmparser::{Parser, Payload, Validator, WasmFeatures};
 use super::generate::Call;
 use super::{
     compare, compare_wasm_engines, ours, plan, upstream, Compared, Instantiated, Outcome, Plan,
-    Trace, Trap, Value,
+    Refused, Trace, Trap, Value,
 };
 
 /// SplitMix64: the bytes of input number `seed`.
@@ -29,10 +29,10 @@ fn input(seed: u64, len: usize) -> Vec<u8> {
 
 /// What a generated module has of the proposals: a memory indexed by `i64`, a tail call, an
 /// atomic instruction, a bulk-memory or table instruction, a sign-extension or saturating
-/// conversion, a multi-value type, a reference instruction, a 128-bit SIMD instruction.
-/// `None` if a memory is shared.
-fn proposals(wasm: &[u8]) -> Option<[bool; 8]> {
-    let mut has = [false; 8];
+/// conversion, a multi-value type, a reference instruction, a 128-bit SIMD instruction, an
+/// exception instruction. `None` if a memory is shared.
+fn proposals(wasm: &[u8]) -> Option<[bool; 9]> {
+    let mut has = [false; 9];
     for payload in Parser::new(0).parse_all(wasm) {
         match payload.ok()? {
             Payload::TypeSection(reader) => {
@@ -91,6 +91,7 @@ fn proposals(wasm: &[u8]) -> Option<[bool; 8]> {
                         || name.starts_with("I64x2")
                         || name.starts_with("F32x4")
                         || name.starts_with("F64x2");
+                    has[8] |= name.starts_with("Throw") || name.starts_with("TryTable");
                 }
             }
             _ => {}
@@ -112,9 +113,10 @@ fn a_generated_module_is_of_what_the_engine_has_and_exports_what_is_compared() {
         | WasmFeatures::MEMORY64
         | WasmFeatures::TAIL_CALL
         | WasmFeatures::THREADS
-        | WasmFeatures::SIMD;
+        | WasmFeatures::SIMD
+        | WasmFeatures::EXCEPTIONS;
     let mut made = 0usize;
-    let mut with = [0usize; 8];
+    let mut with = [0usize; 9];
     for seed in 0..200 {
         let Some(plan) = plan(&input(seed, 2048)) else { continue };
         let valid = Validator::new_with_features(features).validate_all(&plan.wasm);
@@ -130,13 +132,19 @@ fn a_generated_module_is_of_what_the_engine_has_and_exports_what_is_compared() {
     }
     assert!(made >= 150, "only {made} of 200 inputs made a module");
     println!(
-        "of {made} modules: {with:?} (memory64, tail-call, atomics, bulk, ext/sat, multi-value, refs, simd)"
+        "of {made} modules: {with:?} (memory64, tail-call, atomics, bulk, ext/sat, multi-value, \
+         refs, simd, exceptions)"
     );
     assert!(with.iter().all(|count| *count >= 10), "{with:?}");
 }
 
 /// Both engines on a module written here: each export called with its arguments.
 fn by_hand(wat: &str, calls: &[(&str, &[Value])]) -> (Trace, Trace) {
+    by_hand_with_tags(wat, calls, &[])
+}
+
+/// The same for a module that exports these tags, in the order of their indices.
+pub(super) fn by_hand_with_tags(wat: &str, calls: &[(&str, &[Value])], tags: &[&str]) -> (Trace, Trace) {
     let wasm = wat::parse_str(wat).unwrap_or_else(|err| panic!("{err}"));
     let calls = calls
         .iter()
@@ -149,6 +157,7 @@ fn by_hand(wat: &str, calls: &[(&str, &[Value])]) -> (Trace, Trace) {
         memory: Some("m".to_string()),
         tables: Vec::new(),
         globals: Vec::new(),
+        tags: tags.iter().map(|name| (*name).to_string()).collect(),
     };
     let ours = ours::run(&plan).unwrap_or_else(|why| panic!("this engine: {why}"));
     let upstream = upstream::run(&plan).unwrap_or_else(|why| panic!("upstream: {why}"));
@@ -283,9 +292,12 @@ fn an_unaligned_sum_past_the_index_type_is_out_of_bounds_upstream() {
 
 #[test]
 fn the_engine_agrees_with_upstream_wasmtime_on_generated_modules() {
-    let inputs: u64 = std::env::var("WASM_DIFF_INPUTS").ok().and_then(|n| n.parse().ok()).unwrap_or(1500);
+    // About half of what is generated lets a reference to an exception out of its function,
+    // and is only compiled.
+    let inputs: u64 = std::env::var("WASM_DIFF_INPUTS").ok().and_then(|n| n.parse().ok()).unwrap_or(3000);
     let mut total = Compared::default();
     let (mut modules, mut instantiated, mut exhausted) = (0usize, 0usize, 0usize);
+    let mut restricted = 0usize;
     for seed in 0..inputs {
         let len = 512usize.saturating_add(usize::try_from(seed % 7).unwrap_or(0).saturating_mul(1024));
         match compare_wasm_engines(&input(seed, len)) {
@@ -293,8 +305,10 @@ fn the_engine_agrees_with_upstream_wasmtime_on_generated_modules() {
                 modules = modules.saturating_add(usize::from(compared.module));
                 instantiated = instantiated.saturating_add(usize::from(compared.instantiated));
                 exhausted = exhausted.saturating_add(usize::from(compared.stack_exhausted));
+                restricted = restricted.saturating_add(usize::from(compared.restricted));
                 total.calls = total.calls.saturating_add(compared.calls);
                 total.traps = total.traps.saturating_add(compared.traps);
+                total.exceptions = total.exceptions.saturating_add(compared.exceptions);
                 for (sum, count) in total.by_trap.iter_mut().zip(compared.by_trap) {
                     *sum = sum.saturating_add(count);
                 }
@@ -306,20 +320,23 @@ fn the_engine_agrees_with_upstream_wasmtime_on_generated_modules() {
         }
     }
     println!(
-        "compared with upstream Wasmtime: {inputs} inputs, {modules} modules, {instantiated} \
-         instantiated, {} calls of which {} trapped, {exhausted} ended by the stack\n  traps \
-         (unreachable, memory, divide by zero, overflow, conversion, undefined element, \
-         uninitialized element, type mismatch, stack, unaligned atomic, expected shared \
-         memory): {:?}",
-        total.calls, total.traps, total.by_trap
+        "compared with upstream Wasmtime: {inputs} inputs, {modules} modules, {restricted} \
+         refused for a reference to an exception that leaves its function, {instantiated} \
+         instantiated, {} calls of which {} trapped and {} threw, {exhausted} ended by the \
+         stack\n  traps (unreachable, memory, divide by zero, overflow, conversion, undefined \
+         element, uninitialized element, type mismatch, stack, unaligned atomic, expected \
+         shared memory, null exception): {:?}",
+        total.calls, total.traps, total.exceptions, total.by_trap
     );
     // The harness must not agree by doing nothing.
-    assert!(instantiated.saturating_mul(2) >= usize::try_from(inputs).unwrap_or(0));
+    assert!(instantiated.saturating_mul(3) >= usize::try_from(inputs).unwrap_or(0));
+    assert!(restricted > 0 && restricted < instantiated.saturating_mul(2));
+    assert!(total.exceptions > 0);
     assert!(total.calls > instantiated.saturating_mul(2));
     assert!(total.traps > 0 && total.traps < total.calls);
 }
 
-fn trace(calls: Vec<Outcome>, memory: &[u8]) -> Trace {
+pub(super) fn trace(calls: Vec<Outcome>, memory: &[u8]) -> Trace {
     Trace {
         refused: None,
         instantiated: Some(Instantiated::Yes),
@@ -335,6 +352,7 @@ fn trace(calls: Vec<Outcome>, memory: &[u8]) -> Trace {
 fn a_difference_is_seen() {
     let returned = |bits| Outcome::Returned(vec![Value::F32(bits)]);
     let trapped = Outcome::Trapped;
+    let threw = |tag, value| Outcome::Threw(tag, vec![Value::I32(value)]);
     let same = compare(&trace(vec![returned(1)], b"ab"), &trace(vec![returned(1)], b"ab"));
     assert_eq!(same.map(|c| (c.instantiated, c.calls, c.traps)), Ok((true, 1, 0)));
 
@@ -356,6 +374,11 @@ fn a_difference_is_seen() {
             trace(vec![Outcome::Returned(vec![Value::V128(1)])], b"ab"),
             trace(vec![Outcome::Returned(vec![Value::V128(1 << 127)])], b"ab"),
         ),
+        // An exception with another tag, with another value, and against a trap.
+        (trace(vec![threw(0, 1)], b"ab"), trace(vec![threw(1, 1)], b"ab")),
+        (trace(vec![threw(0, 1)], b"ab"), trace(vec![threw(0, 2)], b"ab")),
+        (trace(vec![threw(0, 1)], b"ab"), trace(vec![trapped(Trap::Unreachable)], b"ab")),
+        (trace(vec![threw(0, 1)], b"ab"), trace(vec![Outcome::Returned(vec![Value::I32(1)])], b"ab")),
     ];
     for (ours, upstream) in &pairs {
         assert!(compare(ours, upstream).is_err(), "{ours:?} and {upstream:?} compare equal");
@@ -363,7 +386,7 @@ fn a_difference_is_seen() {
 
     // A module only one of the two takes, and one only one of the two instantiates.
     let mut refused = trace(Vec::new(), b"");
-    refused.refused = Some("no".to_string());
+    refused.refused = Some(Refused::Other("no".to_string()));
     assert!(compare(&refused, &trace(Vec::new(), b"")).is_err());
     let mut failed = trace(Vec::new(), b"");
     failed.instantiated = Some(Instantiated::StartTrapped(Trap::Unreachable));

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use wasmos_wasm_compile::layout::{func_ref, host};
-use wasmos_wasm_compile::FuncType;
+use wasmos_wasm_compile::{CompileError, FuncType};
 
 use crate::caller::Caller;
 use crate::engine::TypeInfo;
@@ -103,10 +103,19 @@ impl Func {
     ///
     /// The function is kept until the store is dropped, so one that holds the store keeps
     /// it for ever; it has the store through [`Caller::store`].
+    ///
+    /// An [`Error::Exception`] it returns is thrown where it was called: the code that
+    /// called it can catch it. That is also how an exception of code the function called
+    /// ([`Caller::call`]) goes on past the function, if the function returns the error it
+    /// was given.
     pub fn new<F>(store: &Store, ty: FuncType, func: F) -> Result<Self, Error>
     where
         F: Fn(&mut Caller<'_>, &[Val], &mut [Val]) -> Result<(), Error> + Send + Sync + 'static,
     {
+        if ty.has_exception() {
+            let place = "a host function's parameters or results";
+            return Err(Error::Compile(CompileError::ExceptionEscapes(place)));
+        }
         let info = store.engine().type_info(&ty);
         let code = store.engine().trampolines(&info)?.host;
         let host = Arc::new(HostFunc {

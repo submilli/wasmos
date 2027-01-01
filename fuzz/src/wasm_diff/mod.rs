@@ -1,12 +1,17 @@
 //! The Wasm engine against upstream Wasmtime (`docs/wasm-engine.md` §9.2).
 //!
 //! Bytes become a module of what the engine has ([`generate`]: WebAssembly 1.0, the small
-//! proposals, `memory64`, tail calls, the atomic instructions, and fixed-width 128-bit SIMD),
-//! which is compiled,
-//! instantiated and called in `wasmos-wasm-engine` ([`ours`]) and in Wasmtime as it is
-//! published ([`upstream`]). The two have to agree on everything an embedder can see:
-//! whether the module compiles and instantiates, what each call returns bit for bit or which
-//! trap it ends in, and afterwards the memory, the tables and the globals.
+//! proposals, `memory64`, tail calls, the atomic instructions, fixed-width 128-bit SIMD, and
+//! exception handling), which is compiled, instantiated and called in `wasmos-wasm-engine`
+//! ([`ours`]) and in Wasmtime as it is published ([`upstream`]). The two have to agree on
+//! everything an embedder can see: whether the module compiles and instantiates, what each
+//! call returns bit for bit, which trap it ends in or which exception it throws with which
+//! values, and afterwards the memory, the tables and the globals.
+//!
+//! Of exception handling the engine has a part: a reference to an exception stays in the
+//! function that caught it (`docs/wasm-engine.md` §2.3). A module that lets one out is
+//! refused by this engine, by an error that says so, and taken by upstream. That is no
+//! difference, and such inputs are counted ([`Compared::restricted`]).
 //!
 //! Where the two may differ without either being wrong is how deep a stack is. A call that
 //! exhausts the stack in either ends the comparison of that module, because what the module
@@ -47,28 +52,47 @@ pub(crate) enum Trap {
     StackExhausted,
     UnalignedAtomic,
     ExpectedSharedMemory,
+    NullException,
 }
+
+/// How many traps there are.
+const TRAPS: usize = 12;
 
 /// How a call ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Returned(Vec<Value>),
     Trapped(Trap),
+    /// Nothing caught an exception: which of the module's tags it has, by the tag's index
+    /// in the module, and its values.
+    Threw(usize, Vec<Value>),
 }
 
 /// How instantiation ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Instantiated {
     Yes,
     /// An active segment or the start function trapped.
     StartTrapped(Trap),
+    /// The start function threw, with these values. There is no instance to ask which of
+    /// its tags it was.
+    StartThrew(Vec<Value>),
+}
+
+/// Why an engine did not take a module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// A reference to an exception leaves its function in it, which this engine does not
+    /// have. Told by the kind of the error, not by its text.
+    Restriction,
+    Other(String),
 }
 
 /// Everything one engine did with a plan.
 #[derive(Debug, Default)]
 pub(crate) struct Trace {
     /// Why the module was refused, if it was.
-    pub(crate) refused: Option<String>,
+    pub(crate) refused: Option<Refused>,
     pub(crate) instantiated: Option<Instantiated>,
     pub(crate) calls: Vec<Outcome>,
     /// The bytes of the memory after the calls, if there is one.
@@ -104,9 +128,14 @@ pub struct Compared {
     /// How many of those ended in a trap.
     pub traps: usize,
     /// The same by trap, in the order of the specification's list (`Trap`).
-    pub by_trap: [usize; 11],
+    pub by_trap: [usize; TRAPS],
+    /// How many ended in an exception that nothing caught.
+    pub exceptions: usize,
     /// The comparison ended at a call that exhausted the stack.
     pub stack_exhausted: bool,
+    /// This engine refused the module because a reference to an exception leaves its
+    /// function in it, and upstream took it. Nothing of it was run.
+    pub restricted: bool,
 }
 
 fn differ<T: std::fmt::Debug>(what: &str, ours: &T, upstream: &T) -> String {
@@ -129,16 +158,24 @@ fn same_outcome(ours: &Outcome, upstream: &Outcome) -> bool {
 
 fn compare(ours: &Trace, upstream: &Trace) -> Result<Compared, String> {
     let mut compared = Compared { module: true, ..Compared::default() };
-    // The module is of what both engines have by construction: both have to take it.
+    // The one refusal that is no difference: upstream has the whole of exception handling.
+    if ours.refused == Some(Refused::Restriction) && upstream.refused.is_none() {
+        compared.restricted = true;
+        return Ok(compared);
+    }
+    // Otherwise the module is of what both engines have by construction: both have to
+    // take it.
     if ours.refused.is_some() || upstream.refused.is_some() {
         return Err(differ("compiling", &ours.refused, &upstream.refused));
     }
-    let exhausted = |how: Option<Instantiated>| how == Some(Instantiated::StartTrapped(Trap::StackExhausted));
-    if exhausted(ours.instantiated) || exhausted(upstream.instantiated) {
+    let exhausted = |how: &Option<Instantiated>| {
+        *how == Some(Instantiated::StartTrapped(Trap::StackExhausted))
+    };
+    if exhausted(&ours.instantiated) || exhausted(&upstream.instantiated) {
         compared.stack_exhausted = true;
         return Ok(compared);
     }
-    match (ours.instantiated, upstream.instantiated) {
+    match (&ours.instantiated, &upstream.instantiated) {
         (Some(Instantiated::Yes), Some(Instantiated::Yes)) => compared.instantiated = true,
         (Some(a), Some(b)) if a == b => return Ok(compared),
         (a, b) => return Err(differ("instantiating", &a, &b)),
@@ -156,11 +193,15 @@ fn compare(ours: &Trace, upstream: &Trace) -> Result<Compared, String> {
             return Err(differ(&format!("call {index}"), a, b));
         }
         compared.calls = compared.calls.saturating_add(1);
-        if let Outcome::Trapped(trap) = a {
-            compared.traps = compared.traps.saturating_add(1);
-            if let Some(count) = compared.by_trap.get_mut(*trap as usize) {
-                *count = count.saturating_add(1);
+        match a {
+            Outcome::Trapped(trap) => {
+                compared.traps = compared.traps.saturating_add(1);
+                if let Some(count) = compared.by_trap.get_mut(*trap as usize) {
+                    *count = count.saturating_add(1);
+                }
             }
+            Outcome::Threw(..) => compared.exceptions = compared.exceptions.saturating_add(1),
+            Outcome::Returned(_) => {}
         }
     }
     if ours.globals != upstream.globals {
@@ -184,7 +225,13 @@ fn compare(ours: &Trace, upstream: &Trace) -> Result<Compared, String> {
 pub fn compare_wasm_engines(data: &[u8]) -> Result<Compared, String> {
     let Some(plan) = plan(data) else { return Ok(Compared::default()) };
     let ours = ours::run(&plan).map_err(|why| format!("this engine: {why}"))?;
-    let upstream = upstream::run(&plan).map_err(|why| format!("upstream: {why}"))?;
+    // What this engine refuses for its restriction, upstream has only to take: there is
+    // nothing here to compare a run of it with.
+    let upstream = match ours.refused {
+        Some(Refused::Restriction) => Ok(upstream::compile(&plan)),
+        _ => upstream::run(&plan),
+    };
+    let upstream = upstream.map_err(|why| format!("upstream: {why}"))?;
     compare(&ours, &upstream).map_err(|why| format!("{why}\nmodule: {}", hex(&plan.wasm)))
 }
 
@@ -199,5 +246,7 @@ pub fn fuzz_wasm_diff(data: &[u8]) {
     }
 }
 
+#[cfg(test)]
+mod exception_tests;
 #[cfg(test)]
 mod tests;

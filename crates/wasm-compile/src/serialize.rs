@@ -6,7 +6,9 @@
 //! The bytes are still read as untrusted in form: a length is checked against what is
 //! left before anything is allocated for it, and what cannot be read is an error.
 
-use crate::artifact::{Artifact, Code, Libcall, LibcallSite, Location, Redirect, TrapSite};
+use crate::artifact::{
+    Artifact, Code, Handler, Libcall, LibcallSite, Location, Redirect, TrapSite,
+};
 use crate::error::CompileError;
 use crate::layout::InstanceLayout;
 use crate::module::{
@@ -93,7 +95,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-const VAL_TYPES: [ValType; 7] = [
+const VAL_TYPES: [ValType; 8] = [
     ValType::I32,
     ValType::I64,
     ValType::F32,
@@ -101,7 +103,9 @@ const VAL_TYPES: [ValType; 7] = [
     ValType::V128,
     ValType::FuncRef,
     ValType::ExternRef,
+    ValType::ExnRef,
 ];
+const REF_TYPES: [RefType; 3] = [RefType::FuncRef, RefType::ExternRef, RefType::ExnRef];
 const LIBCALLS: [Libcall; 8] = [
     Libcall::CeilF32,
     Libcall::CeilF64,
@@ -124,11 +128,11 @@ fn untag<T: Copy>(table: &[T], tag: u8) -> Result<T, CompileError> {
 }
 
 fn ref_type(ty: RefType) -> u8 {
-    u8::from(ty == RefType::ExternRef)
+    tag(&REF_TYPES, &ty)
 }
 
 fn read_ref_type(r: &mut Reader<'_>) -> Result<RefType, CompileError> {
-    Ok(if r.u8()? == 0 { RefType::FuncRef } else { RefType::ExternRef })
+    untag(&REF_TYPES, r.u8()?)
 }
 
 fn limits(w: &mut Writer, limits: &Limits, addr: AddrType) {
@@ -202,7 +206,7 @@ fn read_expr(r: &mut Reader<'_>) -> Result<ConstExpr, CompileError> {
             3 => ConstOp::F64Const(low),
             4 => ConstOp::V128Const(u128::from(low) | (u128::from(high) << 64)),
             5 => ConstOp::GlobalGet(low32?),
-            6 => ConstOp::RefNull(if low == 0 { RefType::FuncRef } else { RefType::ExternRef }),
+            6 => ConstOp::RefNull(untag(&REF_TYPES, u8::try_from(low).map_err(|_| BROKEN)?)?),
             7 => ConstOp::RefFunc(low32?),
             8 => ConstOp::I32Add,
             9 => ConstOp::I32Sub,
@@ -216,8 +220,8 @@ fn read_expr(r: &mut Reader<'_>) -> Result<ConstExpr, CompileError> {
     Ok(ConstExpr { ops })
 }
 
-const KINDS: [ExternKind; 4] =
-    [ExternKind::Func, ExternKind::Table, ExternKind::Memory, ExternKind::Global];
+const KINDS: [ExternKind; 5] =
+    [ExternKind::Func, ExternKind::Table, ExternKind::Memory, ExternKind::Global, ExternKind::Tag];
 
 fn desc(w: &mut Writer, desc: &ModuleDesc) {
     w.list(&desc.types, |w, ty| {
@@ -243,6 +247,10 @@ fn desc(w: &mut Writer, desc: &ModuleDesc) {
             ImportKind::Global(ty) => {
                 w.u8(3);
                 global(w, ty);
+            }
+            ImportKind::Tag(ty) => {
+                w.u8(4);
+                w.u32(*ty);
             }
         }
     });
@@ -293,6 +301,8 @@ fn desc(w: &mut Writer, desc: &ModuleDesc) {
     let counts =
         [desc.imported_funcs, desc.imported_tables, desc.imported_memories, desc.imported_globals];
     counts.into_iter().for_each(|count| w.u32(count));
+    w.u32s(&desc.tags);
+    w.u32(desc.imported_tags);
     w.u32s(&desc.extensions.thread_globals);
     w.option(desc.extensions.poll.map(u64::from));
     w.u32s(&desc.extensions.unpolled);
@@ -314,6 +324,7 @@ fn read_desc(r: &mut Reader<'_>) -> Result<ModuleDesc, CompileError> {
             1 => ImportKind::Table(read_table(r)?),
             2 => ImportKind::Memory(read_memory(r)?),
             3 => ImportKind::Global(read_global(r)?),
+            4 => ImportKind::Tag(r.u32()?),
             _ => return Err(BROKEN),
         };
         Ok(Import { module, name, kind })
@@ -350,6 +361,7 @@ fn read_desc(r: &mut Reader<'_>) -> Result<ModuleDesc, CompileError> {
     })?;
     let (imported_funcs, imported_tables) = (r.u32()?, r.u32()?);
     let (imported_memories, imported_globals) = (r.u32()?, r.u32()?);
+    let (tags, imported_tags) = (r.u32s()?, r.u32()?);
     let extensions =
         Extensions { thread_globals: r.u32s()?, poll: index(r.option()?)?, unpolled: r.u32s()? };
     Ok(ModuleDesc {
@@ -368,6 +380,8 @@ fn read_desc(r: &mut Reader<'_>) -> Result<ModuleDesc, CompileError> {
         imported_tables,
         imported_memories,
         imported_globals,
+        tags,
+        imported_tags,
         extensions,
     })
 }
@@ -396,6 +410,11 @@ impl Artifact {
             w.u32(location.end);
             w.u32(location.loc);
         });
+        w.list(&self.code.handlers, |w, site| {
+            w.u32(site.ret);
+            w.u32(site.frame);
+            w.u32(site.handler);
+        });
         w.0
     }
 
@@ -418,11 +437,14 @@ impl Artifact {
         let redirects = r.list(|r| Ok(Redirect { from: r.u32()?, to: r.u32()? }))?;
         let locations =
             r.list(|r| Ok(Location { start: r.u32()?, end: r.u32()?, loc: r.u32()? }))?;
+        let handlers =
+            r.list(|r| Ok(Handler { ret: r.u32()?, frame: r.u32()?, handler: r.u32()? }))?;
         if !r.0.is_empty() || usize::try_from(desc.defined_funcs()).ok() != Some(funcs.len()) {
             return Err(BROKEN);
         }
         let layout = InstanceLayout::new(&desc)?;
-        let code = Code { text: Vec::new(), traps, libcalls, align, redirects, locations };
+        let text = Vec::new();
+        let code = Code { text, traps, libcalls, align, redirects, locations, handlers };
         Ok(Self { desc, layout, code, funcs })
     }
 }

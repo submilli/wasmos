@@ -1,15 +1,16 @@
 //! Running one script of the suite: every directive of it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use wasmos_wasm_engine::{
-    Engine, Error, Extern, ExternType, Global, Instance, Module, Store, Thread, Val,
+    CompileError, Engine, Error, Extern, ExternType, Global, Instance, Module, Store, Thread, Val,
 };
-use wast::parser::{self, ParseBuffer};
-use wast::token::{Id, Span};
+use wast::parser;
+use wast::token::Id;
 use wast::{QuoteWat, Wast, WastDirective, WastExecute, WastInvoke};
 
 use crate::expect::{arg, expect_trap, expect_values};
+use crate::read::{buffer, line};
 use crate::{probe, spectest};
 
 /// What a script did.
@@ -24,13 +25,25 @@ pub struct Outcome {
     /// Directives that did not run because their module is outside the engine's profile.
     /// The engine was given each such module and refused it.
     pub outside: usize,
+    /// The same for modules the engine refuses because a reference to an exception leaves
+    /// its function in them. The manifest names each of these directives.
+    pub restricted: usize,
+}
+
+/// Why a module is not there, and the directives about it do not run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// It needs a feature outside the engine's profile.
+    Profile,
+    /// A reference to an exception leaves its function in it (`docs/wasm-engine.md` §2.3).
+    Restriction,
 }
 
 /// How a directive that did not fail ended.
 enum Done {
     Passed,
-    /// It is about a module outside the profile.
-    Outside,
+    /// It is about a module that is not there.
+    Outside(Why),
 }
 
 /// Says whether a module needs a feature outside the engine's profile, one the manifest
@@ -55,21 +68,21 @@ struct Script<'e> {
     /// expects: instances by identifier, with `None` for the most recent, and the names
     /// instances are registered under. A module that is refused takes with it every
     /// instance it could have changed ([`Script::taint`]).
-    outside_instances: HashSet<Option<String>>,
-    outside_registered: HashSet<String>,
-    /// Definitions outside the profile, each with whether an instance of it would have
+    outside_instances: HashMap<Option<String>, Why>,
+    outside_registered: HashMap<String, Why>,
+    /// Definitions that were refused, each with whether an instance of it would have
     /// touched others.
-    outside_definitions: HashMap<Option<String>, bool>,
+    outside_definitions: HashMap<Option<String>, (bool, Why)>,
     /// The table and the memory of `spectest` may lack what a refused module would have
     /// written.
-    spectest_tainted: bool,
+    spectest_tainted: Option<Why>,
 }
 
 /// What a module of a script is to the engine.
 enum Defined {
     Module(Module),
-    /// Outside the profile, and refused. `touches` is [`probe::touches_others`].
-    Outside { touches: bool },
+    /// Refused, as it has to be. `touches` is [`probe::touches_others`].
+    Outside { touches: bool, why: Why },
 }
 
 fn named(id: Option<Id<'_>>) -> Option<String> {
@@ -82,10 +95,10 @@ impl<'e> Script<'e> {
         Ok(Self {
             engine,
             is_outside,
-            outside_instances: HashSet::new(),
-            outside_registered: HashSet::new(),
+            outside_instances: HashMap::new(),
+            outside_registered: HashMap::new(),
             outside_definitions: HashMap::new(),
-            spectest_tainted: false,
+            spectest_tainted: None,
             thread: Thread::new(&store)?,
             spectest: spectest::exports(&store)?,
             store,
@@ -164,57 +177,70 @@ impl<'e> Script<'e> {
         }
     }
 
-    /// Whether a module is outside the profile, and if so whether an instance of it would
-    /// have touched others. If it is, the engine has refused it.
-    fn outside(&self, wasm: &[u8]) -> Result<Option<bool>, String> {
-        if !(self.is_outside)(wasm)? {
-            return Ok(None);
-        }
-        self.refuses(wasm)?;
-        Ok(Some(probe::touches_others(wasm)))
+    /// Whether a module is one the engine has to refuse, and if so whether an instance of
+    /// it would have touched others, and why. If it is, the engine has refused it: a
+    /// module outside the profile in any way, and one that lets a reference to an
+    /// exception leave its function by saying exactly that.
+    fn outside(&self, wasm: &[u8]) -> Result<Option<(bool, Why)>, String> {
+        let why = if (self.is_outside)(wasm)? {
+            self.refuses(wasm)?;
+            Why::Profile
+        } else {
+            match Module::new(self.engine, wasm) {
+                Err(Error::Compile(CompileError::ExceptionEscapes(_))) => Why::Restriction,
+                _ => return Ok(None),
+            }
+        };
+        Ok(Some((probe::touches_others(wasm), why)))
     }
 
     /// A module that did not run could have written to a table or a memory of any instance
     /// there is, or called into it. From here on none of them is what the script expects,
     /// and the directives about them do not run.
-    fn taint(&mut self) {
-        self.outside_instances.extend(self.instances.keys().cloned().map(Some));
+    fn taint(&mut self, why: Why) {
+        let instances = self.instances.keys().cloned().map(Some);
+        self.outside_instances.extend(instances.map(|name| (name, why)));
         if self.instance.is_some() {
-            self.outside_instances.insert(None);
+            self.outside_instances.insert(None, why);
         }
-        self.outside_registered.extend(self.registered.keys().cloned());
-        self.spectest_tainted = true;
+        self.outside_registered.extend(self.registered.keys().cloned().map(|name| (name, why)));
+        self.spectest_tainted = Some(why);
     }
 
-    /// Whether a module imports from an instance that is outside the profile.
-    fn imports_outside(&self, module: &Module) -> bool {
-        module.imports().iter().any(|import| {
+    /// Whether a module imports from an instance that is not there, and why it is not.
+    fn imports_outside(&self, module: &Module) -> Option<Why> {
+        module.imports().iter().find_map(|import| {
             let shared = matches!(import.ty, ExternType::Table(_) | ExternType::Memory(_));
-            self.outside_registered.contains(&import.module)
-                || (self.spectest_tainted && import.module == "spectest" && shared)
+            let tainted = self.spectest_tainted.filter(|_| import.module == "spectest" && shared);
+            self.outside_registered.get(&import.module).copied().or(tainted)
         })
     }
 
-    /// Whether what an execution is about is outside the profile.
-    fn exec_outside(&mut self, exec: &mut WastExecute<'_>) -> Result<bool, String> {
+    /// Whether what an execution is about is not there, and why.
+    fn exec_outside(&mut self, exec: &mut WastExecute<'_>) -> Result<Option<Why>, String> {
         match exec {
-            WastExecute::Invoke(invoke) => Ok(self.outside_instances.contains(&named(invoke.module))),
-            WastExecute::Get { module, .. } => Ok(self.outside_instances.contains(&named(*module))),
+            WastExecute::Invoke(invoke) => Ok(self.gone(invoke.module)),
+            WastExecute::Get { module, .. } => Ok(self.gone(*module)),
             WastExecute::Wat(wat) => {
                 let wasm = wat.encode().map_err(|err| err.to_string())?;
-                let touches = match self.outside(&wasm)? {
-                    Some(touches) => Some(touches),
+                let found = match self.outside(&wasm)? {
+                    Some(found) => Some(found),
                     None => {
                         let module = Module::new(self.engine, &wasm).ok();
-                        module.filter(|module| self.imports_outside(module)).map(|_| true)
+                        module.and_then(|module| self.imports_outside(&module)).map(|why| (true, why))
                     }
                 };
-                if touches == Some(true) {
-                    self.taint();
+                if let Some((true, why)) = found {
+                    self.taint(why);
                 }
-                Ok(touches.is_some())
+                Ok(found.map(|(_, why)| why))
             }
         }
+    }
+
+    /// Why the instance a directive names is not there, if it is not.
+    fn gone(&self, id: Option<Id<'_>>) -> Option<Why> {
+        self.outside_instances.get(&named(id)).copied()
     }
 
     /// Records a definition, or that it is outside the profile.
@@ -222,9 +248,9 @@ impl<'e> Script<'e> {
         let name = module.name().map(|id| id.name().to_string());
         let wasm = module.encode().map_err(|err| err.to_string())?;
         let keys = [None, name.clone()];
-        if let Some(touches) = self.outside(&wasm)? {
-            self.outside_definitions.extend(keys.map(|key| (key, touches)));
-            return Ok(Defined::Outside { touches });
+        if let Some((touches, why)) = self.outside(&wasm)? {
+            self.outside_definitions.extend(keys.map(|key| (key, (touches, why))));
+            return Ok(Defined::Outside { touches, why });
         }
         let module = Module::new(self.engine, &wasm).map_err(|err| err.to_string())?;
         for key in &keys {
@@ -241,18 +267,21 @@ impl<'e> Script<'e> {
     /// or an instance it imports from, is outside the profile.
     fn instantiated(&mut self, name: Option<String>, defined: &Defined) -> Result<Done, String> {
         let keys = [None, name.clone()];
-        let module = match defined {
-            Defined::Module(module) if !self.imports_outside(module) => module,
-            Defined::Outside { touches: false } => {
-                self.outside_instances.extend(keys);
-                return Ok(Done::Outside);
-            }
-            Defined::Module(_) | Defined::Outside { touches: true } => {
-                self.taint();
-                self.outside_instances.extend(keys);
-                return Ok(Done::Outside);
+        let (module, imported) = match defined {
+            Defined::Module(module) => (module, self.imports_outside(module)),
+            Defined::Outside { touches, why } => {
+                if *touches {
+                    self.taint(*why);
+                }
+                self.outside_instances.extend(keys.map(|key| (key, *why)));
+                return Ok(Done::Outside(*why));
             }
         };
+        if let Some(why) = imported {
+            self.taint(why);
+            self.outside_instances.extend(keys.map(|key| (key, why)));
+            return Ok(Done::Outside(why));
+        }
         let instance = self.instantiate(module).map_err(|err| err.to_string())?;
         for key in &keys {
             self.outside_instances.remove(key);
@@ -274,11 +303,11 @@ impl<'e> Script<'e> {
             }
             WastDirective::ModuleDefinition(module) => Ok(match self.define(module)? {
                 Defined::Module(_) => Done::Passed,
-                Defined::Outside { .. } => Done::Outside,
+                Defined::Outside { why, .. } => Done::Outside(why),
             }),
             WastDirective::ModuleInstance { instance, module, .. } => {
                 let defined = match self.outside_definitions.get(&named(*module)) {
-                    Some(touches) => Defined::Outside { touches: *touches },
+                    Some((touches, why)) => Defined::Outside { touches: *touches, why: *why },
                     None => {
                         let found = match module {
                             Some(id) => self.definitions.get(id.name()).cloned(),
@@ -299,9 +328,9 @@ impl<'e> Script<'e> {
                 Ok(_) => Err("the parser of the script accepted the annotation".to_string()),
             },
             WastDirective::Register { name, module, .. } => {
-                if self.outside_instances.contains(&named(*module)) {
-                    self.outside_registered.insert((*name).to_string());
-                    return Ok(Done::Outside);
+                if let Some(why) = self.gone(*module) {
+                    self.outside_registered.insert((*name).to_string(), why);
+                    return Ok(Done::Outside(why));
                 }
                 let instance = self.instance_named(*module)?;
                 self.outside_registered.remove(*name);
@@ -309,39 +338,48 @@ impl<'e> Script<'e> {
                 Ok(Done::Passed)
             }
             WastDirective::Invoke(invoke) => {
-                if self.outside_instances.contains(&named(invoke.module)) {
-                    return Ok(Done::Outside);
+                if let Some(why) = self.gone(invoke.module) {
+                    return Ok(Done::Outside(why));
                 }
                 passed(self.invoke(invoke)?.map(|_| ()).map_err(|err| err.to_string()))
             }
             WastDirective::AssertTrap { exec, message, .. } => {
-                if self.exec_outside(exec)? {
-                    return Ok(Done::Outside);
+                if let Some(why) = self.exec_outside(exec)? {
+                    return Ok(Done::Outside(why));
                 }
                 passed(expect_trap(self.execute(exec)?, message))
             }
             WastDirective::AssertReturn { exec, results, .. } => {
-                if self.exec_outside(exec)? {
-                    return Ok(Done::Outside);
+                if let Some(why) = self.exec_outside(exec)? {
+                    return Ok(Done::Outside(why));
                 }
                 let values = self.execute(exec)?.map_err(|err| err.to_string())?;
                 passed(expect_values(&values, results))
             }
+            WastDirective::AssertException { exec, .. } => {
+                if let Some(why) = self.exec_outside(exec)? {
+                    return Ok(Done::Outside(why));
+                }
+                match self.execute(exec)? {
+                    Err(Error::Exception(_)) => Ok(Done::Passed),
+                    other => Err(format!("expected an exception, got {other:?}")),
+                }
+            }
             WastDirective::AssertExhaustion { call, message, .. } => {
-                if self.outside_instances.contains(&named(call.module)) {
-                    return Ok(Done::Outside);
+                if let Some(why) = self.gone(call.module) {
+                    return Ok(Done::Outside(why));
                 }
                 passed(expect_trap(self.invoke(call)?, message))
             }
             WastDirective::AssertUnlinkable { module, .. } => {
                 // A module that does not link changes nothing, so nothing is tainted.
                 let wasm = module.encode().map_err(|err| err.to_string())?;
-                if self.outside(&wasm)?.is_some() {
-                    return Ok(Done::Outside);
+                if let Some((_, why)) = self.outside(&wasm)? {
+                    return Ok(Done::Outside(why));
                 }
                 let module = Module::new(self.engine, &wasm).map_err(|err| err.to_string())?;
-                if self.imports_outside(&module) {
-                    return Ok(Done::Outside);
+                if let Some(why) = self.imports_outside(&module) {
+                    return Ok(Done::Outside(why));
                 }
                 match self.instantiate(&module) {
                     Err(Error::Link(_)) => Ok(Done::Passed),
@@ -353,24 +391,24 @@ impl<'e> Script<'e> {
     }
 }
 
-/// The text of a script, for the parser. Scripts test names with characters that read
-/// right to left, which the parser would otherwise warn about as an error.
-fn buffer(text: &str) -> Result<ParseBuffer<'_>, wast::Error> {
-    let mut lexer = wast::lexer::Lexer::new(text);
-    lexer.allow_confusing_unicode(true);
-    ParseBuffer::new_with_lexer(lexer)
+/// What the manifest says of the directive at a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// Nothing: it runs.
+    Runs,
+    /// It does not run.
+    Skip,
+    /// It does not run because a reference to an exception leaves its function, in the
+    /// module it is or the module it is about.
+    Restricted,
 }
 
-fn line(text: &str, span: Span) -> usize {
-    span.linecol_in(text).0 + 1
-}
-
-/// Runs a script. `skip` says which directives the manifest leaves out, by line, and
+/// Runs a script. `said` is what the manifest says of a directive, by line, and
 /// `is_outside` which modules are outside the engine's profile.
 pub fn run(
     engine: &Engine,
     text: &str,
-    skip: &dyn Fn(usize) -> bool,
+    said: &dyn Fn(usize) -> Said,
     is_outside: IsOutside<'_>,
 ) -> Outcome {
     let mut outcome = Outcome::default();
@@ -398,40 +436,24 @@ pub fn run(
     };
     for mut directive in wast.directives {
         let at = line(text, directive.span());
-        if skip(at) {
+        let said = said(at);
+        if said == Said::Skip {
             outcome.skipped += 1;
             continue;
         }
-        match script.directive(&mut directive) {
-            Ok(Done::Passed) => outcome.passed += 1,
-            Ok(Done::Outside) => outcome.outside += 1,
-            Err(why) => outcome.failed.push((at, why)),
+        // The manifest's list of what the restriction keeps out is exact, both ways.
+        let unsaid = "the restriction on references to exceptions keeps this from running, \
+                      and the manifest does not say so";
+        let wrong = "the manifest says the restriction on references to exceptions keeps \
+                     this from running, and it does not";
+        match (script.directive(&mut directive), said == Said::Restricted) {
+            (Ok(Done::Passed), false) => outcome.passed += 1,
+            (Ok(Done::Outside(Why::Profile)), false) => outcome.outside += 1,
+            (Ok(Done::Outside(Why::Restriction)), true) => outcome.restricted += 1,
+            (Ok(Done::Outside(Why::Restriction)), false) => outcome.failed.push((at, unsaid.into())),
+            (Ok(_), true) => outcome.failed.push((at, wrong.into())),
+            (Err(why), _) => outcome.failed.push((at, why)),
         }
     }
     outcome
-}
-
-/// The modules of a script that are meant to be valid, as binaries, each with its line.
-/// A module only the parser can refuse is left out.
-pub fn modules(text: &str) -> Result<Vec<(usize, Vec<u8>)>, String> {
-    let buffer = buffer(text).map_err(|err| err.to_string())?;
-    let wast = parser::parse::<Wast<'_>>(&buffer).map_err(|err| {
-        let mut err = err;
-        err.set_text(text);
-        err.to_string()
-    })?;
-    let mut modules = Vec::new();
-    for mut directive in wast.directives {
-        let at = line(text, directive.span());
-        let wasm = match &mut directive {
-            WastDirective::Module(module) | WastDirective::ModuleDefinition(module) => {
-                module.encode().ok()
-            }
-            WastDirective::AssertUnlinkable { module, .. } => module.encode().ok(),
-            WastDirective::AssertTrap { exec: WastExecute::Wat(wat), .. } => wat.encode().ok(),
-            _ => None,
-        };
-        modules.extend(wasm.map(|wasm| (at, wasm)));
-    }
-    Ok(modules)
 }

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use wasmos_wasm_compile::{Location, Redirect, TrapCode, TrapSite};
+use wasmos_wasm_compile::{Handler, Location, Redirect, TrapCode, TrapSite};
 
 /// What is known of a range of published code.
 #[derive(Default)]
@@ -23,6 +23,8 @@ pub(crate) struct CodeInfo {
     pub(crate) funcs: Vec<u32>,
     /// The source locations that were recorded, sorted by offset.
     pub(crate) locations: Vec<Location>,
+    /// The calls that have a handler, sorted by the offset they return to.
+    pub(crate) handlers: Vec<Handler>,
 }
 
 struct CodeRegion {
@@ -77,6 +79,17 @@ pub(crate) fn site_at(pc: usize) -> Option<Site> {
     }
     let site = info.traps.binary_search_by_key(&offset, |site| site.offset).ok()?;
     info.traps.get(site).map(|site| Site::Trap(site.code))
+}
+
+/// If the call that returns to `ret` has a handler: its address, and how far below its
+/// function's frame pointer the stack pointer is while it runs. Not for the fault handler:
+/// it is asked when an exception leaves a frame.
+pub(crate) fn handler_at(ret: usize) -> Option<(usize, usize)> {
+    let (info, start, offset) = region_of(ret)?;
+    let at = info.handlers.binary_search_by_key(&offset, |site| site.ret).ok()?;
+    let site = info.handlers.get(at)?;
+    let handler = start.checked_add(usize::try_from(site.handler).ok()?)?;
+    Some((handler, usize::try_from(site.frame).ok()?))
 }
 
 /// Where an address of code is in its module.

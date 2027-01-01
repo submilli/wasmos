@@ -7,6 +7,11 @@
 //! no export of a mutable global, and `wasm-smith` knows no such rule, which is why it is
 //! not asked to export everything.)
 //!
+//! With exceptions on, `wasm-smith` puts a reference to an exception wherever a reference
+//! can be, and this engine has one only in a local and in a block's type
+//! (`docs/wasm-engine.md` §2.3). Such a module is made like any other: the engine has to
+//! refuse it by saying so, and upstream to take it (`compare_wasm_engines`).
+//!
 //! With threads on, `wasm-smith` puts atomic instructions on any memory, and declares a
 //! quarter of the memories `shared`. The engine has no shared memory yet, so that word is
 //! taken out of the module ([`SHARED`]): the atomic instructions are compared on a memory
@@ -34,6 +39,8 @@ pub(crate) enum Host {
     Fail,
     /// `host.k`, an immutable `i64` global.
     K,
+    /// `host.t`, a tag of one `i64`.
+    T,
 }
 
 /// One call: the export, and its arguments.
@@ -56,6 +63,8 @@ pub(crate) struct Plan {
     pub(crate) tables: Vec<String>,
     /// The exports of all its globals (mutable and immutable).
     pub(crate) globals: Vec<String>,
+    /// The exports of all its tags, imported ones first.
+    pub(crate) tags: Vec<String>,
 }
 
 /// The module whose imports are what a generated module may import.
@@ -65,12 +74,15 @@ fn available_imports() -> Vec<u8> {
     types.ty().function([I32, I32], [I32]);
     types.ty().function([I64, F64], [F64]);
     types.ty().function([I32], []);
+    types.ty().function([I64], []);
     let mut imports = ImportSection::new();
     imports.import("host", "add", EntityType::Function(0));
     imports.import("host", "mix", EntityType::Function(1));
     imports.import("host", "fail", EntityType::Function(2));
     let k = wasm_encoder::GlobalType { val_type: I64, mutable: false, shared: false };
     imports.import("host", "k", EntityType::Global(k));
+    let t = wasm_encoder::TagType { kind: wasm_encoder::TagKind::Exception, func_type_idx: 3 };
+    imports.import("host", "t", EntityType::Tag(t));
     let mut module = wasm_encoder::Module::new();
     module.section(&types).section(&imports);
     module.finish()
@@ -80,15 +92,15 @@ fn available_imports() -> Vec<u8> {
 const SHARED: u8 = 0x02;
 
 /// WebAssembly 1.0 and the proposals the engine has (the small proposals, `memory64`, tail
-/// calls, the atomic instructions of threads, and fixed-width 128-bit SIMD), small enough
-/// to run thousands of.
+/// calls, the atomic instructions of threads, fixed-width 128-bit SIMD, and exception
+/// handling), small enough to run thousands of.
 fn config() -> wasm_smith::Config {
     wasm_smith::Config {
         available_imports: Some(available_imports()),
         bulk_memory_enabled: true,
         compact_imports_enabled: false,
         custom_page_sizes_enabled: false,
-        exceptions_enabled: false,
+        exceptions_enabled: true,
         extended_const_enabled: true,
         gc_enabled: false,
         memory64_enabled: true,
@@ -118,7 +130,7 @@ fn config() -> wasm_smith::Config {
         max_globals: 12,
         max_memories: 1,
         max_tables: 4,
-        max_tags: 0,
+        max_tags: 4,
         max_memory32_bytes: 4 * 65536,
         // A memory indexed by `i64` has a bound of its own, and no more room than the other.
         max_memory64_bytes: 4 * 65536,
@@ -143,6 +155,8 @@ struct Shape {
     memories: u32,
     /// Total globals, imported ones first.
     globals: u32,
+    /// Total tags, imported ones first.
+    tags: u32,
     /// Where in the module the limits of each memory declared `shared` start.
     shared: Vec<usize>,
 }
@@ -164,12 +178,14 @@ fn shape(wasm: &[u8]) -> Option<Shape> {
                         ("mix", TypeRef::Func(ty)) => (Host::Mix, Some(ty)),
                         ("fail", TypeRef::Func(ty)) => (Host::Fail, Some(ty)),
                         ("k", TypeRef::Global(_)) => (Host::K, None),
+                        ("t", TypeRef::Tag(_)) => (Host::T, None),
                         _ => return None,
                     };
                     shape.imports.push(host.0);
-                    match host.1 {
-                        Some(ty) => shape.funcs.push(ty),
-                        None => shape.globals = shape.globals.checked_add(1)?,
+                    match host {
+                        (_, Some(ty)) => shape.funcs.push(ty),
+                        (Host::T, None) => shape.tags = shape.tags.checked_add(1)?,
+                        (_, None) => shape.globals = shape.globals.checked_add(1)?,
                     }
                 }
             }
@@ -192,6 +208,9 @@ fn shape(wasm: &[u8]) -> Option<Shape> {
             }
             Payload::GlobalSection(reader) => {
                 shape.globals = shape.globals.checked_add(reader.count())?;
+            }
+            Payload::TagSection(reader) => {
+                shape.tags = shape.tags.checked_add(reader.count())?;
             }
             _ => {}
         }
@@ -236,6 +255,7 @@ fn value(u: &mut Unstructured<'_>, ty: ValType) -> Option<Value> {
         ValType::V128 => Value::V128(u.arbitrary().ok()?),
         ValType::Ref(r) if r.is_func_ref() => Value::FuncRef(false),
         ValType::Ref(r) if r.is_extern_ref() => Value::ExternRef(false),
+        // A reference to an exception: see `plan`.
         ValType::Ref(_) => return None,
     })
 }
@@ -260,8 +280,10 @@ pub(crate) fn plan(data: &[u8]) -> Option<Plan> {
         exports.export(&export, ExportKind::Func, u32::try_from(index).ok()?);
         if calls.len() < MAX_CALLS {
             let params = shape.types.get(usize::try_from(*ty).ok()?)?;
-            let args = params.iter().map(|ty| value(&mut u, *ty)).collect::<Option<Vec<_>>>()?;
-            calls.push(Call { export, args });
+            // A function that takes a reference to an exception is not called: no engine
+            // gives an embedder one to pass, and this engine refuses the module.
+            let args = params.iter().map(|ty| value(&mut u, *ty)).collect::<Option<Vec<_>>>();
+            calls.extend(args.map(|args| Call { export, args }));
         }
     }
     let memory = (shape.memories > 0).then(|| "m".to_string());
@@ -281,9 +303,16 @@ pub(crate) fn plan(data: &[u8]) -> Option<Plan> {
         globals.push(name);
     }
 
+    let mut tags = Vec::new();
+    for index in 0..shape.tags {
+        let name = format!("e{index}");
+        exports.export(&name, ExportKind::Tag, index);
+        tags.push(name);
+    }
+
     let at = export_position(&bare)?;
     let mut wasm = bare.get(..at)?.to_vec();
     exports.append_to(&mut wasm);
     wasm.extend_from_slice(bare.get(at..)?);
-    Some(Plan { wasm, imports: shape.imports, calls, memory, tables, globals })
+    Some(Plan { wasm, imports: shape.imports, calls, memory, tables, globals, tags })
 }

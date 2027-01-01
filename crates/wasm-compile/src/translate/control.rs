@@ -155,9 +155,19 @@ fn else_(cx: &mut Cx<'_, '_>) -> Result<(), CompileError> {
     Ok(())
 }
 
+/// The frame that was just closed may have been a `try_table`: nothing more comes to its
+/// landing, and the code after it is in what was around it.
+fn close_try_table(cx: &mut Cx<'_, '_>) {
+    if let Some(landing) = cx.s.pop_landing() {
+        cx.b.seal_block(landing.block);
+        cx.env.landing = landing.outer;
+    }
+}
+
 /// `end` in code that can be reached.
 fn end(cx: &mut Cx<'_, '_>) -> Result<(), CompileError> {
     let frame = cx.s.pop_frame()?;
+    close_try_table(cx);
     let next = frame.following_code();
     cx.jump_with_top(next, frame.results())?;
     cx.b.switch_to_block(next);
@@ -244,12 +254,13 @@ pub(super) fn unreachable_operator(
             // No blocks exist for it; the frame only counts the nesting.
             cx.s.push_if(ir::Block::reserved_value(), ElseData::Unreachable, 0, 0, *blockty)?;
         }
-        Operator::Loop { .. } | Operator::Block { .. } => {
+        Operator::Loop { .. } | Operator::Block { .. } | Operator::TryTable { .. } => {
             cx.s.push_block(ir::Block::reserved_value(), 0, 0);
         }
         Operator::Else => else_(cx)?,
         Operator::End => {
             let frame = cx.s.pop_frame()?;
+            close_try_table(cx);
             cx.s.values.truncate(frame.end_stack_size());
             let reachable_anyway = match frame {
                 Frame::Loop { header, .. } => {

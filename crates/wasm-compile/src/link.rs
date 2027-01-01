@@ -3,7 +3,7 @@
 
 use cranelift_codegen::binemit::Reloc;
 
-use crate::artifact::{Code, Libcall, LibcallSite, Location, Redirect, TrapSite};
+use crate::artifact::{Code, Handler, Libcall, LibcallSite, Location, Redirect, TrapSite};
 use crate::error::CompileError;
 
 /// What a relocation refers to.
@@ -33,6 +33,7 @@ pub(crate) struct Body {
     pub(crate) traps: Vec<TrapSite>,
     pub(crate) redirects: Vec<Redirect>,
     pub(crate) locations: Vec<Location>,
+    pub(crate) handlers: Vec<Handler>,
 }
 
 const TOO_LARGE: CompileError = CompileError::TooLarge("the module's code");
@@ -118,6 +119,7 @@ pub(crate) fn link(
     let mut libcalls = Vec::new();
     let mut redirects = Vec::new();
     let mut locations = Vec::new();
+    let mut handlers = Vec::new();
     for (body, start) in bodies.iter().zip(&offsets) {
         let len = u32::try_from(body.bytes.len()).map_err(|_| TOO_LARGE)?;
         // An offset a body gives is inside the body, whoever wrote it.
@@ -140,6 +142,10 @@ pub(crate) fn link(
             let (start, end) = (place(location.start, len)?, place(location.end, len)?);
             locations.push(Location { start, end, loc: location.loc });
         }
+        for site in &body.handlers {
+            let (ret, handler) = (place(site.ret, len)?, place(site.handler, len.saturating_sub(1))?);
+            handlers.push(Handler { ret, frame: site.frame, handler });
+        }
         for reloc in &body.relocs {
             let site = start.checked_add(reloc.offset).ok_or(TOO_LARGE)?;
             match reloc.target {
@@ -161,5 +167,7 @@ pub(crate) fn link(
     traps.sort_by_key(|trap| trap.offset);
     redirects.sort_by_key(|redirect| redirect.from);
     locations.sort_by_key(|location| location.start);
-    Ok(Linked { code: Code { text, traps, libcalls, align, redirects, locations }, offsets })
+    handlers.sort_by_key(|site| site.ret);
+    let code = Code { text, traps, libcalls, align, redirects, locations, handlers };
+    Ok(Linked { code, offsets })
 }

@@ -62,8 +62,23 @@ pub mod safepoint {
 /// instance's record has its instance context.
 pub mod host {
     /// The address of the function the trampoline calls, in the host's C convention:
-    /// `fn(host context, thread context, values) -> status`.
+    /// `fn(host context, thread context, values, frame pointer) -> status`. The frame
+    /// pointer is the trampoline's own: where an exception the host function raised goes
+    /// on from (`docs/wasm-engine.md` §7.6).
     pub const SHIM: i32 = 0;
+}
+
+/// An exception: what a reference to one points at (`docs/wasm-engine.md` §7.6). The
+/// thread that threw it keeps it; compiled code writes its values when it throws and reads
+/// them when it catches.
+pub mod exception {
+    /// The identity of the exception's tag: what an instance context has for each of its
+    /// module's tags ([`super::InstanceLayout::tag`]). Two tags are the same tag exactly
+    /// when the words are equal.
+    pub const TAG: i32 = 0;
+    /// The bytes before the first value. The values follow, [`super::VALUE_SLOT`] bytes
+    /// each, in the order of the tag's parameters.
+    pub const HEADER: u32 = 16;
 }
 
 /// A function record: what a function reference points at (`docs/wasm-engine.md` §3.3).
@@ -119,8 +134,25 @@ pub mod builtin {
     /// the deadline passed, and answers one of [`super::safepoint`]: go on, run the poll
     /// action (only when `can_poll` is not zero), or trap.
     pub const SAFEPOINT: u32 = 10;
+    /// `throw`, first half: `fn(instance, thread, tag: u64, frame pointer) -> address`. A
+    /// new exception of the tag with this identity, whose values the caller then writes.
+    /// Zero if there is none, and then the caller executes a trap of code `Host`. The
+    /// frame pointer is the caller's: exceptions of frames below it are freed.
+    pub const EXCEPTION_NEW: u32 = 11;
+    /// A `catch_ref` or `catch_all_ref` caught:
+    /// `fn(instance, thread, exception, frame pointer, roots, count: i32)`. The frame now
+    /// holds the exception, which lives until the frame is gone. `roots` is the address of
+    /// `count` words: every reference to an exception the frame has besides this one, so
+    /// the others it held are freed. A `count` below zero says the frame may have more
+    /// than the caller can list, and nothing of the frame's is freed.
+    pub const EXCEPTION_HOLD: u32 = 12;
+    /// An exception leaves the frame: `fn(instance, thread, exception, frame pointer)`.
+    /// Does not return: the thread continues in the handler of the nearest call that has
+    /// one, or in its entry trampoline. If it does return, the caller executes a trap of
+    /// code `Host`.
+    pub const EXCEPTION_UNWIND: u32 = 13;
     /// How many builtins there are.
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 14;
 }
 
 /// Offsets within one entry of the imported-functions array of an instance context.
@@ -158,6 +190,7 @@ pub mod instance {
 /// | imported globals | 8 bytes | the address of the global's cell; for a thread-scoped one, the offset of its cell in a thread's block |
 /// | defined globals | 16 bytes | the cell itself; for a thread-scoped one, that offset in the first word |
 /// | function records | 32 bytes | one per function of [`ModuleDesc::escaping_funcs`] |
+/// | tags | 8 bytes | the identity of each tag of the module, imported ones first |
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceLayout {
     type_ids: u32,
@@ -167,6 +200,7 @@ pub struct InstanceLayout {
     imported_globals: u32,
     defined_globals: u32,
     func_refs: u32,
+    tags: u32,
     size: u32,
     counts: Counts,
     escaping: Vec<u32>,
@@ -182,6 +216,7 @@ struct Counts {
     memories: u32,
     imported_globals: u32,
     globals: u32,
+    tags: u32,
 }
 
 fn count(len: usize) -> Result<u32, CompileError> {
@@ -206,6 +241,7 @@ impl InstanceLayout {
             memories: count(desc.memories.len())?,
             imported_globals: desc.imported_globals,
             globals: count(desc.globals.len())?,
+            tags: count(desc.tags.len())?,
         };
         let escaping = desc.escaping_funcs();
         let defined_globals = counts
@@ -222,7 +258,9 @@ impl InstanceLayout {
         // A cell is 16 bytes and starts on a multiple of 16.
         let defined = defined.checked_next_multiple_of(16).ok_or(CompileError::TooLarge("instance context"))?;
         let func_refs = array(defined, defined_globals, 16)?;
-        let size = array(func_refs, count(escaping.len())?, func_ref::SIZE)?;
+        let tags = array(func_refs, count(escaping.len())?, func_ref::SIZE)?;
+        let size = array(tags, counts.tags, 8)?;
+        let size = size.checked_next_multiple_of(16).ok_or(CompileError::TooLarge("instance context"))?;
         Ok(Self {
             type_ids,
             imported_funcs,
@@ -231,6 +269,7 @@ impl InstanceLayout {
             imported_globals,
             defined_globals: defined,
             func_refs,
+            tags,
             size,
             counts,
             escaping,
@@ -293,6 +332,11 @@ impl InstanceLayout {
         let slot = self.escaping.binary_search(&func).ok()?;
         let slot = u32::try_from(slot).ok()?;
         Self::entry(self.func_refs, slot, u32::try_from(self.escaping.len()).ok()?, func_ref::SIZE)
+    }
+
+    /// Where the identity of tag `tag` is.
+    pub fn tag(&self, tag: u32) -> Option<i32> {
+        Self::entry(self.tags, tag, self.counts.tags, 8)
     }
 
     /// The functions that have a record, in the order of their records.

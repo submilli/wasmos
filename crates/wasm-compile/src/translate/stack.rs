@@ -145,6 +145,11 @@ impl Frame {
         }
     }
 
+    /// The stack height below which a branch to the construct leaves every value.
+    pub(crate) fn base(&self) -> usize {
+        self.original_stack_size()
+    }
+
     /// The stack height the `else` of an `if` starts with: the `if`'s parameters are still
     /// there, in the copy `push_if` made.
     pub(crate) fn else_stack_size(&self) -> usize {
@@ -162,12 +167,25 @@ impl Frame {
     }
 }
 
+/// A `try_table` that is open.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Landing {
+    /// Which frame of the control stack is the `try_table`'s.
+    frame: usize,
+    /// The block an exception raised inside it comes to.
+    pub(crate) block: Block,
+    /// The same of the `try_table` around it, if it is inside one.
+    pub(crate) outer: Option<Block>,
+}
+
 /// Both stacks, and whether the code being translated can be reached.
 pub(crate) struct Stacks {
     /// The values the instructions so far have left.
     pub(crate) values: Vec<Value>,
     /// The constructs that are open.
     pub(crate) control: Vec<Frame>,
+    /// The `try_table`s among them.
+    landings: Vec<Landing>,
     /// The variables that carry values into a block: a block's parameters, a loop's, the
     /// function's results. A jump defines them, the block uses them.
     pub(crate) block_vars: HashMap<Block, Vec<Variable>>,
@@ -181,6 +199,7 @@ impl Stacks {
         Self {
             values: Vec::new(),
             control: Vec::new(),
+            landings: Vec::new(),
             block_vars: HashMap::new(),
             reachable: true,
         }
@@ -190,6 +209,7 @@ impl Stacks {
     pub(crate) fn initialize(&mut self, exit: Block, results: usize) {
         self.values.clear();
         self.control.clear();
+        self.landings.clear();
         self.block_vars.clear();
         self.reachable = true;
         self.push_block(exit, 0, results);
@@ -244,6 +264,27 @@ impl Stacks {
             results,
             exit_is_branched_to: false,
         });
+    }
+
+    /// Opens a `try_table`: a block, and where an exception raised inside it goes.
+    pub(crate) fn push_try_table(
+        &mut self,
+        following_code: Block,
+        params: usize,
+        results: usize,
+        landing: Block,
+        outer: Option<Block>,
+    ) {
+        self.landings.push(Landing { frame: self.control.len(), block: landing, outer });
+        self.push_block(following_code, params, results);
+    }
+
+    /// The `try_table` whose frame was just closed, if that frame was one.
+    pub(crate) fn pop_landing(&mut self) -> Option<Landing> {
+        if self.landings.last()?.frame != self.control.len() {
+            return None;
+        }
+        self.landings.pop()
     }
 
     pub(crate) fn push_loop(

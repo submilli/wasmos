@@ -5,6 +5,7 @@ use std::io;
 
 use wasmos_wasm_compile::CompileError;
 
+use crate::exception::Exception;
 use crate::trap::Trap;
 
 /// An error of the engine.
@@ -17,6 +18,8 @@ pub enum Error {
     Link(String),
     /// Compiled code trapped.
     Trap(Trap),
+    /// Compiled code threw an exception and nothing caught it.
+    Exception(Exception),
     /// A host function returned this.
     Host(Box<dyn std::error::Error + Send + Sync>),
     /// The host refused memory or address space.
@@ -39,6 +42,14 @@ impl Error {
         Self::Host(error.into())
     }
 
+    /// The exception, if this is one that nothing caught.
+    pub fn as_exception(&self) -> Option<&Exception> {
+        match self {
+            Self::Exception(exception) => Some(exception),
+            _ => None,
+        }
+    }
+
     /// The trap, if this is one.
     pub fn as_trap(&self) -> Option<&Trap> {
         match self {
@@ -54,6 +65,7 @@ impl fmt::Display for Error {
             Self::Compile(err) => write!(f, "{err}"),
             Self::Link(why) => write!(f, "{why}"),
             Self::Trap(trap) => write!(f, "{trap}"),
+            Self::Exception(_) => f.write_str("an exception that nothing caught"),
             Self::Host(err) => write!(f, "{err}"),
             Self::Resource(err) => write!(f, "the host refused memory: {err}"),
             Self::WrongStore => f.write_str("a handle of another store"),

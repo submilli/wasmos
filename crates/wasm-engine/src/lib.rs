@@ -22,7 +22,7 @@
 //! | Module | Why |
 //! |---|---|
 //! | `sys` | The host's virtual memory, its signal or exception handler, the instruction cache |
-//! | `stack` | A stack of the engine's own and the switch to it |
+//! | `stack` | A stack of the engine's own, the switch to it, and the jump to a handler on it |
 //! | `entry` | Calling compiled code, and being called by it |
 //!
 //! `unsafe_code` is denied for the crate and allowed for those modules by name; the list
@@ -40,6 +40,7 @@ mod engine;
 #[allow(unsafe_code)]
 mod entry;
 mod error;
+mod exception;
 mod func;
 mod global;
 mod instance;
@@ -56,10 +57,12 @@ mod store;
 #[allow(unsafe_code)]
 mod sys;
 mod table;
+mod tag;
 mod thread;
 mod thread_state;
 mod trap;
 mod traphandler;
+mod unwind;
 mod val;
 
 pub use caller::Caller;
@@ -67,6 +70,7 @@ pub use capture::{Frame, Registers, GPRS, VECTORS};
 pub use config::{Capture, Config, MIN_HOST_STACK};
 pub use engine::Engine;
 pub use error::Error;
+pub use exception::Exception;
 pub use func::{Func, HostFn};
 pub use global::Global;
 pub use instance::{Extern, Instance};
@@ -78,6 +82,7 @@ pub use provider::{
 pub use safepoint::ThreadHandle;
 pub use store::Store;
 pub use table::Table;
+pub use tag::Tag;
 pub use thread::{Progress, Thread};
 pub use trap::Trap;
 pub use val::{ExternRef, Val};
@@ -90,6 +95,6 @@ pub use wasmos_wasm_compile::{
 pub use wasmos_wasm_compile::{
     cranelift_codegen, cranelift_frontend, layout, BodyCx, ConstExpr, ConstOp, DataKind,
     DataSegment, ElementItems, ElementKind, ElementSegment, Export, Extensions, ExternKind,
-    FunctionSource, Import, ImportKind, Location, MachineCode, MachineCx, MachineReloc,
+    FunctionSource, Handler, Import, ImportKind, Location, MachineCode, MachineCx, MachineReloc,
     ModuleDesc, ModuleOptions, Redirect, RelocKind, TrapSite,
 };

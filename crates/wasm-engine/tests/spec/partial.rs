@@ -23,7 +23,7 @@
 
 use wasmos_wasm_engine::{Config, Engine};
 
-use super::script::{self, Outcome};
+use super::script::{self, Outcome, Said};
 use super::TESTSUITE;
 
 /// Lines taken out of a script: from the first line that starts with `from` up to, and not
@@ -52,7 +52,8 @@ fn without(script: &str, cuts: &[&Cut]) -> String {
 
 fn run(text: &str, skip: &dyn Fn(usize) -> bool) -> Outcome {
     let engine = Engine::new(&Config::default()).unwrap();
-    script::run(&engine, text, skip, &|_| Ok(false))
+    let said = |line: usize| if skip(line) { Said::Skip } else { Said::Runs };
+    script::run(&engine, text, &said, &|_| Ok(false))
 }
 
 /// The script with `cuts` made, and without the directives that invoke what they held.

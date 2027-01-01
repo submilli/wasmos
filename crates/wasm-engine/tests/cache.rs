@@ -12,7 +12,8 @@ use wasmos_wasm_engine::{
 };
 
 /// Everything a loaded module has to bring with it: code that traps, a libcall on an old
-/// processor (`f64.nearest`), segments, a table of functions, a start function, exports.
+/// processor (`f64.nearest`), segments, a table of functions, a start function, exports,
+/// a tag, and a call with a handler.
 const GUEST: &str = r#"(module
   (type $binary (func (param i32 i32) (result i32)))
   (memory (export "memory") 1)
@@ -29,6 +30,16 @@ const GUEST: &str = r#"(module
     (call_indirect (type $binary) (local.get 1) (local.get 2) (local.get 0)))
   (func (export "load") (param i32) (result i32) (i32.load8_u (local.get 0)))
   (func (export "nearest") (param f64) (result f64) (f64.nearest (local.get 0)))
+  (tag $over (param i32))
+  (func $checked (param i32) (result i32)
+    (if (i32.gt_s (local.get 0) (i32.const 9)) (then (throw $over (local.get 0))))
+    (local.get 0))
+  (func (export "clamped") (param i32) (result i32)
+    (block $h (result i32)
+      (try_table (result i32) (catch $over $h) (call $checked (local.get 0)))
+      (return))
+    (drop)
+    (i32.const 9))
   (func (export "get-sp") (result i32) (global.get $sp))
   (func (export "set-sp") (param i32) (global.set $sp (local.get 0))))"#;
 
@@ -60,6 +71,8 @@ fn check(engine: &Engine, module: &Module) {
     assert_eq!(call("apply", &i32s(&[1, 40, 2])).unwrap(), vec![Val::I32(38)]);
     assert_eq!(call("load", &i32s(&[8])).unwrap(), vec![Val::I32(i32::from(b'c'))]);
     assert_eq!(call("nearest", &[Val::F64(2.5f64.to_bits())]).unwrap(), vec![Val::F64(2.0f64.to_bits())]);
+    assert_eq!(call("clamped", &i32s(&[7])).unwrap(), vec![Val::I32(7)]);
+    assert_eq!(call("clamped", &i32s(&[70])).unwrap(), vec![Val::I32(9)]);
     let code = |error: Error| error.as_trap().unwrap().code();
     assert_eq!(code(call("apply", &i32s(&[2, 0, 0])).unwrap_err()), TrapCode::UndefinedElement);
     assert_eq!(code(call("load", &i32s(&[-1])).unwrap_err()), TrapCode::MemoryOutOfBounds);

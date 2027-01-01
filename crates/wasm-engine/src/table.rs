@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use wasmos_wasm_compile::{AddrType, Limits, RefType, TableType};
+use wasmos_wasm_compile::{AddrType, CompileError, Limits, RefType, TableType};
 
 use crate::error::Error;
 use crate::provider::{Allocation, Ledger};
@@ -259,6 +259,9 @@ pub struct Table(pub(crate) Handle);
 impl Table {
     /// A new table of the type's minimum, every element initialized to `init`.
     pub fn new(store: &Store, ty: TableType, init: Val) -> Result<Self, Error> {
+        if ty.element == RefType::ExnRef {
+            return Err(Error::Compile(CompileError::ExceptionEscapes("a table")));
+        }
         if init.ty() != ty.element.val_type() {
             return Err(Error::Arguments(format!(
                 "a {} for a table of {}",

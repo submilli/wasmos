@@ -34,6 +34,9 @@ pub struct Manifest {
     pub files: BTreeMap<String, Vec<String>>,
     /// Directives that do not run, by script and line, each with its reason.
     pub skips: BTreeMap<(String, usize), String>,
+    /// Directives that do not run because of the restriction on references to exceptions,
+    /// by script and line, each with what the module does with one.
+    pub restricted: BTreeMap<(String, usize), String>,
     /// Scripts the runner's parser cannot read, each with the reason.
     pub unreadable: BTreeMap<String, String>,
     /// The features outside the profile that some modules of a script need, by script.
@@ -83,15 +86,19 @@ impl Manifest {
                         return Err(bad("a file listed twice"));
                     }
                 }
-                Some("skip") => {
+                Some(kind @ ("skip" | "restricted")) => {
                     let place = words.next().and_then(|place| place.rsplit_once(':'));
                     let place = place.and_then(|(path, line)| Some((path, line.parse().ok()?)));
-                    let (path, at) = place.ok_or_else(|| bad("skip <file>:<line> <reason>"))?;
+                    let (path, at) = place.ok_or_else(|| bad("<file>:<line> <reason>"))?;
                     let reason = words.collect::<Vec<_>>().join(" ");
                     if reason.is_empty() {
-                        return Err(bad("a skip without a reason"));
+                        return Err(bad("a directive that does not run, without a reason"));
                     }
-                    manifest.skips.insert((path.to_string(), at), reason);
+                    let list = match kind {
+                        "skip" => &mut manifest.skips,
+                        _ => &mut manifest.restricted,
+                    };
+                    list.insert((path.to_string(), at), reason);
                 }
                 Some("part") => {
                     let path = words.next().ok_or_else(|| bad("part <file> <feature>..."))?;

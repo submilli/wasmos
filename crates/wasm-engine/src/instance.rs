@@ -17,6 +17,7 @@ use crate::memory::{Memory, MemoryData};
 use crate::module::Module;
 use crate::store::{Handle, Store};
 use crate::table::{Table, TableData};
+use crate::tag::{Tag, TagData};
 use crate::thread::{self, Thread};
 
 /// Something an instance imports or exports.
@@ -30,6 +31,8 @@ pub enum Extern {
     Memory(Memory),
     /// A global.
     Global(Global),
+    /// A tag.
+    Tag(Tag),
 }
 
 /// An instance of a store.
@@ -43,6 +46,8 @@ pub(crate) struct InstanceData {
     pub(crate) memories: Vec<(Memory, Arc<MemoryData>)>,
     pub(crate) imported_funcs: Vec<(Func, Arc<FuncData>)>,
     pub(crate) imported_globals: Vec<(Global, Arc<GlobalData>)>,
+    /// Every tag of the instance, imported ones first.
+    pub(crate) tags: Vec<(Tag, Arc<TagData>)>,
     /// Evaluated element segments (empty for declarative segments).
     pub(crate) elems: Box<[Box<[u64]>]>,
     /// Whether each element segment has been dropped (starts `true` for declarative ones).
@@ -278,6 +283,10 @@ impl InstanceData {
             ExternKind::Memory => {
                 let memory = index.and_then(|index| self.memories.get(index)).ok_or(missing)?;
                 Extern::Memory(memory.0)
+            }
+            ExternKind::Tag => {
+                let tag = index.and_then(|index| self.tags.get(index)).ok_or(missing)?;
+                Extern::Tag(tag.0)
             }
         }))
     }

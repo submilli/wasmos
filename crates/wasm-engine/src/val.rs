@@ -49,6 +49,11 @@ pub enum Val {
     FuncRef(Option<Func>),
     /// An opaque host reference, or null.
     ExternRef(Option<ExternRef>),
+    /// The null reference to an exception. There is no other for an embedder: a reference
+    /// to an exception does not leave the function that caught it
+    /// (`docs/wasm-engine.md` §2.3), and what the embedder is given of an exception is an
+    /// [`Exception`](crate::Exception).
+    ExnRef,
 }
 
 impl Val {
@@ -62,6 +67,7 @@ impl Val {
             Self::V128(_) => ValType::V128,
             Self::FuncRef(_) => ValType::FuncRef,
             Self::ExternRef(_) => ValType::ExternRef,
+            Self::ExnRef => ValType::ExnRef,
         }
     }
 
@@ -75,6 +81,7 @@ impl Val {
             ValType::V128 => Self::V128(0),
             ValType::FuncRef => Self::FuncRef(None),
             ValType::ExternRef => Self::ExternRef(None),
+            ValType::ExnRef => Self::ExnRef,
         }
     }
 
@@ -93,6 +100,10 @@ impl Val {
             ValType::F64 => Self::F64(bits),
             ValType::V128 => return Err(Error::Internal("a v128 in a 64-bit slot")),
             ValType::ExternRef => Self::ExternRef(ExternRef::new(bits)),
+            ValType::ExnRef if bits == 0 => Self::ExnRef,
+            ValType::ExnRef => {
+                return Err(Error::Internal("a reference to an exception outside its function"))
+            }
             ValType::FuncRef => {
                 if bits == 0 {
                     Self::FuncRef(None)
@@ -114,6 +125,7 @@ impl Val {
             Self::F64(bits) => bits,
             Self::V128(_) => return Err(Error::Internal("a v128 in a 64-bit slot")),
             Self::ExternRef(value) => value.map_or(0, ExternRef::raw),
+            Self::ExnRef => 0,
             Self::FuncRef(None) => 0,
             Self::FuncRef(Some(func)) => {
                 let record = store.func(func.0)?.record;

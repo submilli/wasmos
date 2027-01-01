@@ -25,6 +25,7 @@ use crate::module::Module;
 use crate::provider::Allocation;
 use crate::store::{Handle, Store};
 use crate::table::{Table, TableData};
+use crate::tag::{Tag, TagData};
 use crate::trap::Trap;
 
 const LAYOUT: Error = Error::Internal("the instance layout does not match the module");
@@ -36,6 +37,7 @@ struct Imports {
     tables: Vec<(Table, Arc<TableData>)>,
     memories: Vec<(Memory, Arc<MemoryData>)>,
     globals: Vec<(Global, Arc<GlobalData>)>,
+    tags: Vec<(Tag, Arc<TagData>)>,
 }
 
 fn mismatch(module: &str, name: &str) -> Error {
@@ -88,6 +90,15 @@ fn resolve(store: &Store, module: &Module, given: &[Extern]) -> Result<Imports, 
                     return Err(wrong());
                 }
                 imports.globals.push((*global, data));
+            }
+            (ImportKind::Tag(ty), Extern::Tag(tag)) => {
+                let data = store.tag(tag.0)?;
+                // A tag is matched by its type, and is then the tag it was given: what it
+                // throws, the one that exported it catches.
+                if desc.types.get(usize::try_from(*ty).map_err(|_| LAYOUT)?) != Some(&data.ty) {
+                    return Err(wrong());
+                }
+                imports.tags.push((*tag, data));
             }
             _ => return Err(wrong()),
         }
@@ -324,6 +335,17 @@ pub(crate) fn instantiate(
 
     let context = Context::new(layout.size());
     fill(store, &context, module, &imports, &tables, &memories)?;
+    // Each tag the module defines is a new tag of the store.
+    let mut tags = imports.tags.clone();
+    for at in tags.len()..desc.tags.len() {
+        let ty = desc.tag_type(index(at)?).ok_or(LAYOUT)?;
+        let data = Arc::new(TagData { ty: ty.clone() });
+        tags.push((Tag(store.add_tag(Arc::clone(&data))?), data));
+    }
+    for (at, (tag, _)) in tags.iter().enumerate() {
+        let identity = store.tag_identity(*tag)?;
+        context.set(layout.tag(index(at)?).ok_or(LAYOUT)?, identity).ok_or(LAYOUT)?;
+    }
 
     // Evaluate element segments (active and passive; declarative segments stay empty and dropped).
     let mut elems = Vec::with_capacity(desc.elements.len());
@@ -404,6 +426,7 @@ pub(crate) fn instantiate(
         memories: memory_handles,
         imported_funcs: imports.funcs,
         imported_globals: imports.globals,
+        tags,
         elems: elems.into_boxed_slice(),
         elem_dropped: elem_dropped.into_boxed_slice(),
         data_dropped,

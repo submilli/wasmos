@@ -275,6 +275,51 @@ fn simd_compiles_and_v128_trampolines_build() {
     compiler().trampolines(&ty).unwrap();
 }
 
+/// A call inside a `try_table` has a handler, a call outside one has none, and a throw of
+/// the function's own needs none: the artifact says where each handler is, and keeps
+/// that when it is written and read.
+#[test]
+fn a_call_inside_a_try_table_has_a_handler() {
+    let module = wasm(
+        r#"(module
+          (tag $t (param i32))
+          (func $throw (param i32) (throw $t (local.get 0)))
+          (func (param i32) (result i32)
+            (call $throw (i32.const 0))
+            (block $h (result i32)
+              (try_table (catch $t $h)
+                (call $throw (local.get 0))
+                (call $throw (local.get 0))
+                (throw $t (i32.const 1)))
+              (unreachable))))"#,
+    );
+    let artifact = compiler().compile(&module).unwrap();
+    let handlers = &artifact.code.handlers;
+    assert_eq!(handlers.len(), 2, "{handlers:?}");
+    let text = u32::try_from(artifact.code.text.len()).unwrap();
+    // Both are in the second function, the one with the `try_table`.
+    let inside = *artifact.funcs.last().unwrap();
+    for site in handlers {
+        let within = |offset: u32| offset > inside && offset < text;
+        assert!(within(site.ret) && within(site.handler), "{site:?}");
+        assert_eq!(site.frame % 16, 0, "{site:?}");
+    }
+    assert!(handlers.windows(2).all(|pair| pair[0].ret < pair[1].ret));
+    let read = wasmos_wasm_compile::Artifact::decode(&artifact.encode()).unwrap();
+    assert_eq!(&read.code.handlers, handlers);
+    assert_eq!((read.desc.tags.as_slice(), read.desc.imported_tags), (&[0][..], 0));
+
+    // A reference to an exception where it leaves its function is refused by that name,
+    // in a binary and in a description an embedder made.
+    let escapes = wasm("(module (func (param exnref)))");
+    let refused = compiler().compile(&escapes).map(|_| ());
+    assert!(matches!(refused, Err(CompileError::ExceptionEscapes(_))), "{refused:?}");
+    let mut desc = read.desc.clone();
+    let ty = wasmos_wasm_compile::GlobalType { content: ValType::ExnRef, mutable: true };
+    desc.globals.push(ty);
+    assert!(matches!(desc.restriction(), Err(CompileError::ExceptionEscapes("a global"))));
+}
+
 #[test]
 fn a_module_of_a_later_proposal_is_refused() {
     let later = [
@@ -286,7 +331,7 @@ fn a_module_of_a_later_proposal_is_refused() {
         ),
         ("a memory of other pages", "(module (memory 1 (pagesize 1)))"),
         ("typed function reference", "(module (type $t (func)) (func (param (ref null $t))))"),
-        ("exceptions", "(module (tag (param i32)))"),
+        ("the older exception instructions", "(module (tag $e) (func try nop catch $e end))"),
         ("GC struct", "(module (type (struct (field i32))))"),
     ];
     for (what, wat) in later {

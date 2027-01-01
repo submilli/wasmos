@@ -11,6 +11,8 @@
 #   file <path> <feature>...        what the script needs in order to run
 #   part <path> <feature>...        features outside the profile that some of its modules need
 #   skip <path>:<line> <reason>     a directive that does not run
+#   restricted <path>:<line> <what> a directive that does not run because of the restriction
+#                                   on references to exceptions
 #   unreadable <path> <reason>      a script the runner's parser cannot read
 #
 # To run a script once its feature is built: change the feature's line to `has`.
@@ -39,7 +41,7 @@ feature memory64                 has
 feature tail-call                has
 feature threads                  has
 feature simd                     has
-feature exceptions               waits SUB-2936
+feature exceptions               has
 
 # Memories declared shared, and `wait` and `notify` that block.
 feature shared-memory            waits SUB-2939
@@ -395,8 +397,68 @@ unreadable legacy/throw.wast         the parser has no folded form of the legacy
 unreadable legacy/try_catch.wast     the parser has no folded form of the legacy try
 unreadable legacy/try_delegate.wast  the parser has no folded form of the legacy try
 
-# Directives that do not run. Both are about the text of a module, and the parser the
+# Directives that do not run. All are about the text of a module, and the parser the
 # runner reads scripts with accepts text that the specification's own parser refuses, so
 # what the engine would be given is a valid binary.
 skip custom/branch_hint.wast:85 the parser of the script accepts this annotation
 skip utf8-invalid-encoding.wast:210 the parser of the script accepts this escape
+# An import after a tag: in a binary the imports come first whatever the text said.
+skip imports.wast:743 the parser of the script accepts this order
+skip imports.wast:747 the parser of the script accepts this order
+skip imports.wast:751 the parser of the script accepts this order
+# A name section that is malformed, given as the bytes of a custom section. The parser of
+# the script passes the bytes on, and the engine reads no name section: a custom section
+# is never what makes a module malformed.
+skip proposals/extended-name-section/custom/name.wast:141 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:150 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:160 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:168 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:177 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:184 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:194 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:203 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:212 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:221 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:230 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:242 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:251 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:260 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:270 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:280 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:290 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:333 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:356 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:360 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:369 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:373 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:381 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:387 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:391 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:395 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:400 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:405 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:409 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:418 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:422 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:431 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:436 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:445 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:454 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:462 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:468 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:474 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:480 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:485 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:491 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:496 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:506 the parser of the script accepts this annotation
+skip proposals/extended-name-section/custom/name.wast:512 the parser of the script accepts this annotation
+
+# What the restriction on references to exceptions keeps from running
+# (`docs/wasm-engine.md` §2.3): a module that has one in a global, a table, a function's
+# parameters or results, or a tag's parameters, which the engine refuses by saying so, and
+# every directive about such a module. The list is exact: a line here that runs fails the
+# test, and so does a directive the restriction keeps out that is not here. SUB-2940 adds
+# the rest of the proposal and empties it. (`cast.wast` and `ref_null.wast` have such
+# modules too, and are outside the profile for what else they need.)
+restricted try_table.wast:467 three functions with a result that is a reference to an exception

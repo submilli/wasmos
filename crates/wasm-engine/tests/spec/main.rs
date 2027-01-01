@@ -28,6 +28,7 @@ mod expect;
 mod manifest;
 mod partial;
 mod probe;
+mod read;
 mod retired;
 mod script;
 mod spectest;
@@ -109,6 +110,8 @@ struct Report {
     skipped: usize,
     /// Directives about modules outside the profile, in a script that ran.
     outside: usize,
+    /// Directives the restriction on references to exceptions kept from running.
+    restricted: usize,
     refused: usize,
     failures: Vec<String>,
 }
@@ -121,7 +124,7 @@ fn refusals(
     text: &str,
     has: wasmparser::WasmFeatures,
 ) -> (usize, Vec<String>) {
-    let Ok(modules) = script::modules(text) else {
+    let Ok(modules) = read::modules(text) else {
         // A script the parser cannot read holds no module the engine could be given. The
         // manifest says which these are, and `unreadable` checks that it is right.
         return (0, Vec::new());
@@ -143,16 +146,32 @@ fn refusals(
 
 fn run(engine: &Engine, suite: &Suite, manifest: &Manifest, path: &str) -> Report {
     let verdict = manifest.verdict(path).unwrap();
-    let mut report =
-        Report { verdict, passed: 0, skipped: 0, outside: 0, refused: 0, failures: Vec::new() };
+    let mut report = Report {
+        verdict,
+        passed: 0,
+        skipped: 0,
+        outside: 0,
+        restricted: 0,
+        refused: 0,
+        failures: Vec::new(),
+    };
     let text = suite.read(path);
-    let readable = script::modules(&text).is_ok();
+    let readable = read::modules(&text).is_ok();
     if readable == manifest.unreadable.contains_key(path) {
         let found = if readable { "can be read" } else { "cannot be read" };
         report.failures.push(format!("{path}: {found}, and the manifest says otherwise"));
     }
     if report.verdict == Verdict::Runs {
-        let skip = |line: usize| manifest.skips.contains_key(&(path.to_string(), line));
+        let said = |line: usize| {
+            let place = (path.to_string(), line);
+            if manifest.skips.contains_key(&place) {
+                script::Said::Skip
+            } else if manifest.restricted.contains_key(&place) {
+                script::Said::Restricted
+            } else {
+                script::Said::Runs
+            }
+        };
         // A module that is valid, and is not with everything the engine has or will have.
         let profile = probe::features(&manifest.profile());
         let is_outside = |wasm: &[u8]| {
@@ -161,10 +180,11 @@ fn run(engine: &Engine, suite: &Suite, manifest: &Manifest, path: &str) -> Repor
             }
             probe::needs(wasm).map_or(Ok(false), |needs| manifest.outside(path, &needs))
         };
-        let outcome = script::run(engine, &text, &skip, &is_outside);
+        let outcome = script::run(engine, &text, &said, &is_outside);
         report.passed = outcome.passed;
         report.skipped = outcome.skipped;
         report.outside = outcome.outside;
+        report.restricted = outcome.restricted;
         // A script that ran and tested nothing is not one that passed.
         if outcome.passed == 0 && outcome.failed.is_empty() {
             let why = "no directive of it ran: its `file` line has to say what keeps it out";
@@ -216,6 +236,10 @@ fn run_suite(suite: &Suite, config: &Config) {
     let directives: usize = reports.values().map(|report| report.passed).sum();
     let skipped: usize = reports.values().map(|report| report.skipped).sum();
     let beyond: usize = reports.values().map(|report| report.outside).sum();
+    let restricted: usize = reports.values().map(|report| report.restricted).sum();
+    // Every line of the manifest's list is a directive of a script that runs.
+    let listed = manifest.restricted.len();
+    assert_eq!(restricted, listed, "the manifest's list of what the restriction keeps out");
     let refused: usize = reports.values().map(|report| report.refused).sum();
     let mut waits: BTreeMap<String, usize> = BTreeMap::new();
     for report in reports.values() {
@@ -229,7 +253,8 @@ fn run_suite(suite: &Suite, config: &Config) {
     let mut summary = format!(
         "specification test suite: {} at {}\n  passed: {passed} scripts ({directives} \
          directives; {skipped} skipped by the manifest; {beyond} about modules outside the \
-         profile, which were refused)\n  waiting: {waiting} scripts",
+         profile, which were refused; {restricted} about modules refused because a reference \
+         to an exception leaves its function)\n  waiting: {waiting} scripts",
         manifest.suite.0, manifest.suite.1
     );
     for (issues, scripts) in &waits {
@@ -289,7 +314,7 @@ fn suggest() {
         println!("# {}", suite.dir);
         for path in suite.scripts() {
             let mut needs: Vec<&str> = Vec::new();
-            match script::modules(&suite.read(&path)) {
+            match read::modules(&suite.read(&path)) {
                 Ok(modules) => {
                     for (line, wasm) in modules {
                         match probe::needs(&wasm) {
@@ -319,7 +344,7 @@ fn parts() {
         if manifest.verdict(&path) != Some(Verdict::Outside) {
             continue;
         }
-        let Ok(modules) = script::modules(&TESTSUITE.read(&path)) else { continue };
+        let Ok(modules) = read::modules(&TESTSUITE.read(&path)) else { continue };
         let needs: Vec<Vec<&str>> =
             modules.iter().filter_map(|(_, wasm)| probe::needs(wasm)).collect();
         let out = needs.iter().filter(|names| names.iter().any(|name| outside(name))).count();

@@ -10,6 +10,7 @@
 mod atomics;
 mod control;
 mod env;
+mod exceptions;
 mod memory;
 mod numeric;
 mod simd;
@@ -90,6 +91,8 @@ pub(crate) struct Cx<'m, 'f> {
     pub(crate) env: FuncEnv<'m>,
     /// The variable of each local, parameters first.
     locals: Vec<Variable>,
+    /// The locals that are references to exceptions.
+    exn_locals: Vec<Variable>,
     /// What a loop's safepoint does when a poll is asked for.
     pub(crate) poll: Poll,
 }
@@ -296,6 +299,9 @@ impl Cx<'_, '_> {
             | Operator::BrIf { .. }
             | Operator::BrTable { .. }
             | Operator::Return => control::operator(self, op)?,
+            Operator::Throw { .. } | Operator::ThrowRef | Operator::TryTable { .. } => {
+                exceptions::operator(self, op)?;
+            }
             _ => {
                 if !memory::operator(self, op)?
                     && !atomics::operator(self, op)?
@@ -345,7 +351,7 @@ impl Translator {
         let missing = || CompileError::Internal("a function without its context parameters");
         let vmctx = entry_params.next().ok_or_else(missing)?;
         let thread = entry_params.next().ok_or_else(missing)?;
-        let mut locals = Vec::new();
+        let (mut locals, mut exn_locals) = (Vec::new(), Vec::new());
         for ty in params {
             let value = entry_params.next().ok_or_else(missing)?;
             let var = b.declare_var(value_type(*ty));
@@ -368,9 +374,9 @@ impl Translator {
         for _ in 0..reader.read_var_u32().map_err(malformed)? {
             let offset = reader.original_position();
             let count = reader.read_var_u32().map_err(malformed)?;
-            let ty: wasmparser::ValType = reader.read().map_err(malformed)?;
-            validator.define_locals(offset, count, ty).map_err(invalid)?;
-            let (ty, zero) = match ty {
+            let reader_ty: wasmparser::ValType = reader.read().map_err(malformed)?;
+            validator.define_locals(offset, count, reader_ty).map_err(invalid)?;
+            let (ty, zero) = match reader_ty {
                 wasmparser::ValType::I32 => (ir::types::I32, b.ins().iconst(ir::types::I32, 0)),
                 wasmparser::ValType::I64 => (ir::types::I64, b.ins().iconst(ir::types::I64, 0)),
                 wasmparser::ValType::F32 => (ir::types::F32, b.ins().f32const(ir::immediates::Ieee32::with_bits(0))),
@@ -378,16 +384,20 @@ impl Translator {
                 wasmparser::ValType::V128 => (ir::types::I8X16, simd::zero_vec(&mut b, ir::types::I8X16)),
                 wasmparser::ValType::Ref(_) => (module.ptr, b.ins().iconst(module.ptr, 0)),
             };
+            let exception = wasmparser::ValType::Ref(wasmparser::RefType::EXNREF);
             for _ in 0..count {
                 let var = b.declare_var(ty);
                 b.def_var(var, zero);
                 locals.push(var);
+                if reader_ty == exception {
+                    exn_locals.push(var);
+                }
             }
         }
 
         let env = module.func_env(vmctx, thread, ret_ptr);
         let (at_entry, at_loops) = module.polls(index);
-        let mut cx = Cx { b, s: &mut self.stacks, env, locals, poll: at_loops };
+        let mut cx = Cx { b, s: &mut self.stacks, env, locals, exn_locals, poll: at_loops };
         cx.env.safepoint(&mut cx.b, at_entry)?;
 
         let mut ops = wasmparser::OperatorsReader::new(reader);

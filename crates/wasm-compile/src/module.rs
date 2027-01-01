@@ -18,6 +18,8 @@ pub enum ExternKind {
     Memory,
     /// A global.
     Global,
+    /// A tag.
+    Tag,
 }
 
 /// One import of a module.
@@ -42,6 +44,8 @@ pub enum ImportKind {
     Memory(MemoryType),
     /// A global.
     Global(GlobalType),
+    /// A tag of the type with this index in [`ModuleDesc::types`].
+    Tag(u32),
 }
 
 /// One export of a module: a name for an index in one of the index spaces.
@@ -204,6 +208,9 @@ pub struct ModuleDesc {
     pub globals: Vec<GlobalType>,
     /// The initial value of each global the module defines, in order.
     pub global_inits: Vec<ConstExpr>,
+    /// The type index of every tag, imported ones first: the type's parameters are the
+    /// values an exception with the tag carries, and it has no results.
+    pub tags: Vec<u32>,
     /// The exports.
     pub exports: Vec<Export>,
     /// The function run at the end of instantiation, if there is one.
@@ -220,6 +227,8 @@ pub struct ModuleDesc {
     pub imported_memories: u32,
     /// How many of `globals` are imported.
     pub imported_globals: u32,
+    /// How many of `tags` are imported.
+    pub imported_tags: u32,
     /// What the module has beyond WebAssembly. Empty unless an embedder asked.
     pub extensions: Extensions,
 }
@@ -228,6 +237,12 @@ impl ModuleDesc {
     /// The type of the function with this index, imported or defined.
     pub fn func_type(&self, func: u32) -> Option<&FuncType> {
         let ty = self.funcs.get(usize::try_from(func).ok()?)?;
+        self.types.get(usize::try_from(*ty).ok()?)
+    }
+
+    /// The type of the tag with this index, imported or defined.
+    pub fn tag_type(&self, tag: u32) -> Option<&FuncType> {
+        let ty = self.tags.get(usize::try_from(tag).ok()?)?;
         self.types.get(usize::try_from(*ty).ok()?)
     }
 
@@ -283,6 +298,7 @@ impl ModuleDesc {
             ExternKind::Table => ExternType::Table(*self.tables.get(index)?),
             ExternKind::Memory => ExternType::Memory(*self.memories.get(index)?),
             ExternKind::Global => ExternType::Global(*self.globals.get(index)?),
+            ExternKind::Tag => ExternType::Tag(self.tag_type(export.index)?.clone()),
         })
     }
 
@@ -295,6 +311,9 @@ impl ModuleDesc {
             ImportKind::Table(ty) => ExternType::Table(*ty),
             ImportKind::Memory(ty) => ExternType::Memory(*ty),
             ImportKind::Global(ty) => ExternType::Global(*ty),
+            ImportKind::Tag(ty) => {
+                ExternType::Tag(self.types.get(usize::try_from(*ty).ok()?)?.clone())
+            }
         })
     }
 }

@@ -38,13 +38,15 @@ pub enum TrapCode {
     /// The embedder asked for the thread to stop at a safepoint
     /// (`docs/wasm-engine.md` §3.7). Never raised by compiled code itself.
     Interrupted = 14,
+    /// `throw_ref` of a null reference.
+    NullException = 15,
 }
 
 const USER_BASE: u8 = 1;
 
 impl TrapCode {
     /// Every code, for tables and tests.
-    pub const ALL: [TrapCode; 14] = [
+    pub const ALL: [TrapCode; 15] = [
         TrapCode::Unreachable,
         TrapCode::MemoryOutOfBounds,
         TrapCode::IntegerDivideByZero,
@@ -59,6 +61,7 @@ impl TrapCode {
         TrapCode::ExpectedSharedMemory,
         TrapCode::TableOutOfBounds,
         TrapCode::Interrupted,
+        TrapCode::NullException,
     ];
 
     /// The code from its number, as an artifact or a trap record holds it.
@@ -83,7 +86,8 @@ impl TrapCode {
             | Self::UnalignedAtomic
             | Self::ExpectedSharedMemory
             | Self::TableOutOfBounds
-            | Self::Interrupted => {
+            | Self::Interrupted
+            | Self::NullException => {
                 ir::TrapCode::unwrap_user((self as u8).saturating_add(USER_BASE))
             }
         }

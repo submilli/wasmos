@@ -98,9 +98,9 @@ impl Module {
     ) -> Result<Self, Error> {
         let Artifact { desc, layout, code, funcs } = artifact;
         let id = NEXT_MODULE.fetch_add(1, Ordering::Relaxed);
-        let Code { text, traps, libcalls, align, redirects, locations } = code;
+        let Code { text, traps, libcalls, align, redirects, locations, handlers } = code;
         let module = Some((id, desc.imported_funcs));
-        let info = Arc::new(CodeInfo { traps, redirects, module, funcs, locations });
+        let info = Arc::new(CodeInfo { traps, redirects, module, funcs, locations, handlers });
         let code = match mapped {
             Some((mapping, len)) => CodeMemory::adopt(mapping, len, &libcalls, Arc::clone(&info))?,
             None => {
@@ -127,6 +127,7 @@ impl Module {
             align: inner.align,
             redirects: inner.info.redirects.clone(),
             locations: inner.info.locations.clone(),
+            handlers: inner.info.handlers.clone(),
         };
         Ok(Artifact {
             desc: inner.desc.clone(),

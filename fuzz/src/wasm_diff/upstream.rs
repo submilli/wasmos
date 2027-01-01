@@ -4,10 +4,10 @@ use std::sync::OnceLock;
 
 use wasmtime::{
     Config, Engine, Extern, Func, FuncType, Global, GlobalType, Instance, Module, Mutability, Ref,
-    Store, Val, ValType,
+    Store, Tag, TagType, ThrownException, Val, ValType,
 };
 
-use super::{host, Host, Instantiated, Outcome, Plan, Trace, Trap, Value, K};
+use super::{host, Host, Instantiated, Outcome, Plan, Refused, Trace, Trap, Value, K};
 
 fn engine() -> Result<&'static Engine, String> {
     static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
@@ -27,6 +27,7 @@ fn engine() -> Result<&'static Engine, String> {
             config.wasm_threads(true);
             config.wasm_simd(true);
             config.wasm_relaxed_simd(false);
+            config.wasm_exceptions(true);
             Engine::new(&config).map_err(|err| err.to_string())
         })
         .as_ref()
@@ -73,6 +74,7 @@ fn trap(err: &wasmtime::Error) -> Result<Trap, String> {
         Some(Theirs::StackOverflow) => Trap::StackExhausted,
         Some(Theirs::HeapMisaligned) => Trap::UnalignedAtomic,
         Some(Theirs::AtomicWaitNonSharedMemory) => Trap::ExpectedSharedMemory,
+        Some(Theirs::NullReference) => Trap::NullException,
         _ => return Err(format!("{err:?}")),
     })
 }
@@ -88,6 +90,10 @@ fn import(store: &mut Store<()>, which: Host) -> Result<Extern, String> {
             let global = Global::new(store, ty, Val::I64(K)).map_err(|err| err.to_string())?;
             return Ok(Extern::Global(global));
         }
+        Host::T => {
+            let ty = TagType::new(FuncType::new(&engine, [ValType::I64], []));
+            return Tag::new(store, &ty).map(Extern::Tag).map_err(|err| err.to_string());
+        }
     };
     let func = Func::new(store, ty, move |_, args, results| {
         let args = args.iter().map(value).collect::<Result<Vec<_>, _>>();
@@ -101,13 +107,32 @@ fn import(store: &mut Store<()>, which: Host) -> Result<Extern, String> {
     Ok(Extern::Func(func))
 }
 
+/// The values of the exception a call just ended in, and its tag, if `err` is one.
+fn thrown(store: &mut Store<()>, err: &wasmtime::Error) -> Result<Option<(Tag, Vec<Value>)>, String> {
+    if err.downcast_ref::<ThrownException>().is_none() {
+        return Ok(None);
+    }
+    let exception = store.take_pending_exception().ok_or("an exception that is not pending")?;
+    let tag = exception.tag(&mut *store).map_err(|err| err.to_string())?;
+    let fields: Vec<Val> = exception.fields(&*store).map_err(|err| err.to_string())?.collect();
+    Ok(Some((tag, fields.iter().map(value).collect::<Result<_, _>>()?)))
+}
+
+/// Whether upstream takes the module, and nothing else.
+pub(super) fn compile(plan: &Plan) -> Trace {
+    let refused = engine().and_then(|engine| {
+        Module::new(engine, &plan.wasm).map(|_| ()).map_err(|why| format!("{why:?}"))
+    });
+    Trace { refused: refused.err().map(Refused::Other), ..Trace::default() }
+}
+
 pub(super) fn run(plan: &Plan) -> Result<Trace, String> {
     let engine = engine()?;
     let mut trace = Trace::default();
     let module = match Module::new(engine, &plan.wasm) {
         Ok(module) => module,
         Err(why) => {
-            trace.refused = Some(format!("{why:?}"));
+            trace.refused = Some(Refused::Other(format!("{why:?}")));
             return Ok(trace);
         }
     };
@@ -121,11 +146,18 @@ pub(super) fn run(plan: &Plan) -> Result<Trace, String> {
         Ok(instance) => instance,
         Err(err) => {
             // A segment out of bounds and a start function that traps both come as a trap.
-            trace.instantiated = Some(Instantiated::StartTrapped(trap(&err)?));
+            trace.instantiated = Some(match thrown(&mut store, &err)? {
+                Some((_, values)) => Instantiated::StartThrew(values),
+                None => Instantiated::StartTrapped(trap(&err)?),
+            });
             return Ok(trace);
         }
     };
     trace.instantiated = Some(Instantiated::Yes);
+    let mut tags = Vec::new();
+    for name in &plan.tags {
+        tags.push(instance.get_tag(&mut store, name).ok_or_else(|| format!("no tag {name}"))?);
+    }
 
     for call in &plan.calls {
         let func = instance.get_func(&mut store, &call.export);
@@ -134,7 +166,14 @@ pub(super) fn run(plan: &Plan) -> Result<Trace, String> {
         let mut results = vec![Val::I32(0); func.ty(&store).results().len()];
         trace.calls.push(match func.call(&mut store, &args, &mut results) {
             Ok(()) => Outcome::Returned(results.iter().map(value).collect::<Result<_, _>>()?),
-            Err(err) => Outcome::Trapped(trap(&err)?),
+            Err(err) => match thrown(&mut store, &err)? {
+                Some((tag, values)) => {
+                    let tag = tags.iter().position(|known| Tag::eq(known, &tag, &store));
+                    let tag = tag.ok_or("an exception with a tag that is not the module's")?;
+                    Outcome::Threw(tag, values)
+                }
+                None => Outcome::Trapped(trap(&err)?),
+            },
         });
     }
 

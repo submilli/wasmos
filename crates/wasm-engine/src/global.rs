@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Weak};
 
-use wasmos_wasm_compile::GlobalType;
+use wasmos_wasm_compile::{CompileError, GlobalType};
 
 use crate::cells::Cells;
 use crate::context::Pair;
@@ -113,6 +113,9 @@ pub struct Global(pub(crate) Handle);
 impl Global {
     /// A new global with a value of its type.
     pub fn new(store: &Store, ty: GlobalType, value: Val) -> Result<Self, Error> {
+        if ty.content.is_exception() {
+            return Err(Error::Compile(CompileError::ExceptionEscapes("a global")));
+        }
         if value.ty() != ty.content {
             return Err(Error::Arguments(format!("a {} for a global of {}", value.ty(), ty.content)));
         }

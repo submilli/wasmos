@@ -8,8 +8,9 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    types, ExtFuncData, ExternalName, FuncRef, InstBuilder, MemFlagsData, SigRef, StackSlotData,
-    StackSlotKind, UserExternalName, Value,
+    self, types, BlockArg, BlockCall, ExceptionTableData, ExceptionTableItem, ExtFuncData,
+    ExternalName, FuncRef, InstBuilder, MemFlagsData, SigRef, StackSlotData, StackSlotKind,
+    UserExternalName, Value,
 };
 use cranelift_frontend::FunctionBuilder;
 
@@ -24,11 +25,37 @@ use crate::trap::TrapCode;
 use crate::types::FuncType;
 
 /// What a call goes to.
+#[derive(Clone, Copy)]
 enum Callee {
     /// Code of this module, which runs with this instance's context.
     Own(FuncRef),
     /// Code at an address, and the context it runs with.
     Other { sig: SigRef, code: Value, context: Value },
+}
+
+/// What a call of signature `sig` inside a `try_table` needs: where it returns to, a new
+/// block that takes what it returns, and where an exception goes, which is `landing` with
+/// the exception (`translate/exceptions.rs`).
+fn handled(
+    b: &mut FunctionBuilder<'_>,
+    sig: SigRef,
+    landing: ir::Block,
+) -> Result<(ir::ExceptionTable, ir::Block, Vec<Value>), CompileError> {
+    let missing = CompileError::Internal("a call of an unknown signature");
+    let returns = &b.func.dfg.signatures.get(sig).ok_or(missing)?.returns;
+    let returns: Vec<ir::Type> = returns.iter().map(|ret| ret.value_type).collect();
+    let next = b.create_block();
+    let returned: Vec<Value> = returns.iter().map(|ty| b.append_block_param(next, *ty)).collect();
+    let passed = (0..returns.len())
+        .map(|index| u32::try_from(index).map(BlockArg::TryCallRet))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| CompileError::TooLarge("a function type"))?;
+    let dfg = &mut b.func.dfg;
+    let normal = BlockCall::new(next, passed, &mut dfg.value_lists);
+    let caught = BlockCall::new(landing, [BlockArg::TryCallExn(0)], &mut dfg.value_lists);
+    let items = [ExceptionTableItem::Default(caught)];
+    let table = dfg.exception_tables.push(ExceptionTableData::new(sig, normal, items));
+    Ok((table, next, returned))
 }
 
 impl FuncEnv<'_> {
@@ -146,18 +173,39 @@ impl FuncEnv<'_> {
         } else {
             None
         };
-        let inst = match *callee {
-            Callee::Own(func) => {
+        let returned = match (*callee, self.landing) {
+            (Callee::Own(func), None) => {
                 let all = self.call_args(b, self.vmctx, args, ret_ptr);
-                b.ins().call(func, &all)
+                let inst = b.ins().call(func, &all);
+                b.inst_results(inst).to_vec()
             }
-            Callee::Other { sig, code, context } => {
+            (Callee::Other { sig, code, context }, None) => {
                 let all = self.call_args(b, context, args, ret_ptr);
-                b.ins().call_indirect(sig, code, &all)
+                let inst = b.ins().call_indirect(sig, code, &all);
+                b.inst_results(inst).to_vec()
+            }
+            // Inside a `try_table` the call has a handler, and ends its block.
+            (Callee::Own(func), Some(landing)) => {
+                let all = self.call_args(b, self.vmctx, args, ret_ptr);
+                let sig = b.func.dfg.ext_funcs.get(func).map(|data| data.signature);
+                let sig = sig.ok_or(CompileError::Internal("a call of an unknown function"))?;
+                let (table, next, returned) = handled(b, sig, landing)?;
+                b.ins().try_call(func, &all, table);
+                b.seal_block(next);
+                b.switch_to_block(next);
+                returned
+            }
+            (Callee::Other { sig, code, context }, Some(landing)) => {
+                let all = self.call_args(b, context, args, ret_ptr);
+                let (table, next, returned) = handled(b, sig, landing)?;
+                b.ins().try_call_indirect(code, &all, table);
+                b.seal_block(next);
+                b.switch_to_block(next);
+                returned
             }
         };
         let Some(ret_ptr) = ret_ptr else {
-            return Ok(b.inst_results(inst).to_vec());
+            return Ok(returned);
         };
         let mut results = Vec::with_capacity(ty.results().len());
         for (index, ty) in ty.results().iter().enumerate() {

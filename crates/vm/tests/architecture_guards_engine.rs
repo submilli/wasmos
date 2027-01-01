@@ -21,6 +21,7 @@ const ENGINE: &str = "wasmos-wasm-engine";
 const UNSAFE_ALLOWED: &[&str] = &[
     "crates/wasm-engine/src/entry.rs",
     "crates/wasm-engine/src/stack/aarch64.rs",
+    "crates/wasm-engine/src/stack/jump.rs",
     "crates/wasm-engine/src/stack/unix.rs",
     "crates/wasm-engine/src/stack/windows.rs",
     "crates/wasm-engine/src/stack/x86_64.rs",

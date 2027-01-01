@@ -101,6 +101,13 @@ impl Thread {
         made
     }
 
+    /// How many exceptions the thread keeps for its code: the ones a frame that is still
+    /// there has caught a reference to (`docs/wasm-engine.md` §7.6). None once the call
+    /// has returned.
+    pub fn exceptions_kept(&self) -> usize {
+        self.state.exceptions().len()
+    }
+
     /// The store of the thread.
     pub fn store(&self) -> &Store {
         self.state.store()

@@ -23,7 +23,10 @@ use crate::types::{AddrType, FuncType, GlobalType, Limits, MemoryType, RefType, 
 /// counts floats and its own type representation as features of the MVP.)
 ///
 /// `THREADS` is the atomic instructions and memories declared `shared`; the engine has the
-/// first and refuses the second by hand ([`memory_type`]).
+/// first and refuses the second by hand ([`memory_type`]). `EXCEPTIONS` is the proposal as
+/// it was standardized, with `exnref`; the instructions it replaced (`try`, `catch`,
+/// `rethrow`, `delegate`) are `LEGACY_EXCEPTIONS`, which is off. Where a reference to an
+/// exception may be is narrower than the proposal has it: [`ModuleDesc::restriction`].
 pub const FEATURES: WasmFeatures = WasmFeatures::MVP
     .union(WasmFeatures::MUTABLE_GLOBAL)
     .union(WasmFeatures::SIGN_EXTENSION)
@@ -35,7 +38,8 @@ pub const FEATURES: WasmFeatures = WasmFeatures::MVP
     .union(WasmFeatures::MEMORY64)
     .union(WasmFeatures::TAIL_CALL)
     .union(WasmFeatures::THREADS)
-    .union(WasmFeatures::SIMD);
+    .union(WasmFeatures::SIMD)
+    .union(WasmFeatures::EXCEPTIONS);
 
 /// A function body that has not been validated yet.
 pub(crate) struct Body<'a> {
@@ -58,6 +62,8 @@ fn ref_type(ty: wasmparser::RefType) -> Result<RefType, CompileError> {
         Ok(RefType::FuncRef)
     } else if ty == wasmparser::RefType::EXTERNREF {
         Ok(RefType::ExternRef)
+    } else if ty == wasmparser::RefType::EXNREF {
+        Ok(RefType::ExnRef)
     } else {
         Err(unsupported("this reference type"))
     }
@@ -69,6 +75,7 @@ fn heap_type(ty: HeapType) -> Result<RefType, CompileError> {
         HeapType::Abstract { shared: false, ty: AbstractHeapType::Extern } => {
             Ok(RefType::ExternRef)
         }
+        HeapType::Abstract { shared: false, ty: AbstractHeapType::Exn } => Ok(RefType::ExnRef),
         _ => Err(unsupported("this reference type")),
     }
 }
@@ -177,6 +184,11 @@ fn push_import(desc: &mut ModuleDesc, import: &wasmparser::Import<'_>) -> Result
             desc.imported_globals = desc.imported_globals.saturating_add(1);
             ImportKind::Global(ty)
         }
+        TypeRef::Tag(ty) => {
+            desc.tags.push(ty.func_type_idx);
+            desc.imported_tags = desc.imported_tags.saturating_add(1);
+            ImportKind::Tag(ty.func_type_idx)
+        }
         _ => return Err(unsupported("this kind of import")),
     };
     desc.imports.push(Import {
@@ -193,6 +205,7 @@ fn push_export(desc: &mut ModuleDesc, export: &wasmparser::Export<'_>) -> Result
         ExternalKind::Table => ExternKind::Table,
         ExternalKind::Memory => ExternKind::Memory,
         ExternalKind::Global => ExternKind::Global,
+        ExternalKind::Tag => ExternKind::Tag,
         _ => return Err(unsupported("this kind of export")),
     };
     desc.exports.push(Export { name: export.name.to_string(), kind, index: export.index });
@@ -282,6 +295,11 @@ fn section(desc: &mut ModuleDesc, payload: Payload<'_>) -> Result<(), CompileErr
                 let global = global.map_err(malformed)?;
                 desc.globals.push(global_type(&global.ty)?);
                 desc.global_inits.push(const_expr(&global.init_expr)?);
+            }
+        }
+        Payload::TagSection(reader) => {
+            for tag in reader {
+                desc.tags.push(tag.map_err(malformed)?.func_type_idx);
             }
         }
         Payload::ExportSection(reader) => {

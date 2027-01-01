@@ -7,6 +7,7 @@
 
 mod bulk;
 mod calls;
+mod exceptions;
 mod state;
 
 pub(crate) use state::Poll;
@@ -36,7 +37,7 @@ pub(crate) const FUNC_NAMESPACE: u32 = 0;
 pub(crate) fn value_type(ty: ValType) -> ir::Type {
     match ty {
         ValType::I32 => types::I32,
-        ValType::I64 | ValType::FuncRef | ValType::ExternRef => types::I64,
+        ValType::I64 | ValType::FuncRef | ValType::ExternRef | ValType::ExnRef => types::I64,
         ValType::F32 => types::F32,
         ValType::F64 => types::F64,
         ValType::V128 => types::I8X16,
@@ -118,6 +119,12 @@ pub(crate) struct FuncEnv<'m> {
     /// Whether the target ISA lowers `swizzle`, `shuffle`, `popcnt(I8X16)` and
     /// `sqmul_round_sat` natively (all arm64, and x86-64 with SSSE3).
     pub(crate) has_pshufb: bool,
+    /// Where an exception of a call goes: the landing of the innermost `try_table` of
+    /// this function that the code being translated is in (`translate/exceptions.rs`).
+    pub(crate) landing: Option<ir::Block>,
+    /// Where the function lists its references to exceptions for the runtime, and how
+    /// many bytes that is.
+    roots: Option<(ir::StackSlot, u32)>,
     sigs: HashMap<u32, SigRef>,
     funcs: HashMap<u32, FuncRef>,
     builtin_sigs: HashMap<u32, SigRef>,
@@ -150,6 +157,8 @@ impl<'m> FuncEnv<'m> {
             ret_ptr,
             has_round,
             has_pshufb,
+            landing: None,
+            roots: None,
             sigs: HashMap::new(),
             funcs: HashMap::new(),
             builtin_sigs: HashMap::new(),
@@ -202,6 +211,9 @@ impl<'m> FuncEnv<'m> {
                     }
                     wasmparser::ValType::Ref(r) if r == wasmparser::RefType::EXTERNREF => {
                         ValType::ExternRef
+                    }
+                    wasmparser::ValType::Ref(r) if r == wasmparser::RefType::EXNREF => {
+                        ValType::ExnRef
                     }
                     _ => return Err(CompileError::Internal("a block of an unsupported type")),
                 };

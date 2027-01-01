@@ -22,6 +22,7 @@ use crate::instance::InstanceData;
 use crate::memory::MemoryData;
 use crate::provider::{Ledger, MemoryProvider, StoreOptions};
 use crate::table::TableData;
+use crate::tag::{Tag, TagData};
 
 /// Every store of the process has its own number, so that a handle cannot be taken for one
 /// of a store that came after at the same address.
@@ -61,6 +62,7 @@ struct Objects {
     tables: Vec<Arc<TableData>>,
     memories: Vec<Arc<MemoryData>>,
     globals: Vec<Arc<GlobalData>>,
+    tags: Vec<Arc<TagData>>,
     /// The handle of each function that has one, by the address of its record.
     by_record: HashMap<usize, Handle>,
 }
@@ -256,5 +258,27 @@ impl Store {
 
     pub(crate) fn global(&self, handle: Handle) -> Result<Arc<GlobalData>, Error> {
         take(self.inner.id, &self.objects().globals, handle)
+    }
+
+    pub(crate) fn add_tag(&self, data: Arc<TagData>) -> Result<Handle, Error> {
+        put(self.inner.id, &mut self.objects().tags, data)
+    }
+
+    pub(crate) fn tag(&self, handle: Handle) -> Result<Arc<TagData>, Error> {
+        take(self.inner.id, &self.objects().tags, handle)
+    }
+
+    /// The word compiled code knows a tag of this store by (`layout::exception::TAG`):
+    /// never zero, and another for every tag.
+    pub(crate) fn tag_identity(&self, tag: Tag) -> Result<u64, Error> {
+        self.tag(tag.0)?;
+        Ok(u64::from(tag.0.index).saturating_add(1))
+    }
+
+    /// The tag compiled code knows by `identity`.
+    pub(crate) fn tag_by_identity(&self, identity: u64) -> Option<(Tag, Arc<TagData>)> {
+        let index = u32::try_from(identity.checked_sub(1)?).ok()?;
+        let data = self.objects().tags.get(usize::try_from(index).ok()?).cloned()?;
+        Some((Tag(Handle { store: self.inner.id, index }), data))
     }
 }
