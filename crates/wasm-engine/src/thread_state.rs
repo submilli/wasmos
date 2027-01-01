@@ -139,15 +139,26 @@ impl ThreadState {
     /// others on this thread. Refused past the engine's limit (`docs/wasm-engine.md` §6.6).
     pub(crate) fn enter(&self) -> Result<(), Error> {
         let limit = self.store.engine().config().entry_depth;
-        let entered = self.depth.fetch_update(Ordering::AcqRel, Ordering::Acquire, |depth| {
-            (depth < limit).then(|| depth.saturating_add(1))
-        });
-        entered.map(|_| ()).map_err(|_| Error::Trap(Trap::new(TrapCode::StackExhausted)))
+        let mut depth = self.depth.load(Ordering::Acquire);
+        while depth < limit {
+            let next = depth.saturating_add(1);
+            match self.depth.compare_exchange_weak(depth, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(()),
+                Err(now) => depth = now,
+            }
+        }
+        Err(Error::Trap(Trap::new(TrapCode::StackExhausted)))
     }
 
     /// Ends what [`enter`](Self::enter) counted.
     pub(crate) fn leave(&self) {
-        let _ = self.depth.fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
+        let mut depth = self.depth.load(Ordering::Acquire);
+        while let Some(next) = depth.checked_sub(1) {
+            match self.depth.compare_exchange_weak(depth, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => depth = now,
+            }
+        }
     }
 
     /// Records a trap and returns where the thread continues. Called by the fault handler,

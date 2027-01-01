@@ -216,11 +216,14 @@ impl Budget {
 impl Limiter for Budget {
     fn allow(&self, what: Allocation, bytes: u64) -> bool {
         let bytes_signed = bytes as i64;
-        let taken = self.left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
-            (left >= bytes_signed).then(|| left - bytes_signed)
-        });
-        self.asked.lock().unwrap().push((what, bytes, taken.is_ok()));
-        taken.is_ok()
+        // The tests ask from one host thread at a time.
+        let left = self.left.load(Ordering::Acquire);
+        let taken = left >= bytes_signed;
+        if taken {
+            self.left.store(left - bytes_signed, Ordering::Release);
+        }
+        self.asked.lock().unwrap().push((what, bytes, taken));
+        taken
     }
 
     fn release(&self, _: Allocation, bytes: u64) {

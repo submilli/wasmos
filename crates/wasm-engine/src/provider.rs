@@ -145,7 +145,13 @@ impl Ledger {
         let Some(limiter) = &self.limiter else { return };
         let kept = KINDS.iter().position(|kind| *kind == what).and_then(|at| self.allowed.get(at));
         if let Some(kept) = kept {
-            let _ = kept.fetch_update(Ordering::AcqRel, Ordering::Acquire, |kept| kept.checked_sub(bytes));
+            let mut now = kept.load(Ordering::Acquire);
+            while let Some(next) = now.checked_sub(bytes) {
+                match kept.compare_exchange_weak(now, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(seen) => now = seen,
+                }
+            }
         }
         if bytes > 0 {
             limiter.release(what, bytes);
