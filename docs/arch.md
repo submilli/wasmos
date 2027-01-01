@@ -1283,16 +1283,16 @@ Getting machine code, with `crates/vm/examples/compile_time.rs`, for the Go benc
 
 The native module of the Go benchmark is mostly the code and its table, 6 MiB of them.
 
-A dynamically linked program, Alpine 3.22's BusyBox with musl, on a 40 MB text file (SUB-2738). The applets are each a whole `wasmos run` of a container, seconds, the best of two, measured with the host loaded (a load average near 20); a call to a library and back is `micro/prog.c` of the issue, a loop of calls to a function of a shared library and of calls from the library back to a function of the program, nanoseconds a call:
+A dynamically linked program, Alpine 3.22's BusyBox with musl, on a 40 MB text file (SUB-2738, SUB-2772). The applets are each a whole `wasmos run` of a container, seconds, the best of seven interleaved runs on an idle Apple silicon host; a call to a library and back is a loop of calls to a function of a shared library and of calls from the library back to a function of the program, nanoseconds a call:
 
 | | compiled | own code |
 |---|---:|---:|
-| `gzip -c` | 2.32 | 1.20 |
-| `sha256sum` | 0.31 | 0.23 |
-| `wc` | 1.28 | 0.77 |
-| `sort` | 6.11 | 2.34 |
-| a call into a library | 7.0 | 2.0 |
-| a call back from it | 6.2 | 2.0 |
+| `gzip -c` | 1.20 | 0.59 |
+| `sha256sum` | 0.40 | 0.17 |
+| `wc` | 1.11 | 0.63 |
+| `sort` | 5.95 | 1.75 |
+| a call into a library | 6.9 | 1.7 |
+| a call back from it | 5.9 | 1.7 |
 
 Before every module was own code, the executable alone ran `wc` and `sort` in four times the time of compiled code, and a call into a library took 46 ns.
 
