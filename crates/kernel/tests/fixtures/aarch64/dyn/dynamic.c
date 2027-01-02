@@ -24,6 +24,9 @@ void greet_jump(jmp_buf, int);
 int greet_handle(int);
 int greet_signals(void);
 long greet_fault_resume(void);
+long greet_crash_store(volatile long *, long);
+long greet_crash_fault(long);
+long greet_crash_brk(long);
 
 static const char *name = "dynamic";
 const char *program_name(void) { return name; }
@@ -93,10 +96,43 @@ static int fault_resume(void) {
     return 0;
 }
 
+__attribute__((noinline)) long crash_caller_fault(void) {
+    puts("about to crash in libgreet");
+    fflush(stdout);
+    return greet_crash_fault(1) + 1;
+}
+
+__attribute__((noinline)) long crash_caller_leaf(void) {
+    puts("about to leaf crash in libgreet");
+    fflush(stdout);
+    return greet_crash_store((volatile long *)0x30000000, 42) + 1;
+}
+
+__attribute__((noinline)) long crash_caller_brk(void) {
+    puts("about to brk in libgreet");
+    fflush(stdout);
+    return greet_crash_brk(7) + 1;
+}
+
+__attribute__((noinline)) long crash_caller_plugin(int use_brk) {
+    void *plugin = dlopen("plugin.so", RTLD_NOW);
+    if (!plugin) _exit(2);
+    long (*fn)(long) = (long (*)(long))dlsym(plugin, use_brk ? "plugin_crash_brk" : "plugin_crash_fault");
+    if (!fn) _exit(3);
+    puts(use_brk ? "about to brk via plugin" : "about to crash via plugin");
+    fflush(stdout);
+    return fn(0) + 1;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "child")) return child();
     if (argc > 1 && !strcmp(argv[1], "fault")) return fault_resume();
+    if (argc > 1 && !strcmp(argv[1], "crash-fault")) return (int)crash_caller_fault();
+    if (argc > 1 && !strcmp(argv[1], "crash-leaf")) return (int)crash_caller_leaf();
+    if (argc > 1 && !strcmp(argv[1], "crash-brk")) return (int)crash_caller_brk();
+    if (argc > 1 && !strcmp(argv[1], "crash-plugin-fault")) return (int)crash_caller_plugin(0);
+    if (argc > 1 && !strcmp(argv[1], "crash-plugin-brk")) return (int)crash_caller_plugin(1);
 
     // Calls into the library and back, integer and floating-point arguments.
     long bias = 5;

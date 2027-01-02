@@ -57,3 +57,20 @@ __asm__(".text\n"
         "  add x0, x10, #1\n"
         "  ret\n"
         ".size greet_fault_resume, .-greet_fault_resume\n");
+
+// Crashes inside the shared library for crash-report tests (SUB-2771): a wild store in a
+// leaf function, a framed caller into it, and a `brk` instruction.
+__attribute__((noinline)) long greet_crash_store(volatile long *where, long value) {
+    *where = value;
+    return value + 1;
+}
+
+__attribute__((noinline)) long greet_crash_fault(long depth) {
+    volatile long *wild = (volatile long *)0x30000000;
+    return depth == 0 ? greet_crash_store(wild, 42) + 1 : greet_crash_fault(depth - 1) + 1;
+}
+
+__attribute__((noinline)) long greet_crash_brk(long x) {
+    __asm__ volatile("brk #0x42" : "+r"(x) : : "memory");
+    return x + 1;
+}

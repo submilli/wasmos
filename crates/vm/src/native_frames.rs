@@ -16,6 +16,8 @@ use std::ops::Deref;
 use wasmos_aarch64_aot::native::{Callee, Role, frames};
 use wasmtime::{FrameInfo, Module};
 
+use crate::backtrace::ProcessModuleEntry;
+
 /// A function of the guest's, as a report names a frame in it.
 #[derive(Clone, Debug)]
 pub(crate) struct Guest {
@@ -100,8 +102,9 @@ fn is_code(info: &FrameInfo) -> bool {
 }
 
 /// The frame of native code a host return address `ret` is behind, in whichever of the
-/// modules of `tables` has it: in a dynamically linked process the code of one module calls
-/// another's (`docs/arch.md` §8.17).
+/// process's modules in `tables` has it: in a dynamically linked process the code of one
+/// module calls another's directly, without putting every intermediate module in the
+/// engine's backtrace (`docs/arch.md` §8.17).
 fn caller(tables: &[Table], ret: usize) -> Option<Shown<'static>> {
     let at = ret.checked_sub(4)?;
     tables.iter().find_map(|table| {
@@ -114,11 +117,23 @@ fn caller(tables: &[Table], ret: usize) -> Option<Shown<'static>> {
 }
 
 /// The frames a report shows for the engine's `frames`, the youngest first.
-pub(crate) fn shown(frames: &[FrameInfo]) -> Vec<Shown<'_>> {
+///
+/// `modules` holds every module loaded in the process so host return addresses into caller
+/// or callee shared libraries can be resolved even when those modules do not appear in the
+/// engine's own backtrace (for instance a `brk` thunk belonging to the executable called
+/// from a shared library, or an executable/library jumped through directly).
+pub(crate) fn shown<'a>(frames: &'a [FrameInfo], modules: &[ProcessModuleEntry]) -> Vec<Shown<'a>> {
     let mut tables: Vec<Table> = Vec::new();
     for frame in frames.iter().filter(|frame| frame.func_name().and_then(Role::named).is_some()) {
         if !tables.iter().any(|table| Module::same(&table.module, frame.module())) {
             tables.push(Table::of(frame.module()));
+        }
+    }
+    if !tables.is_empty() {
+        for entry in modules {
+            if !tables.iter().any(|table| Module::same(&table.module, &entry.module)) {
+                tables.push(Table::of(&entry.module));
+            }
         }
     }
     let mut out = Vec::with_capacity(frames.len());
@@ -144,7 +159,10 @@ pub(crate) fn shown(frames: &[FrameInfo]) -> Vec<Shown<'_>> {
         // and in no record; in any other, the register is the function's own return from a
         // call it made, or what its first record holds as well.
         if let Some(link) = stack.link().filter(|&link| code && returns.first() != Some(&link)) {
-            if let Some(shown) = caller(link).filter(|shown| shown.func_index() != here.unwrap_or(u32::MAX)) {
+            let same_func = |shown: &Shown<'_>| {
+                Module::same(shown.info.module(), module) && Some(shown.func_index()) == here
+            };
+            if let Some(shown) = caller(link).filter(|shown| !same_func(shown)) {
                 out.push(shown);
             }
         }

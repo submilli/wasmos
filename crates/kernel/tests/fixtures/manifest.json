@@ -542,8 +542,8 @@
     },
     {
       "path": "aarch64/dyn/dynamic.elf",
-      "sha256": "55e74d2908016fcace791683296a1cbfa80189e54a2eea382e4e4227d261976a",
-      "size": 9256,
+      "sha256": "1e0ed2e1b8f123531f6e4cfe60fa1bd1b10f27fe90b7653383b58ea6fbbce437",
+      "size": 10672,
       "abi_major": 2,
       "source": "aarch64/dyn/dynamic.c",
       "expected": "aarch64/dyn/dynamic.expected",
@@ -552,8 +552,8 @@
     },
     {
       "path": "aarch64/dyn/dynamicfixed.elf",
-      "sha256": "df0a5bf92e0c14528a24925f34481bdb66636fa125c393b63cd176092aa1dce4",
-      "size": 9160,
+      "sha256": "4eb53d898aedd475e6b83766681ae7987460636ca1f30accbc32295eedb58949",
+      "size": 10592,
       "abi_major": 2,
       "source": "aarch64/dyn/dynamic.c",
       "expected": "aarch64/dyn/dynamic.expected",
@@ -581,8 +581,8 @@
     },
     {
       "path": "aarch64/dyn/libgreet.elf",
-      "sha256": "1db6e529439c386383b7d309367c169419ec5baca0b45d906dc34d4868b2df18",
-      "size": 5296,
+      "sha256": "bc003126132ed71141864518f084fa083ec2593d57a65e48074bc0c1962101fe",
+      "size": 5744,
       "abi_major": 2,
       "source": "aarch64/dyn/libgreet.c",
       "object": true,
@@ -591,8 +591,8 @@
     },
     {
       "path": "aarch64/dyn/plugin.elf",
-      "sha256": "ab55840107db1ab55cb47f8a36b709fc21788b2b63c772fdfd6e1d1a23eebcdd",
-      "size": 3408,
+      "sha256": "fc6804d794068b57faa4bbffe122212209f44e7d20c48ba4504233103bc509bd",
+      "size": 3856,
       "abi_major": 2,
       "source": "aarch64/dyn/plugin.c",
       "object": true,

@@ -117,7 +117,7 @@ pub(crate) fn symbolize_wasm_backtrace(
     let mut out = Vec::new();
     let mut truncated = raw_frames.len() >= ENGINE_BACKTRACE_MAX_FRAMES;
 
-    for shown in crate::native_frames::shown(raw_frames) {
+    for shown in crate::native_frames::shown(raw_frames, modules) {
         let frame = &*shown.info;
         let (module_id, module_path) =
             resolve_module_id_and_path(modules, frame.module(), fallback_exe);

@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use support::{BaseImage, OsConfig, RunOutput, new_host, run_os_blocking, strs};
-use wasmos_vm::{Host, HostConfig};
+use wasmos_abi::signal::{SIGSEGV, SIGTRAP};
+use wasmos_vm::{CrashReason, CrashReport, Host, HostConfig};
 
 const LINKER: &str = "/lib/ld-musl-aarch64.so.1";
 
@@ -190,4 +191,163 @@ fn fault_handler_can_retry_and_skip_in_a_shared_library() {
     let want = "libgreet: loaded\nprogram: constructors\nlibgreet fault resume: faults 2, returned 0x201\n\
                 program: destructors\nlibgreet: unloaded\nstatus 0\n";
     assert_eq!(run(&new_host(), &["/bin/dynamic", "fault"]), want);
+}
+
+/// `(module, func_name, func_offset)` for every frame of `crash`, youngest first.
+fn crash_frames(crash: &CrashReport) -> Vec<(&str, &str, u64)> {
+    crash
+        .frames
+        .iter()
+        .map(|f| {
+            (
+                f.module.as_deref().unwrap_or("?"),
+                f.func_name.as_deref().unwrap_or("?"),
+                f.func_offset.unwrap_or(u64::MAX),
+            )
+        })
+        .collect()
+}
+
+/// Asserts that `crash`'s frames start with `prefix`, pass through `ld-musl`, and end at
+/// `entry_module`'s `__a64_enter`.
+fn assert_crash_frames(crash: &CrashReport, prefix: &[(&str, &str, u64)], entry_module: &str) {
+    let got = crash_frames(crash);
+    assert_eq!(got.get(..prefix.len()), Some(prefix), "full backtrace: {got:#?}");
+    let tail = got.get(prefix.len()..).unwrap_or(&[]);
+    assert!(tail.iter().any(|&(m, _, _)| m == LINKER), "expected {LINKER} in tail: {got:#?}");
+    assert_eq!(tail.last().copied(), Some((entry_module, "__a64_enter", 0)), "full backtrace: {got:#?}");
+}
+
+/// A crash (wild store or `brk`) inside a shared library names the library's functions and
+/// the program's callers below them, in both own code and compiled code (`SUB-2771`).
+#[test]
+fn crash_in_a_shared_library_reports_library_and_program_frames() {
+    let host = new_host();
+
+    // Framed and leaf functions in `libgreet.so` ending in a wild store (`SIGSEGV`).
+    let out = run_in(&host, root(), &["/bin/dynamic", "crash-fault"]);
+    assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("crash-fault: expected crash report"));
+    assert_eq!(crash.signal, SIGSEGV);
+    assert_eq!(crash.reason, CrashReason::MemoryOutOfBounds);
+    assert_eq!(crash.fault_address, Some(0x3000_0000));
+    assert_crash_frames(
+        crash,
+        &[
+            ("/usr/lib/libgreet.so", "greet_crash_store", 8),
+            ("/usr/lib/libgreet.so", "greet_crash_fault", 32),
+            ("/usr/lib/libgreet.so", "greet_crash_fault", 16),
+            ("/bin/dynamic", "crash_caller_fault", 40),
+            ("/bin/dynamic", "main", 1428),
+        ],
+        "/bin/dynamic",
+    );
+
+    // A frameless leaf in `libgreet.so` called directly from the program: its caller comes
+    // from the link register rather than a host stack record.
+    let out = run_in(&host, root(), &["/bin/dynamic", "crash-leaf"]);
+    assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("crash-leaf: expected crash report"));
+    assert_eq!(crash.signal, SIGSEGV);
+    assert_eq!(crash.reason, CrashReason::MemoryOutOfBounds);
+    assert_eq!(crash.fault_address, Some(0x3000_0000));
+    assert_crash_frames(
+        crash,
+        &[
+            ("/usr/lib/libgreet.so", "greet_crash_store", 8),
+            ("/bin/dynamic", "crash_caller_leaf", 44),
+            ("/bin/dynamic", "main", 1436),
+        ],
+        "/bin/dynamic",
+    );
+
+    // A `brk` in `libgreet.so` calls the executable's trap helper stub, so `libgreet.so` is
+    // absent from the engine's own frames and must be found in the process's loaded modules.
+    let out = run_in(&host, root(), &["/bin/dynamic", "crash-brk"]);
+    assert_eq!(out.exit_code, 128 + i32::from(SIGTRAP));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("crash-brk: expected crash report"));
+    assert_eq!(crash.signal, SIGTRAP);
+    assert_crash_frames(
+        crash,
+        &[
+            ("/usr/lib/libgreet.so", "greet_crash_brk", 0),
+            ("/bin/dynamic", "crash_caller_brk", 40),
+            ("/bin/dynamic", "main", 1444),
+        ],
+        "/bin/dynamic",
+    );
+}
+
+/// Crashes spanning a `dlopen`ed intermediate library (`plugin.so` -> `libgreet.so`) and
+/// programs launched through the dynamic linker as a command resolve frames across every
+/// loaded module (`SUB-2771`).
+#[test]
+fn crash_across_dlopen_library_and_linker_reports_every_module() {
+    let host = new_host();
+
+    let out = run_in(&host, root(), &["/bin/dynamic", "crash-plugin-fault"]);
+    assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("crash-plugin-fault: expected crash report"));
+    assert_eq!(crash.signal, SIGSEGV);
+    assert_eq!(crash.reason, CrashReason::MemoryOutOfBounds);
+    assert_eq!(crash.fault_address, Some(0x3000_0000));
+    assert_crash_frames(
+        crash,
+        &[
+            ("/usr/lib/libgreet.so", "greet_crash_store", 8),
+            ("/usr/lib/libgreet.so", "greet_crash_fault", 32),
+            ("/usr/lib/plugin.so", "plugin_crash_fault", 8),
+            ("/bin/dynamic", "crash_caller_plugin", 120),
+            ("/bin/dynamic", "main", 1456),
+        ],
+        "/bin/dynamic",
+    );
+
+    let out = run_in(&host, root(), &["/bin/dynamic", "crash-plugin-brk"]);
+    assert_eq!(out.exit_code, 128 + i32::from(SIGTRAP));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("crash-plugin-brk: expected crash report"));
+    assert_eq!(crash.signal, SIGTRAP);
+    assert_crash_frames(
+        crash,
+        &[
+            ("/usr/lib/libgreet.so", "greet_crash_brk", 0),
+            ("/usr/lib/plugin.so", "plugin_crash_brk", 8),
+            ("/bin/dynamic", "crash_caller_plugin", 120),
+            ("/bin/dynamic", "main", 1456),
+        ],
+        "/bin/dynamic",
+    );
+
+    // Launched via `ld-musl`: `/bin/dynamic` itself is a mapped object, not the main module.
+    let out = run_in(&host, root(), &[LINKER, "/bin/dynamic", "crash-fault"]);
+    assert_eq!(out.exit_code, 128 + i32::from(SIGSEGV));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("linker crash-fault: expected crash report"));
+    assert_eq!(crash.signal, SIGSEGV);
+    assert_eq!(crash.reason, CrashReason::MemoryOutOfBounds);
+    assert_eq!(crash.fault_address, Some(0x3000_0000));
+    assert_crash_frames(
+        crash,
+        &[
+            ("/usr/lib/libgreet.so", "greet_crash_store", 8),
+            ("/usr/lib/libgreet.so", "greet_crash_fault", 32),
+            ("/usr/lib/libgreet.so", "greet_crash_fault", 16),
+            ("/bin/dynamic", "crash_caller_fault", 40),
+            ("/bin/dynamic", "main", 1428),
+        ],
+        LINKER,
+    );
+
+    let out = run_in(&host, root(), &[LINKER, "/bin/dynamic", "crash-brk"]);
+    assert_eq!(out.exit_code, 128 + i32::from(SIGTRAP));
+    let crash = out.main_crash().unwrap_or_else(|| panic!("linker crash-brk: expected crash report"));
+    assert_eq!(crash.signal, SIGTRAP);
+    assert_crash_frames(
+        crash,
+        &[
+            ("/usr/lib/libgreet.so", "greet_crash_brk", 0),
+            ("/bin/dynamic", "crash_caller_brk", 40),
+            ("/bin/dynamic", "main", 1444),
+        ],
+        LINKER,
+    );
 }
