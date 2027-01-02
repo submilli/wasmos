@@ -47,6 +47,16 @@ fn broken_pipe(ctx: &mut SyscallCtx<'_>, written: usize) -> SyscallOutcome {
 }
 
 pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> SyscallOutcome {
+    read_single(ctx, fd, buf, count, false)
+}
+
+pub(super) fn read_single(
+    ctx: &mut SyscallCtx<'_>,
+    fd: i32,
+    buf: u64,
+    count: u64,
+    nonblock_stream: bool,
+) -> SyscallOutcome {
     let max_len = usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20);
     let (ofd_id, kind, status_flags, ofd_wq) =
         match lookup_or_pinned_ofd_with_wq(ctx.kernel, ctx.tid, fd) {
@@ -159,7 +169,7 @@ pub fn sys_read(ctx: &mut SyscallCtx<'_>, fd: i32, buf: u64, count: u64) -> Sysc
         }
         return SyscallOutcome::ok(i64::try_from(chunk.len()).unwrap_or(0));
     }
-    if (status_flags & O_NONBLOCK) != 0 {
+    if nonblock_stream || (status_flags & O_NONBLOCK) != 0 {
         return SyscallOutcome::err(Errno::Eagain);
     }
     // As on Linux, a pending signal ends a read only when it has to wait.

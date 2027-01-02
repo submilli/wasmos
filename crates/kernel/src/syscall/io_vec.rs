@@ -6,7 +6,7 @@ use wasmos_abi::Errno;
 use wasmos_abi::linux::{O_ACCMODE, O_APPEND, O_RDWR, O_WRONLY};
 use wasmos_abi::wire::IoVec;
 
-use super::{lookup_ofd, sys_read, write_single_step};
+use super::{lookup_ofd, read_single, write_single_step};
 use crate::fd::{OpenFileKind, VfsFileTarget};
 use crate::syscall::fs_async::{
     AsyncFsStep, acquire_ofd_pos, dispatch_bind_read_at, dispatch_bind_write_chunk,
@@ -249,7 +249,7 @@ fn iov_transfer(
         let (step, next_cur_off) = if is_write {
             write_single_step(ctx, fd, iov.iov_base, iov.iov_len, cur_off)
         } else {
-            (sys_read(ctx, fd, iov.iov_base, iov.iov_len), 0)
+            (read_single(ctx, fd, iov.iov_base, iov.iov_len, total > 0), 0)
         };
         match step {
             SyscallOutcome::Done(n) if n >= 0 => {

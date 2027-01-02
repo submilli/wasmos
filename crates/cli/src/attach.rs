@@ -74,11 +74,15 @@ impl DetachScanner {
 }
 
 #[cfg(unix)]
-enum OutboundFrame {
-    Stdin(Vec<u8>),
-    StdinEof,
-    Resize(WinSizeSpec),
+enum StdinFrame {
+    Data(Vec<u8>),
+    Eof,
 }
+
+/// Bounded queue depth (16 × 4 KiB = 64 KiB, matching `CONSOLE_STREAM_CAPACITY`) so piping
+/// large files into daemon-backed `wasmos run -i` applies back-pressure on host stdin.
+#[cfg(unix)]
+const STDIN_QUEUE_CHUNKS: usize = 16;
 
 /// Streams stdout, stderr, stdin, terminal resize events, and proxied host signals across an
 /// [`AttachedStream`] until the OS exits or the user detaches (`Ctrl-P Ctrl-Q` on a raw TTY).
@@ -93,12 +97,14 @@ pub(crate) async fn pump_attached_console(
 ) -> Result<AttachOutcome, String> {
     let stdin_open = attached.stdin_open;
     let (mut reader, mut writer) = attached.into_split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundFrame>();
+    let (stdin_tx, stdin_rx) = mpsc::channel::<StdinFrame>(STDIN_QUEUE_CHUNKS);
+    let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<WinSizeSpec>();
     let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<u8>();
     let (detach_tx, mut detach_rx) = oneshot::channel::<()>();
 
     signals.attach_channel(sig_tx);
 
+    let mut stdin_rx_opt = (attach_stdin && stdin_open).then_some(stdin_rx);
     let writer_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -111,14 +117,27 @@ pub(crate) async fn pump_attached_console(
                         break;
                     }
                 }
-                maybe_frame = out_rx.recv() => {
-                    let Some(frame) = maybe_frame else {
+                maybe_ws = resize_rx.recv() => {
+                    let Some(ws) = maybe_ws else {
                         break;
                     };
+                    if writer.send_resize(ws).await.is_err() {
+                        break;
+                    }
+                }
+                maybe_stdin = async {
+                    match &mut stdin_rx_opt {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(frame) = maybe_stdin else {
+                        stdin_rx_opt = None;
+                        continue;
+                    };
                     let res = match frame {
-                        OutboundFrame::Stdin(data) => writer.send_stdin(&data).await,
-                        OutboundFrame::StdinEof => writer.send_stdin_eof().await,
-                        OutboundFrame::Resize(ws) => writer.send_resize(ws).await,
+                        StdinFrame::Data(data) => writer.send_stdin(&data).await,
+                        StdinFrame::Eof => writer.send_stdin_eof().await,
                     };
                     if res.is_err() {
                         break;
@@ -129,37 +148,37 @@ pub(crate) async fn pump_attached_console(
     });
 
     if attach_stdin && stdin_open {
-        let stdin_tx = out_tx.clone();
         std::thread::spawn(move || {
             let mut stdin = io::stdin();
             let mut buf = [0_u8; 4096];
             let mut scanner = DetachScanner::default();
+            let mut detached = false;
             loop {
                 match stdin.read(&mut buf) {
                     Ok(0) => {
                         if allow_detach_keys {
                             if let Some(pending) = scanner.flush_pending() {
-                                let _ = stdin_tx.send(OutboundFrame::Stdin(vec![pending]));
+                                let _ = stdin_tx.blocking_send(StdinFrame::Data(vec![pending]));
                             }
                         }
-                        let _ = stdin_tx.send(OutboundFrame::StdinEof);
                         break;
                     }
                     Ok(n) => {
                         let chunk = buf.get(..n).unwrap_or(&[]);
                         if allow_detach_keys {
-                            let (forward, detached) = scanner.feed(chunk);
+                            let (forward, got_detach) = scanner.feed(chunk);
                             if !forward.is_empty()
-                                && stdin_tx.send(OutboundFrame::Stdin(forward)).is_err()
+                                && stdin_tx.blocking_send(StdinFrame::Data(forward)).is_err()
                             {
                                 break;
                             }
-                            if detached {
+                            if got_detach {
+                                detached = true;
                                 let _ = detach_tx.send(());
                                 break;
                             }
                         } else if stdin_tx
-                            .send(OutboundFrame::Stdin(chunk.to_vec()))
+                            .blocking_send(StdinFrame::Data(chunk.to_vec()))
                             .is_err()
                         {
                             break;
@@ -169,13 +188,17 @@ pub(crate) async fn pump_attached_console(
                     Err(_) => break,
                 }
             }
+            if !detached {
+                let _ = stdin_tx.blocking_send(StdinFrame::Eof);
+            }
         });
     } else {
+        drop(stdin_tx);
         drop(detach_tx);
     }
 
     let resize_task = raw_tty.then(|| {
-        let resize_tx = out_tx.clone();
+        let resize_tx = resize_tx.clone();
         tokio::spawn(async move {
             let mut prev = initial_winsize;
             let mut winch =
@@ -191,7 +214,7 @@ pub(crate) async fn pump_attached_console(
                 let cur = query_host_winsize();
                 if cur != prev {
                     prev = cur;
-                    if resize_tx.send(OutboundFrame::Resize(cur.into())).is_err() {
+                    if resize_tx.send(cur.into()).is_err() {
                         return;
                     }
                 }

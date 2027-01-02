@@ -10,13 +10,14 @@ use wasmos_abi::linux::{
     ICANON, O_NONBLOCK, O_RDWR, POLLHUP, POLLIN, POLLOUT,
 };
 use wasmos_abi::syscalls::nr;
+use wasmos_abi::wire::IoVec;
 
 use crate::console::{
     CONSOLE_STREAM_CAPACITY, ConsoleReader, ConsoleState, ConsoleStreams, ConsoleWriter,
     console_input, console_output,
 };
 use crate::fd::{FdEntry, OpenFileKind, poll_fd_revents};
-use crate::mem::GuestMem;
+use crate::mem::{GuestMem, GuestMemExt};
 use crate::syscall::SyscallHarness;
 use crate::syscall::seam::SyscallOutcome;
 use crate::tty::pty::PTY_INPUT_CAP;
@@ -229,4 +230,35 @@ fn terminal_echo_and_output_go_to_the_stdout_stream() {
     assert_eq!(read(&mut h, 0, 16), Ok(b"hi\n".to_vec()));
     assert_eq!(write(&mut h, 2, b"ok\n"), SyscallOutcome::ok(3));
     assert_eq!(out.try_recv(), Some(b"hi\r\nok\r\n".to_vec()));
+}
+
+#[test]
+fn readv_on_open_stdin_returns_partial_without_blocking_on_next_iov() {
+    let mut h = SyscallHarness::new();
+    let (writer, _out) = streamed_stdin(&mut h, false);
+    assert_eq!(writer.try_write(b"four"), Ok(4));
+    h.kernel.flush_net_wakes();
+
+    // Matches musl `__stdio_read`: `iov[0]` fills completely while `iov[1]` finds the open
+    // stdin stream empty; `readv` must return 4 immediately instead of blocking for more input.
+    let b0 = h.alloc(4);
+    let b1 = h.alloc(64);
+    let iov = h.alloc(32);
+    assert_eq!(h.mem.write_struct(iov, &IoVec { iov_base: b0, iov_len: 4 }), Ok(()));
+    assert_eq!(
+        h.mem.write_struct(iov.saturating_add(16), &IoVec { iov_base: b1, iov_len: 64 }),
+        Ok(())
+    );
+    h.begin();
+    assert_eq!(h.step_nr(nr::READV, &[0, iov, 2]), SyscallOutcome::ok(4));
+    assert_eq!(h.mem.read_bytes(b0, 4), Ok(b"four".to_vec()));
+
+    // With no buffered bytes and the writer still open, a subsequent `readv` blocks until data
+    // or EOF arrives.
+    h.begin();
+    assert_eq!(h.step_nr(nr::READV, &[0, iov, 2]), SyscallOutcome::Block);
+    writer.close();
+    h.kernel.flush_net_wakes();
+    h.begin();
+    assert_eq!(h.step_nr(nr::READV, &[0, iov, 2]), SyscallOutcome::ok(0));
 }
