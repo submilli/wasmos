@@ -10,8 +10,8 @@
 //! and the module's description. The translator lowers each function to Cranelift IR only
 //! when the engine asks for it, so that part is in `compile_ns`, with the engine's own work.
 //! For a module `analyse_ns` is 0. No cache is used, in memory or on disk, and
-//! `compiled_bytes` is the size of the serialized module, as the disk cache would store it.
-//! With `OUT`, the serialized module is written there: an ELF file `llvm-objdump -d` reads.
+//! `compiled_bytes` is the size of the compiled module as the disk cache would store it
+//! (`Module::save`). With `OUT`, that file is written there.
 
 #![forbid(unsafe_code)]
 
@@ -35,7 +35,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let (module, _) = host.compile(&bytes).map_err(|e| format!("{e:?}"))?;
     let total_ns = start.elapsed().as_nanos();
-    let compiled = module.serialize()?;
+    let mut compiled = Vec::new();
+    module.save(&mut compiled)?;
     if let Some(out) = std::env::args().nth(2) {
         std::fs::write(out, &compiled)?;
     }

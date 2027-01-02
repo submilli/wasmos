@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use wasmos_wasm_compile::layout::{func_ref, imported_func, instance, GlobalPlace, InstanceLayout};
 use wasmos_wasm_compile::{
-    AddrType, ConstExpr, ConstOp, DataKind, ElementItems, ElementKind, ImportKind, ModuleDesc,
+    AddrType, ConstExpr, ConstOp, DataKind, ElementItems, ElementKind, ElementSegment, ModuleDesc,
     TrapCode,
 };
 
@@ -17,7 +17,7 @@ use crate::cells::Cells;
 use crate::context::Context;
 use crate::entry;
 use crate::error::Error;
-use crate::func::{Func, FuncData};
+use crate::func::FuncData;
 use crate::global::{Global, GlobalData};
 use crate::instance::{Extern, InstanceData};
 use crate::memory::{Memory, MemoryData};
@@ -28,87 +28,38 @@ use crate::table::{Table, TableData};
 use crate::tag::{Tag, TagData};
 use crate::trap::Trap;
 
+mod resolve;
+
+use resolve::{resolve, Imports};
+
 const LAYOUT: Error = Error::Internal("the instance layout does not match the module");
 
-/// What a module's imports resolved to.
-#[derive(Default)]
-struct Imports {
-    funcs: Vec<(Func, Arc<FuncData>)>,
-    tables: Vec<(Table, Arc<TableData>)>,
-    memories: Vec<(Memory, Arc<MemoryData>)>,
-    globals: Vec<(Global, Arc<GlobalData>)>,
-    tags: Vec<(Tag, Arc<TagData>)>,
+/// `ok_or(LAYOUT)` that makes no error where there is none: it is asked several times for
+/// every function of a module, in every instance.
+trait OrLayout<T> {
+    fn or_layout(self) -> Result<T, Error>;
 }
 
-fn mismatch(module: &str, name: &str) -> Error {
-    Error::Link(format!("incompatible import type for {module}.{name}"))
-}
-
-/// Checks each import against what the module declares.
-fn resolve(store: &Store, module: &Module, given: &[Extern]) -> Result<Imports, Error> {
-    let desc = module.desc();
-    if given.len() != desc.imports.len() {
-        return Err(Error::Link(format!(
-            "the module has {} imports and was given {}",
-            desc.imports.len(),
-            given.len()
-        )));
-    }
-    let mut imports = Imports::default();
-    for (import, given) in desc.imports.iter().zip(given) {
-        let wrong = || mismatch(&import.module, &import.name);
-        match (&import.kind, given) {
-            (ImportKind::Func(ty), Extern::Func(func)) => {
-                let data = store.func(func.0)?;
-                let wanted = module.type_info(*ty).ok_or(LAYOUT)?;
-                if data.ty.id != wanted.id {
-                    return Err(wrong());
-                }
-                imports.funcs.push((*func, data));
-            }
-            (ImportKind::Table(ty), Extern::Table(table)) => {
-                let data = store.table(table.0)?;
-                if !data.ty().satisfies(ty) {
-                    return Err(wrong());
-                }
-                imports.tables.push((*table, data));
-            }
-            (ImportKind::Memory(ty), Extern::Memory(memory)) => {
-                let data = store.memory(memory.0)?;
-                if !data.ty().satisfies(ty) {
-                    return Err(wrong());
-                }
-                imports.memories.push((*memory, data));
-            }
-            (ImportKind::Global(ty), Extern::Global(global)) => {
-                let data = store.global(global.0)?;
-                // A global is of a thread or it is not: code that reads the one cannot be
-                // given the other (`docs/wasm-engine.md` §3.8).
-                let at = index(imports.globals.len())?;
-                let scoped = matches!(module.layout().global(at), Some(GlobalPlace::Thread(_)));
-                if data.ty() != *ty || data.slot().is_some() != scoped {
-                    return Err(wrong());
-                }
-                imports.globals.push((*global, data));
-            }
-            (ImportKind::Tag(ty), Extern::Tag(tag)) => {
-                let data = store.tag(tag.0)?;
-                // A tag is matched by its type, and is then the tag it was given: what it
-                // throws, the one that exported it catches.
-                if desc.types.get(usize::try_from(*ty).map_err(|_| LAYOUT)?) != Some(&data.ty) {
-                    return Err(wrong());
-                }
-                imports.tags.push((*tag, data));
-            }
-            _ => return Err(wrong()),
+impl<T> OrLayout<T> for Option<T> {
+    #[inline]
+    fn or_layout(self) -> Result<T, Error> {
+        match self {
+            Some(value) => Ok(value),
+            None => Err(LAYOUT),
         }
     }
-    Ok(imports)
+}
+
+/// Whether a segment's elements go to its table with no list of them in between: an active
+/// segment of functions is dropped once it is applied, and it can be every function of a
+/// module, in every instance of it a process has and has again after a fork.
+fn written_directly(segment: &ElementSegment) -> bool {
+    matches!(segment.kind, ElementKind::Active { .. }) && matches!(segment.items, ElementItems::Funcs(_))
 }
 
 fn put(context: &Context, offset: Option<i32>, value: usize) -> Result<(), Error> {
     let value = u64::try_from(value).map_err(|_| LAYOUT)?;
-    context.set(offset.ok_or(LAYOUT)?, value).ok_or(LAYOUT)
+    context.set(offset.or_layout()?, value).or_layout()
 }
 
 fn after(offset: Option<i32>, bytes: i32) -> Option<i32> {
@@ -143,7 +94,7 @@ fn eval_const(
             }
             ConstOp::RefNull(_) => stack.push([0, 0]),
             ConstOp::RefFunc(func) => {
-                let record = record_of(func).ok_or(LAYOUT)?;
+                let record = record_of(func).or_layout()?;
                 stack.push([u64::try_from(record).map_err(|_| LAYOUT)?, 0]);
             }
             ConstOp::I32Add | ConstOp::I32Sub | ConstOp::I32Mul => {
@@ -215,8 +166,8 @@ fn fill(
     let (desc, layout): (&ModuleDesc, &InstanceLayout) = (module.desc(), module.layout());
     put(context, Some(instance::BUILTINS), entry::builtins_address())?;
     for (at, info) in module.types().iter().enumerate() {
-        let offset = layout.type_id(index(at)?).ok_or(LAYOUT)?;
-        context.set(offset, info.id).ok_or(LAYOUT)?;
+        let offset = layout.type_id(index(at)?).or_layout()?;
+        context.set(offset, info.id).or_layout()?;
     }
     for (at, (_, func)) in imports.funcs.iter().enumerate() {
         let offset = layout.imported_func(index(at)?);
@@ -238,33 +189,45 @@ fn fill(
     // initializer sees them populated.
     for func in layout.escaping_funcs() {
         let record = layout.func_ref(*func);
-        let ty = module.func_type_info(*func).ok_or(LAYOUT)?;
-        put(context, after(record, func_ref::CODE), module.func_address(*func).ok_or(LAYOUT)?)?;
+        let ty = module.func_type_info(*func).or_layout()?;
+        put(context, after(record, func_ref::CODE), module.func_address(*func).or_layout()?)?;
         put(context, after(record, func_ref::CONTEXT), context.address())?;
-        context.set(after(record, func_ref::TYPE_ID).ok_or(LAYOUT)?, ty.id).ok_or(LAYOUT)?;
+        context.set(after(record, func_ref::TYPE_ID).or_layout()?, ty.id).or_layout()?;
     }
     let global_cell = |g| global_in(store, context, layout, imports, g);
     let record_of = |f| record_in(context, layout, imports, f);
+    // The globals of a thread that the module defines: where each has its place, and the
+    // value every thread starts with.
+    let mut scoped: Vec<(i32, [u64; 2])> = Vec::new();
     for (at, init) in
         (0..desc.globals.len()).zip(imported_then(&imports.globals, &desc.global_inits))
     {
-        match (layout.global(index(at)?).ok_or(LAYOUT)?, init) {
+        match (layout.global(index(at)?).or_layout()?, init) {
             // The address of the cell, or for a global of a thread its place in a
             // thread's block.
             (GlobalPlace::Indirect(offset) | GlobalPlace::Thread(offset), Init::Imported(data)) => {
-                context.set(offset, data.address().ok_or(LAYOUT)?).ok_or(LAYOUT)?;
+                context.set(offset, data.address().or_layout()?).or_layout()?;
             }
             (GlobalPlace::Inline(offset), Init::Defined(expr)) => {
                 let cell = eval_const(expr, &global_cell, &record_of)?;
-                context.set_pair(offset, cell).ok_or(LAYOUT)?;
+                context.set_pair(offset, cell).or_layout()?;
             }
-            // A global of a thread that the module defines: the store gives it a place,
-            // and every thread of the store starts with its initial value there.
+            // A global of a thread that the module defines: the store gives it a place
+            // below, and every thread of the store starts with its initial value there.
             (GlobalPlace::Thread(offset), Init::Defined(expr)) => {
-                let slot = store.add_scoped(eval_const(expr, &global_cell, &record_of)?)?;
-                context.set(offset, Cells::offset(slot)).ok_or(LAYOUT)?;
+                scoped.push((offset, eval_const(expr, &global_cell, &record_of)?));
             }
             _ => return Err(LAYOUT),
+        }
+    }
+    // One after the other in a thread's block, in the order of their indices: a body of
+    // machine code can reach all of them from the place of the first
+    // (`docs/wasm-engine.md` §3.8).
+    if !scoped.is_empty() {
+        let initial: Vec<[u64; 2]> = scoped.iter().map(|(_, value)| *value).collect();
+        let first = store.add_scoped_run(&initial, layout.defined_thread_cell())?;
+        for (slot, (offset, _)) in (first..).zip(&scoped) {
+            context.set(*offset, Cells::offset(slot)).or_layout()?;
         }
     }
     Ok(())
@@ -318,8 +281,9 @@ pub(crate) fn instantiate(
     let mut memories: Vec<Arc<MemoryData>> =
         imports.memories.iter().map(|(_, m)| Arc::clone(m)).collect();
     // What the instance keeps for as long as the store lives: its context, and a word for
-    // each element of its segments.
+    // each element of a segment it keeps a list of.
     let kept = desc.elements.iter().map(|segment| match &segment.items {
+        ElementItems::Funcs(_) if written_directly(segment) => 0,
         ElementItems::Funcs(funcs) => funcs.len() as u64,
         ElementItems::Exprs(exprs) => exprs.len() as u64,
     });
@@ -338,13 +302,13 @@ pub(crate) fn instantiate(
     // Each tag the module defines is a new tag of the store.
     let mut tags = imports.tags.clone();
     for at in tags.len()..desc.tags.len() {
-        let ty = desc.tag_type(index(at)?).ok_or(LAYOUT)?;
+        let ty = desc.tag_type(index(at)?).or_layout()?;
         let data = Arc::new(TagData { ty: ty.clone() });
         tags.push((Tag(store.add_tag(Arc::clone(&data))?), data));
     }
     for (at, (tag, _)) in tags.iter().enumerate() {
         let identity = store.tag_identity(*tag)?;
-        context.set(layout.tag(index(at)?).ok_or(LAYOUT)?, identity).ok_or(LAYOUT)?;
+        context.set(layout.tag(index(at)?).or_layout()?, identity).or_layout()?;
     }
 
     // Evaluate element segments (active and passive; declarative segments stay empty and dropped).
@@ -354,19 +318,20 @@ pub(crate) fn instantiate(
         let global_bits = |g| global_in(store, &context, layout, &imports, g);
         let record_of = |f| record_in(&context, layout, &imports, f);
         for segment in &desc.elements {
-            if matches!(segment.kind, ElementKind::Declared) {
+            if matches!(segment.kind, ElementKind::Declared) || written_directly(segment) {
                 elems.push(Vec::new().into_boxed_slice());
                 elem_dropped.push(AtomicBool::new(true));
                 continue;
             }
             let values = match &segment.items {
-                ElementItems::Funcs(funcs) => funcs
-                    .iter()
-                    .map(|func| {
-                        let record = record_of(*func).ok_or(LAYOUT)?;
-                        u64::try_from(record).map_err(|_| LAYOUT)
-                    })
-                    .collect::<Result<Vec<u64>, Error>>()?,
+                ElementItems::Funcs(funcs) => {
+                    let mut values = Vec::with_capacity(funcs.len());
+                    for func in funcs {
+                        let Some(record) = record_of(*func) else { return Err(LAYOUT) };
+                        values.push(record as u64);
+                    }
+                    values
+                }
                 ElementItems::Exprs(exprs) => exprs
                     .iter()
                     .map(|expr| eval_const(expr, &global_bits, &record_of).map(|[bits, _]| bits))
@@ -390,10 +355,10 @@ pub(crate) fn instantiate(
                 let table_data = usize::try_from(*table)
                     .ok()
                     .and_then(|i| tables.get(i))
-                    .ok_or(LAYOUT)?;
+                    .or_layout()?;
                 let at = eval_offset(offset, table_data.ty().addr, &global_bits, &record_of)?;
                 let len = elems.get(seg_idx).map_or(0, |e| e.len());
-                active_elems.push((*table, index(seg_idx)?, at, index(len)?));
+                active_elems.push((*table, segment, index(seg_idx)?, at, index(len)?));
             }
         }
         for (seg_idx, segment) in desc.data.iter().enumerate() {
@@ -401,9 +366,9 @@ pub(crate) fn instantiate(
                 let mem_data = usize::try_from(*memory)
                     .ok()
                     .and_then(|i| memories.get(i))
-                    .ok_or(LAYOUT)?;
+                    .or_layout()?;
                 let at = eval_offset(offset, mem_data.ty().addr, &global_bits, &record_of)?;
-                active_data.push((*memory, index(seg_idx)?, at, index(segment.bytes.len())?));
+                active_data.push((*memory, index(seg_idx)?, at, index(module.data(seg_idx).len())?));
             }
         }
     }
@@ -437,8 +402,19 @@ pub(crate) fn instantiate(
 
     // Apply active element segments in order, then active data segments in order, dropping
     // each segment immediately after it succeeds (WebAssembly 2.0 bulk-memory semantics).
-    for (table, seg, offset, len) in active_elems {
-        if !instance.init_table(table, seg, offset, 0, len) {
+    for (table, segment, seg, offset, len) in active_elems {
+        // Applied to each element when it is first called (`lazy.rs`); validation found
+        // that it fits.
+        if desc.is_lazy_table(table) {
+            continue;
+        }
+        let fits = match &segment.items {
+            ElementItems::Funcs(funcs) if written_directly(segment) => {
+                instance.init_table_funcs(table, offset, funcs).or_layout()?
+            }
+            _ => instance.init_table(table, seg, offset, 0, len),
+        };
+        if !fits {
             return Err(Error::Trap(Trap::new(TrapCode::TableOutOfBounds)));
         }
         instance.drop_elem(seg);

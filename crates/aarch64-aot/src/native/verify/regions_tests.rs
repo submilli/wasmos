@@ -18,16 +18,13 @@ const BASE: u64 = 0x100_0000;
 fn vm() -> RegionVm {
     RegionVm {
         table: 0x60,
-        table_base: 0,
         table_slots: 1 << 16,
         memory: 0x40,
-        memory_base: 8,
-        store: 0x48,
-        epoch: 0x50,
-        deadline: 0x10,
-        stack_limit: 0x18,
-        func_ref_code: 8,
-        func_ref_vmctx: 24,
+        epoch: 40,
+        deadline: 48,
+        stack_limit: 0,
+        func_ref_code: 0,
+        func_ref_context: 8,
     }
 }
 
@@ -153,7 +150,7 @@ fn verifier_refuses_corrupted_region_blobs() {
     bad.words[idx] = asm::and_imm(9, 9, 0x1_ffff).unwrap_or(0);
     assert_eq!(verify_region(&bad, vm(), Cpu::LAYOUT, HOST).map_err(|r| r.why), Err(Why::Access));
 
-    // 5. Removing null-check on `VMFuncRef` before `ldr x10, [x9, #wasm_call]`.
+    // 5. Removing the test for an empty slot before `ldr x10, [x9, #code]`.
     let mut bad = base.clone();
     let idx = bad
         .words
@@ -184,6 +181,96 @@ fn verifier_refuses_corrupted_region_blobs() {
     let mut bad = base;
     bad.words[0] = asm::br(5);
     assert_eq!(verify_region(&bad, vm(), Cpu::LAYOUT, HOST).map_err(|r| r.why), Err(Why::Indirect));
+}
+
+/// The index of the first word of `blob` that `is` says yes to.
+fn find(blob: &Blob, what: &str, is: impl Fn(&wasmos_aarch64::decode::Inst) -> bool) -> usize {
+    blob.words.iter().position(|&w| is(&decode_word(w))).unwrap_or_else(|| panic!("expected {what}"))
+}
+
+fn why(blob: &Blob) -> Result<(), Why> {
+    verify_region(blob, vm(), Cpu::LAYOUT, HOST).map_err(|r| r.why)
+}
+
+#[test]
+fn verifier_refuses_what_is_read_from_the_wrong_context() {
+    use crate::native::region_slot::{offset, THREAD, VMCTX};
+
+    // A loop, so that the region polls and keeps the epoch's address; an access, so that it
+    // has the memory's address.
+    let base = build(&[
+        0xf940_0002, // ldr x2, [x0]
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ffc1, // b.ne -8
+        0xd65f_03c0, // ret
+    ]);
+    assert_eq!(why(&base), Ok(()));
+    let layout = vm();
+    let (limit, deadline, epoch) = (layout.stack_limit as i64, layout.deadline as i64, layout.epoch as i64);
+    let load = |i: &wasmos_aarch64::decode::Inst, rn: u8, imm: i64| i.op == Op::Ldr && i.size == 3 && i.rn == rn && i.imm == imm;
+
+    // 1. The stack limit is the thread's: not a word of the instance context, and not
+    //    another word of the thread's.
+    let at = find(&base, "the stack limit's load", |i| load(i, 3, limit) && i.rd == 11);
+    let mut bad = base.clone();
+    bad.words[at] = asm::ldr(11, 2, layout.stack_limit as u16);
+    assert_eq!(why(&bad), Err(Why::Access));
+    let mut bad = base.clone();
+    bad.words[at] = asm::ldr(11, 3, layout.deadline as u16);
+    assert_eq!(why(&bad), Err(Why::Stack));
+
+    // 2. So are the epoch's address and the deadline: the instance context has neither.
+    for (what, imm) in [("the epoch's load", epoch), ("the deadline's load", deadline)] {
+        let at = find(&base, what, |i| load(i, 3, imm));
+        let mut bad = base.clone();
+        bad.words[at] = asm::ldr(decode_word(bad.words[at]).rd, 2, imm as u16);
+        assert_eq!(why(&bad), Err(Why::Access), "{what}");
+    }
+
+    // 3. Nothing is stored into either context.
+    let at = find(&base, "the deadline's load", |i| load(i, 3, deadline));
+    let mut bad = base.clone();
+    bad.words[at] = asm::str(12, 3, layout.deadline as u16);
+    assert_eq!(why(&bad), Err(Why::Access));
+    let mut bad = base.clone();
+    bad.words[at] = asm::str(12, 2, layout.memory as u16);
+    assert_eq!(why(&bad), Err(Why::Access));
+
+    // 4. The memory's address is a word of the instance context: what the same offset of
+    //    the thread's context holds is not an address of the memory.
+    let slot_load = |i: &wasmos_aarch64::decode::Inst, slot: u8| i.op == Op::Ldr && i.rn == 29 && i.imm == i64::from(offset(slot));
+    let at = find(&base, "the context's reload for the memory", |i| slot_load(i, VMCTX) && i.rd != 2);
+    let mut bad = base.clone();
+    bad.words[at] = asm::ldur(decode_word(bad.words[at]).rd, 29, offset(THREAD));
+    assert_eq!(why(&bad), Err(Why::Access));
+
+    // 5. The next region is called on this thread: with the thread's context in `x3`, not
+    //    the instance's as the caller's context once was, and not whatever `x3` held.
+    let at = find(&base, "the thread's reload before the tail call", |i| slot_load(i, THREAD) && i.rd == 3);
+    let mut bad = base.clone();
+    bad.words[at] = asm::ldur(3, 29, offset(VMCTX));
+    assert_eq!(why(&bad), Err(Why::Register));
+    let mut bad = base.clone();
+    bad.words[at] = asm::mov_reg(3, 5);
+    assert_eq!(why(&bad), Err(Why::Register));
+
+    // 6. And with its own record's context in `x2`: not the record's code address, and not
+    //    this instance's context.
+    let record = |i: &wasmos_aarch64::decode::Inst| load(i, 9, i64::from(layout.func_ref_context)) && i.rd == 2;
+    let at = find(&base, "the callee context's load", record);
+    let mut bad = base.clone();
+    bad.words[at] = asm::ldr(2, 9, layout.func_ref_code as u16);
+    assert_eq!(why(&bad), Err(Why::Register));
+    let mut bad = base.clone();
+    bad.words[at] = asm::mov_reg(11, 11);
+    assert_eq!(why(&bad), Err(Why::Register));
+
+    // 7. A table element is used as it is read: an element with a bit taken off is not the
+    //    address of a record any more.
+    let at = find(&base, "the test for an empty slot", |i| i.op == Op::Cbz && i.rd == 9);
+    let mut bad = base;
+    bad.words[at] = asm::and_imm(9, 9, !1).unwrap_or(0);
+    assert_eq!(why(&bad), Err(Why::Access));
 }
 
 #[test]

@@ -10,7 +10,7 @@ use cranelift_codegen::ir::types::I64;
 use cranelift_codegen::ir::InstBuilder;
 use wasmos_abi::kernel_block;
 use wasmos_aarch64::decode::sysreg::{self, SysReg, FPCR_MASK, FPSR_MASK, NZCV_MASK, ZVA_BYTES};
-use wasmtime_environ::WasmResult;
+use crate::Build;
 
 use super::glue::{call_import, load};
 use super::{Layout, Lower};
@@ -32,7 +32,7 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// `mrs` and `msr`.
-    pub(super) fn system_register(&mut self, inst: &Inst) -> WasmResult<()> {
+    pub(super) fn system_register(&mut self, inst: &Inst) -> Build<()> {
         let global = match inst.imm {
             SysReg::FPCR => Some((Layout::FPCR, FPCR_MASK)),
             SysReg::FPSR => Some((Layout::FPSR, FPSR_MASK)),
@@ -82,7 +82,7 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// The monotonic clock, in nanoseconds.
-    fn counter(&mut self) -> WasmResult<cranelift_codegen::ir::Value> {
+    fn counter(&mut self) -> Build<cranelift_codegen::ir::Value> {
         let Some(import) = self.layout.clock_gettime else {
             self.cx.trap_unreachable();
             self.after_trap();
@@ -93,17 +93,17 @@ impl Lower<'_, '_, '_, '_> {
         let clock = self.iconst(MONOTONIC);
         // The monotonic clock cannot fail, and the scratch area is always mapped.
         call_import(self.cx, import, &[clock, timespec])?;
-        let seconds = load(self.cx, I64, timespec, 0);
-        let nanos = load(self.cx, I64, timespec, 8);
+        let seconds = load(self.cx, I64, timespec, 0)?;
+        let nanos = load(self.cx, I64, timespec, 8)?;
         let scaled = self.cx.builder.ins().imul_imm_s(seconds, NANOS_PER_SECOND);
         Ok(self.cx.builder.ins().iadd(scaled, nanos))
     }
 
     /// `dc zva`: zeroes the block of [`ZVA_BYTES`] that contains the address.
-    pub(super) fn zero_block(&mut self, inst: &Inst) -> WasmResult<()> {
+    pub(super) fn zero_block(&mut self, inst: &Inst) -> Build<()> {
         let addr = self.x(inst.rd);
         let block = self.cx.builder.ins().band_imm_s(addr, !(ZVA_BYTES as i64).wrapping_sub(1));
-        let (native, flags) = self.native(block, 0, ZVA_BYTES as u8);
+        let (native, flags) = self.native(block, 0, ZVA_BYTES as u8)?;
         let zero = self.iconst(0);
         for offset in (0..ZVA_BYTES as i32).step_by(8) {
             self.cx.builder.ins().store(flags, zero, native, offset);

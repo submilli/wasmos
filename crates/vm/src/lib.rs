@@ -1,10 +1,10 @@
-//! `wasmos-vm`: `#![forbid(unsafe_code)]` Wasmtime execution layer (`Host`, `Os`, `OsHandle`, static &
+//! `wasmos-vm`: `#![forbid(unsafe_code)]` execution layer on our own Wasm engine (`Host`, `Os`, `OsHandle`, static &
 //! `dylink.0` loaders, cooperative fiber scheduler, fault boundary, and `SyscallCtx` seam adapter
 //! onto `wasmos-kernel`).
 //!
-//! Upholds `docs/arch.md` §3.2, §3.5, §4.4, & §5.1: `wasmos-vm` is the crate that drives
-//! `wasmtime` (beside the two small `unsafe` boundaries `wasmos-cwasm` and `wasmos-hostmem`),
-//! keeping `wasmos-kernel` 100% engine-free; [`Os`] owns
+//! Upholds `docs/arch.md` §3.2, §3.5, §4.4, & §5.1: `wasmos-vm` is the crate that drives the
+//! engine (`wasmos-wasm-engine`, with `wasmos-hostmem` providing its memories), keeping
+//! `wasmos-kernel` 100% engine-free; [`Os`] owns
 //! [`wasmos_kernel::state::KernelState`] behind the single per-OS kernel lock (never held across
 //! `.await` or fiber suspension, Invariant I5); and [`GuestFault`]s are strictly separated from
 //! [`KernelBug`]s so guest faults never escape the scheduler.
@@ -56,6 +56,7 @@ mod os_registry;
 mod os_task;
 pub(crate) mod os_shutdown;
 pub(crate) mod os_instance;
+pub(crate) mod proc_store;
 pub(crate) mod process_vm;
 pub mod run_queue;
 pub mod runtime_snapshot;
@@ -68,6 +69,7 @@ pub(crate) mod session;
 pub(crate) mod shm;
 pub(crate) mod sig_handler_type;
 pub(crate) mod state;
+mod symbols;
 pub(crate) mod teardown;
 pub mod thread_ctx;
 pub(crate) mod validate;
@@ -87,6 +89,7 @@ pub use disk_cache::{
     DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES, cache_module_version, default_disk_cache_dir,
     resolve_disk_cache_dir, resolve_submilli_home,
 };
+pub use disk_store::CACHE_FORMAT_SUBDIR as DISK_CACHE_FORMAT_SUBDIR;
 pub use epoch::{
     DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_SLICE_TICKS, EpochRunGuard, HostYieldHook,
     HostYieldOutcome, MAX_SLICE_TICKS, duration_to_slice_ticks, slice_ticks_to_duration,

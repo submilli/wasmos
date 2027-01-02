@@ -6,7 +6,7 @@
 
 use wasmos_aarch64::encode::{self, After};
 
-use crate::decode::{xbit, Inst, Mode, Op, Reg, LR, SP};
+use crate::decode::{xbit, Inst, Mode, Op, Reg, LR, SP, ZR};
 use crate::program::{Block, Term};
 
 /// A use of a register by an instruction that computes with it: what one more instruction
@@ -35,6 +35,8 @@ pub(super) struct Weight {
     pub base_reads: [u64; 31],
     /// Count of all other reads or writes of each register.
     pub other_uses: [u64; 31],
+    /// The registers an instruction gives a value that need not be an address ([`address`]).
+    pub numbers: u32,
     pub loops: Vec<Loop>,
 }
 
@@ -54,6 +56,7 @@ pub(super) fn weigh(function: &[Block]) -> Weight {
     let mut uses = [0_u64; 31];
     let mut base_reads = [0_u64; 31];
     let mut other_uses = [0_u64; 31];
+    let mut numbers = 0_u32;
     // A branch back makes a loop of everything from its target to itself.
     let mut spans: Vec<(u64, u64)> = function
         .iter()
@@ -98,6 +101,7 @@ pub(super) fn weigh(function: &[Block]) -> Weight {
         add(&mut uses, block, weight(block));
         for (_, inst) in &block.insts {
             let (used, defined) = inst.uses_defs();
+            numbers |= u32::try_from((defined & !address(inst)) & u128::from(ALL)).unwrap_or(ALL);
             let base_reg = if !matches!(inst.mode, Mode::Literal | Mode::Extended) && inst.rn < 31 {
                 encode::access(inst).and_then(|(plain, after, _)| {
                     (after == After::Nothing && plain.imm >= 0 && (defined & xbit(inst.rn) == 0))
@@ -144,15 +148,43 @@ pub(super) fn weigh(function: &[Block]) -> Weight {
         loops.push(Loop { from: span.0, to: span.1, uses: inside, crossing });
     }
     spans.clear();
-    Weight { uses, base_reads, other_uses, loops }
+    Weight { uses, base_reads, other_uses, numbers, loops }
+}
+
+/// `x0`..`x30` as bits.
+const ALL: u32 = (1 << 31) - 1;
+
+/// The registers `inst` writes what was an address if what it read was one: a whole
+/// register loaded from memory or moved from another, the address of something in the
+/// program (`adr`, `adrp`), and a constant added to or taken from a register, which is how
+/// the second half of such an address is written and what an access does to the register
+/// it writes back. Anything else it writes is a number.
+fn address(inst: &Inst) -> u128 {
+    let whole = inst.sf && inst.size == 3;
+    let loaded = match inst.op {
+        Op::Ldr if whole => xbit(inst.rd),
+        Op::Ldp if whole => xbit(inst.rd) | xbit(inst.ra),
+        Op::Orr if inst.sf && inst.mode == Mode::Shifted && inst.rn == ZR && inst.amount == 0 => xbit(inst.rd),
+        Op::Add | Op::Sub if inst.sf && inst.mode == Mode::Imm => xbit(inst.rd),
+        Op::Adr | Op::Adrp => xbit(inst.rd),
+        _ => 0,
+    };
+    let written_back = matches!(inst.mode, Mode::Pre | Mode::Post) && encode::access(inst).is_some();
+    loaded | if written_back { xbit(inst.rn) } else { 0 }
 }
 
 /// Picks at most one read-mostly base pointer register (such as Go's `g` register `x28`)
 /// to keep as a host address (`Home::Base`), when it is overwhelmingly dereferenced at
 /// non-negative immediate offsets and rarely written or read as a number.
+///
+/// Never one that any instruction of the program writes a number to. While such a register
+/// holds what is no address the code cannot be entered at all, and the program is stepped
+/// a block at a time until it holds one again: the Go compiler's `x25` counts as read-mostly
+/// and held `-1` for most of a build, which did not end (SUB-2938).
 pub(super) fn base_register(weights: &[Weight]) -> Option<Reg> {
     let mut reads = [0_u64; 31];
     let mut other = [0_u64; 31];
+    let numbers = weights.iter().fold(0_u32, |all, w| all | w.numbers);
     for w in weights {
         for (sum, count) in reads.iter_mut().zip(w.base_reads) {
             *sum = sum.saturating_add(count);
@@ -162,7 +194,7 @@ pub(super) fn base_register(weights: &[Weight]) -> Option<Reg> {
         }
     }
     (0..31_u8)
-        .filter(|&r| r != LR && r != FP)
+        .filter(|&r| r != LR && r != FP && numbers & (1 << r) == 0)
         .filter(|&r| {
             let rd = reads.get(usize::from(r)).copied().unwrap_or(0);
             let ot = other.get(usize::from(r)).copied().unwrap_or(0);
@@ -191,3 +223,7 @@ pub(super) fn needs_frame(blocks: &[Block]) -> bool {
             || block.insts.iter().any(|(_, inst): &(u64, Inst)| inst.uses_defs().1 & xbit(LR) != 0)
     })
 }
+
+#[cfg(test)]
+#[path = "weigh_tests.rs"]
+mod tests;

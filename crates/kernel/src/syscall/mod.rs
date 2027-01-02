@@ -1,7 +1,7 @@
 //! Engine-free Linux syscall execution seam (`SyscallCtx`, `SyscallOutcome`, `SyscallHarness`,
 //! ABI-driven dispatch table, and domain handlers).
 //!
-//! Upholds `docs/arch.md` §5.2 & Invariants I4–I6: zero Wasmtime types and zero fiber suspension
+//! Upholds `docs/arch.md` §5.2 & Invariants I4–I6: no type of the engine's and zero fiber suspension
 //! appear anywhere in `syscall/`. Every syscall handler is a synchronous function over
 //! [`SyscallCtx`] that can be unit-tested directly against [`SyscallHarness`] (`VecGuestMem` +
 //! `FakeClock` + `DeterministicEntropy`).

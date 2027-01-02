@@ -1,14 +1,17 @@
-//! Per-`Store` data, budget limiter, dynamic-linker process state, and epoch ticker structures
-//! (`docs/arch.md` §3.2; `docs/arch-plan.md` M1-06, M1-08).
+//! Per-`Store` data, budget limiter and dynamic-linker process state (`docs/arch.md` §3.2;
+//! `docs/arch-plan.md` M1-06, M1-08).
 //!
 //! [`StoreData`] holds **only** the [`Os`] handle, active `pid`, `current_tid`, the
 //! [`StoreBudgetLimiter`], the reservation behind the process memory, and the decode cache of
-//! the generated AArch64 code in it — zero kernel state or process/thread tables live inside a `Store`.
+//! the generated AArch64 code in it — zero kernel state or process/thread tables live inside a
+//! `Store`. The engine's store is not an exclusive borrow, so everything in it that changes
+//! is an atomic or behind a lock of its own, and no lock here is held while guest code runs.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 
 use wasmos_abi::{DYN_BASE, EXPORT_SIGNAL_POLL, TargetHeader};
 use wasmos_hostmem::Reservation;
@@ -16,29 +19,33 @@ use wasmos_kernel::budget::{ChargeError, MemoryBudget};
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmos_kernel::fork_policy::{LoadedModuleForkInfo, ProcessForkInfo};
 use wasmos_kernel::oom::OomDiagnosis;
+use wasmos_wasm_engine::{Allocation, Func, Global, Instance, Limiter, Memory, Module, Table, Tag};
 
 use crate::dyn_code::DynCode;
-use wasmtime::{
-    Caller, Func, Global, Instance, Module, ResourceLimiter, Store, Table, Tag, TypedFunc,
-};
-
 use crate::os::Os;
 pub use crate::store_limits::{DEFAULT_PROCESS_STORE_LIMITS, StoreResourceLimits};
 
-/// Bridges Wasmtime's synchronous [`ResourceLimiter`] into the per-OS [`MemoryBudget`] and
-/// enforces explicit per-process `Store` limits (`docs/arch.md` §3.7; `docs/arch-plan.md` M1-11).
+/// Bridges the engine's [`Limiter`] into the per-OS [`MemoryBudget`] and enforces explicit
+/// per-process `Store` limits (`docs/arch.md` §3.7; `docs/arch-plan.md` M1-11).
 ///
-/// Each [`crate::process_vm::ProcessVm`] owns its own `Store<StoreData>`, so dropping a
-/// `ProcessVm` drops its `StoreBudgetLimiter` and immediately releases all linear-memory and
-/// table bytes held by that process back to [`MemoryBudget`] (Invariant I8).
+/// Each [`crate::process_vm::ProcessVm`] owns its own store, so dropping a `ProcessVm` drops
+/// its `StoreBudgetLimiter` and immediately releases all table bytes held by that process back
+/// to [`MemoryBudget`] (Invariant I8). Linear memory is not the limiter's: the process memory
+/// is a reservation the kernel maps pages in, charged by `AddressSpace`, and how many
+/// memories a store has is bounded where they are provided (`proc_store::ProcessMemories`).
 pub(crate) struct StoreBudgetLimiter {
     store_id: u64,
     budget: Arc<MemoryBudget>,
     limits: StoreResourceLimits,
-    held_bytes: u64,
-    trampoline_instances: usize,
-    pub(crate) allow_memory_grow: bool,
-    pending_oom_kill: Option<(u64, u64, u64, &'static str)>,
+    held_bytes: AtomicU64,
+    instances: AtomicUsize,
+    /// Instances the kernel made for its own use, which a process is not charged for: the
+    /// modules of `GOT.func` trampolines (`dylink/trampoline.rs`).
+    own_instances: AtomicUsize,
+    tables: AtomicUsize,
+    /// Elements every table of the store grew by, together.
+    grown: AtomicU64,
+    pending_oom_kill: Mutex<Option<(u64, u64, u64, &'static str)>>,
 }
 
 impl StoreBudgetLimiter {
@@ -55,10 +62,12 @@ impl StoreBudgetLimiter {
             store_id,
             budget,
             limits,
-            held_bytes: 0,
-            trampoline_instances: 0,
-            allow_memory_grow: false,
-            pending_oom_kill: None,
+            held_bytes: AtomicU64::new(0),
+            instances: AtomicUsize::new(0),
+            own_instances: AtomicUsize::new(0),
+            tables: AtomicUsize::new(0),
+            grown: AtomicU64::new(0),
+            pending_oom_kill: Mutex::new(None),
         }
     }
 
@@ -69,41 +78,59 @@ impl StoreBudgetLimiter {
 
     /// Holds `bytes` more of the budget until the store is dropped, as the growth of a table
     /// does; `op` names what for, should the OS be out of memory. `false`: the budget refuses.
-    pub(crate) fn hold(&mut self, bytes: u64, op: &'static str) -> bool {
+    pub(crate) fn hold(&self, bytes: u64, op: &'static str) -> bool {
         match self.budget.try_charge_commit(bytes, bytes) {
             Ok(guard) => {
                 std::mem::forget(guard);
-                self.held_bytes = self.held_bytes.saturating_add(bytes);
+                self.held_bytes.fetch_add(bytes, Ordering::AcqRel);
                 true
             }
             Err(ChargeError::KillOs { requested, used, limit }) => {
-                self.pending_oom_kill = Some((requested, used, limit, op));
+                *self.pending_oom_kill.lock().unwrap_or_else(PoisonError::into_inner) = Some((requested, used, limit, op));
                 false
             }
             Err(ChargeError::ExceedsLimit | ChargeError::FailedLimit) => false,
         }
     }
 
-    pub(crate) fn add_trampoline_instance(&mut self) {
-        self.trampoline_instances = self.trampoline_instances.saturating_add(1);
+    /// Takes any `KillOs` OOM trigger recorded by the last denied table growth.
+    pub(crate) fn take_oom_kill(&self) -> Option<(u64, u64, u64, &'static str)> {
+        self.pending_oom_kill.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
-    pub(crate) fn sub_trampoline_instance(&mut self) {
-        self.trampoline_instances = self.trampoline_instances.saturating_sub(1);
+    /// With the translating tier, also one instance for each region and one for what the
+    /// regions share, which has their table (`docs/arch.md` §8.16).
+    fn most_instances(&self) -> usize {
+        let tier = self.limits.regions.saturating_add(usize::from(self.limits.regions > 0));
+        self.limits.instances.saturating_add(tier).saturating_add(self.own_instances.load(Ordering::Acquire))
     }
 
-    /// Takes any `KillOs` OOM trigger recorded by the last denied GC-heap or table growth.
-    pub(crate) fn take_oom_kill(&mut self) -> Option<(u64, u64, u64, &'static str)> {
-        self.pending_oom_kill.take()
+    /// Room for one instance more that is the kernel's own, before it is made.
+    pub(crate) fn add_own_instance(&self) {
+        let _ = self.own_instances.try_update(Ordering::AcqRel, Ordering::Acquire, |now| now.checked_add(1));
+    }
+
+    /// Takes that room back, for an instance that was not made after all.
+    pub(crate) fn sub_own_instance(&self) {
+        let _ = self.own_instances.try_update(Ordering::AcqRel, Ordering::Acquire, |now| now.checked_sub(1));
+    }
+
+    fn most_tables(&self) -> usize {
+        self.limits.tables.saturating_add(usize::from(self.limits.regions > 0))
     }
 }
 
-/// Checks if `store`'s [`StoreBudgetLimiter`] recorded a `KillOs` OOM event during the last
-/// GC-heap or table growth, building an [`OomDiagnosis`] snapshot if so.
-pub(crate) fn take_store_oom_kill(store: &mut Store<StoreData>) -> Option<OomDiagnosis> {
-    let (requested, used, limit, op) = store.data_mut().limiter_mut().take_oom_kill()?;
-    let pid = store.data().pid();
-    let os = store.data().os();
+/// One more of `count`, unless that is more than `most`.
+fn count_one(count: &AtomicUsize, most: usize) -> bool {
+    count.try_update(Ordering::AcqRel, Ordering::Acquire, |now| (now < most).then(|| now.saturating_add(1))).is_ok()
+}
+
+/// Checks if `data`'s [`StoreBudgetLimiter`] recorded a `KillOs` OOM event during the last
+/// table growth, building an [`OomDiagnosis`] snapshot if so.
+pub(crate) fn take_store_oom_kill(data: &StoreData) -> Option<OomDiagnosis> {
+    let (requested, used, limit, op) = data.limiter().take_oom_kill()?;
+    let pid = data.pid();
+    let os = data.os();
     let diag = match os.lock_kernel() {
         Ok(k) => k.build_oom_diagnosis(pid, op, requested, used, limit),
         Err(_) => OomDiagnosis {
@@ -121,87 +148,44 @@ pub(crate) fn take_store_oom_kill(store: &mut Store<StoreData>) -> Option<OomDia
 
 impl Drop for StoreBudgetLimiter {
     fn drop(&mut self) {
-        if self.held_bytes > 0 {
-            self.budget.release_raw(self.held_bytes);
-            self.held_bytes = 0;
+        let held = self.held_bytes.swap(0, Ordering::AcqRel);
+        if held > 0 {
+            self.budget.release_raw(held);
         }
     }
 }
 
-impl ResourceLimiter for StoreBudgetLimiter {
-    fn memory_growing(
-        &mut self,
-        current: usize,
-        desired: usize,
-        maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        let is_guest_linear_memory = maximum.is_none_or(|m| m > (1_usize << 32));
-        if is_guest_linear_memory {
-            // Guest `memory.grow` is always disabled; kernel-managed `memory64` size is
-            // `TASK_SIZE` (only an address-space bound), and committed pages are charged by
-            // `AddressSpace` (`docs/arch.md` §6.2, §6.3; `docs/arch-plan.md` M3-05).
-            if !self.allow_memory_grow {
-                return Ok(false);
-            }
-            if let Some(max) = maximum {
-                if desired > max {
-                    return Ok(false);
+impl Limiter for StoreBudgetLimiter {
+    fn allow(&self, what: Allocation, bytes: u64) -> bool {
+        match what {
+            Allocation::Instance => count_one(&self.instances, self.most_instances()),
+            Allocation::Table => count_one(&self.tables, self.most_tables()),
+            Allocation::TableGrowth => {
+                // No table of a process reaches the addresses of generated code's slots.
+                let elements = bytes / 8;
+                let grown = self.grown.load(Ordering::Acquire).saturating_add(elements);
+                if grown >= DYN_BASE || !self.hold(bytes, "table_grow") {
+                    return false;
                 }
+                self.grown.store(grown, Ordering::Release);
+                true
             }
-            return Ok(true);
+            // A thread's stack is charged where the thread is made (`reserve_fiber_stack`).
+            Allocation::Stack => true,
         }
-        if let Some(max) = maximum {
-            if desired > max {
-                return Ok(false);
+    }
+
+    fn release(&self, what: Allocation, _bytes: u64) {
+        // What the engine then did not make; everything else is given back with the store.
+        match what {
+            Allocation::Instance => {
+                let _ = self.instances.try_update(Ordering::AcqRel, Ordering::Acquire, |now| now.checked_sub(1));
             }
-        }
-        let cur_u64 = u64::try_from(current).unwrap_or(u64::MAX);
-        let des_u64 = u64::try_from(desired).unwrap_or(u64::MAX);
-        let Some(delta) = des_u64.checked_sub(cur_u64) else {
-            return Ok(true);
-        };
-        Ok(self.hold(delta, "gc_heap_grow"))
-    }
-
-    fn table_growing(
-        &mut self,
-        current: usize,
-        desired: usize,
-        maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        if let Some(max) = maximum {
-            if desired > max {
-                return Ok(false);
+            Allocation::Table => {
+                let _ = self.tables.try_update(Ordering::AcqRel, Ordering::Acquire, |now| now.checked_sub(1));
             }
+            Allocation::TableGrowth | Allocation::Stack => {}
         }
-        let cur_u64 = u64::try_from(current).unwrap_or(u64::MAX);
-        let des_u64 = u64::try_from(desired).unwrap_or(u64::MAX);
-        if des_u64 >= DYN_BASE {
-            return Ok(false);
-        }
-        let delta_elems = des_u64.saturating_sub(cur_u64);
-        let Some(delta_bytes) = delta_elems.checked_mul(8) else {
-            return Ok(false);
-        };
-        Ok(self.hold(delta_bytes, "table_grow"))
-    }
-
-    /// With the translating tier, also one for each region and one for what the regions
-    /// share, which has their table (`docs/arch.md` §8.16).
-    fn instances(&self) -> usize {
-        let tier = self.limits.regions.saturating_add(usize::from(self.limits.regions > 0));
-        self.limits
-            .instances
-            .saturating_add(tier)
-            .saturating_add(self.trampoline_instances)
-    }
-
-    fn tables(&self) -> usize {
-        self.limits.tables.saturating_add(usize::from(self.limits.regions > 0))
-    }
-
-    fn memories(&self) -> usize {
-        self.limits.memories
     }
 }
 
@@ -211,53 +195,84 @@ impl ResourceLimiter for StoreBudgetLimiter {
 /// and the Store's resource limiter. No kernel state is stored in a `Store`.
 pub(crate) struct StoreData {
     os: Arc<Os>,
-    pid: i32,
-    current_tid: i32,
-    limiter: StoreBudgetLimiter,
-    /// The `hostmem` reservation behind the process memory of this `Store`, whose permission
-    /// table every kernel access to that memory is checked against (`docs/arch.md` §6.2). It is
-    /// dropped with the `Store`, like the memory itself.
-    address_space: Option<Arc<Reservation>>,
+    pid: AtomicI32,
+    current_tid: AtomicI32,
+    limiter: Arc<StoreBudgetLimiter>,
+    /// The process memory of this `Store` and the `hostmem` reservation behind it, whose
+    /// permission table every kernel access to that memory is checked against
+    /// (`docs/arch.md` §6.2). It is dropped with the `Store`, like the memory itself.
+    address_space: OnceLock<(Memory, Arc<Reservation>)>,
+    /// The instance of a process that is one module (a statically linked Wasm program, or
+    /// the executable of a translated one): what a host import finds its caller's exports
+    /// in. A dynamically linked Wasm process has none.
+    main_instance: OnceLock<Instance>,
+    /// Whether the process memory may grow now: only while the kernel grows it.
+    memory_may_grow: Arc<AtomicBool>,
     /// What is kept of the code the process generated: decoded instructions and translated
     /// regions (`docs/arch.md` §8.8, §8.13).
-    code: DynCode,
+    code: RwLock<DynCode>,
 }
 
 impl StoreData {
     #[must_use]
-    pub(crate) fn new(os: Arc<Os>, pid: i32, current_tid: i32, limiter: StoreBudgetLimiter) -> Self {
+    pub(crate) fn new(os: Arc<Os>, pid: i32, current_tid: i32, limiter: Arc<StoreBudgetLimiter>) -> Self {
         os.note_store_created(limiter.store_id());
-        let code = DynCode::new(limiter.limits());
+        let code = RwLock::new(DynCode::new(limiter.limits()));
         Self {
             code,
             os,
-            pid,
-            current_tid,
+            pid: AtomicI32::new(pid),
+            current_tid: AtomicI32::new(current_tid),
             limiter,
-            address_space: None,
+            address_space: OnceLock::new(),
+            main_instance: OnceLock::new(),
+            memory_may_grow: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// The reservation behind this `Store`'s process memory, once it has been allocated.
     #[must_use]
     pub(crate) fn address_space(&self) -> Option<&Reservation> {
-        self.address_space.as_deref()
+        self.address_space.get().map(|(_, pages)| &**pages)
     }
 
-    pub(crate) fn set_address_space(&mut self, reservation: Arc<Reservation>) {
-        self.address_space = Some(reservation);
+    /// The reservation behind `mem`, if `mem` is this `Store`'s process memory: the
+    /// permission table that is asked must be the one that guards the bytes.
+    #[must_use]
+    pub(crate) fn address_space_of(&self, mem: Memory) -> Option<&Reservation> {
+        self.address_space.get().filter(|(own, _)| *own == mem).map(|(_, pages)| &**pages)
     }
 
-    pub(crate) fn clear_address_space(&mut self) {
-        self.address_space = None;
+    /// The reservation behind `mem` as its owner holds it, for the handles of the process.
+    #[must_use]
+    pub(crate) fn address_space_arc(&self, mem: Memory) -> Option<Arc<Reservation>> {
+        self.address_space.get().filter(|(own, _)| *own == mem).map(|(_, pages)| Arc::clone(pages))
     }
 
-    pub(crate) const fn code(&self) -> &DynCode {
-        &self.code
+    /// Records the process memory and its reservation. A store has one, for good.
+    pub(crate) fn set_address_space(&self, mem: Memory, reservation: Arc<Reservation>) -> bool {
+        self.address_space.set((mem, reservation)).is_ok()
     }
 
-    pub(crate) fn code_mut(&mut self) -> &mut DynCode {
-        &mut self.code
+    /// Records the instance of a process that is one module. The first one stays.
+    pub(crate) fn set_main_instance(&self, instance: Instance) {
+        let _ = self.main_instance.set(instance);
+    }
+
+    /// The instance of a process that is one module, if it is.
+    pub(crate) fn main_instance(&self) -> Option<Instance> {
+        self.main_instance.get().copied()
+    }
+
+    /// The switch the process memory grows under (`proc_store::ProcessMemories`).
+    pub(crate) fn memory_may_grow(&self) -> &Arc<AtomicBool> {
+        &self.memory_may_grow
+    }
+
+    /// The generated code of the process. The guard is not to be held across a call of guest
+    /// code or a suspension.
+    pub(crate) fn code(&self) -> RwLockWriteGuard<'_, DynCode> {
+        self.code.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[must_use]
@@ -266,35 +281,26 @@ impl StoreData {
     }
 
     #[must_use]
-    pub(crate) const fn pid(&self) -> i32 {
-        self.pid
+    pub(crate) fn pid(&self) -> i32 {
+        self.pid.load(Ordering::Relaxed)
     }
 
     #[must_use]
-    pub(crate) const fn current_tid(&self) -> i32 {
-        self.current_tid
+    pub(crate) fn current_tid(&self) -> i32 {
+        self.current_tid.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn set_active_task(&mut self, pid: i32, current_tid: i32) {
-        self.pid = pid;
-        self.current_tid = current_tid;
+    /// Which thread of which process the store runs from now on: threads of a process run
+    /// one at a time (`docs/arch.md` §4.2), and whoever steps one says which.
+    pub(crate) fn set_active_task(&self, pid: i32, current_tid: i32) {
+        self.pid.store(pid, Ordering::Relaxed);
+        self.current_tid.store(current_tid, Ordering::Relaxed);
     }
 
     #[must_use]
-    pub(crate) const fn limiter(&self) -> &StoreBudgetLimiter {
+    pub(crate) fn limiter(&self) -> &Arc<StoreBudgetLimiter> {
         &self.limiter
     }
-
-    pub(crate) fn limiter_mut(&mut self) -> &mut StoreBudgetLimiter {
-        &mut self.limiter
-    }
-}
-
-/// The kernel object and the `(pid, tid)` of the task a host import was called by, for host
-/// code outside the store glue.
-pub(crate) fn caller_task(caller: &Caller<'_, StoreData>) -> (Arc<Os>, i32, i32) {
-    let data = caller.data();
-    (Arc::clone(data.os()), data.pid(), data.current_tid())
 }
 
 impl Drop for StoreData {
@@ -324,8 +330,8 @@ pub(crate) struct LoadedDso {
     pub(crate) tls_base: Option<Global>,
     pub(crate) tls_size: u64,
     pub(crate) tls_align: u64,
-    pub(crate) init_tls_fn: Option<TypedFunc<i64, ()>>,
-    pub(crate) apply_global_tls_relocs_fn: Option<TypedFunc<(), ()>>,
+    pub(crate) init_tls_fn: Option<Func>,
+    pub(crate) apply_global_tls_relocs_fn: Option<Func>,
     pub(crate) exported_funcs: BTreeMap<String, (Func, bool)>,
     pub(crate) exported_data: BTreeMap<String, (u64, bool, bool)>,
     pub(crate) func_slots: BTreeMap<String, u64>,
@@ -345,7 +351,6 @@ pub(crate) struct DynamicProcessVm {
     pub(crate) exe_dir: String,
     pub(crate) got_mem: BTreeMap<String, Global>,
     pub(crate) got_func: BTreeMap<String, Global>,
-    pub(crate) linux_funcs: BTreeMap<String, Func>,
     pub(crate) tls_got_relocs: Vec<(Option<usize>, String, Global, usize, u64)>,
     pub(crate) dladdr_strings: BTreeMap<String, u64>,
     pub(crate) extra_table_slots: Vec<(u64, usize, String)>,

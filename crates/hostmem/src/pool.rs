@@ -11,6 +11,13 @@
 //! user drains it (e.g. when a `Host` has zero live OSes) or when the host refuses a new
 //! reservation (`ENOMEM`), so pooled reservations never leak memory or cause premature VA
 //! exhaustion.
+//!
+//! One pool serves every [`crate::HostMemoryProvider`] it is given to
+//! ([`crate::HostMemoryProvider::with_pool`]): an embedder whose stores each have a provider
+//! of their own shares the reservations through it.
+//!
+//! A reservation that is reused is a new `Arc`: whoever still holds a `Weak` to it from its
+//! former life cannot reach the memory it has become ([`ReservationPool::take`]).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -43,22 +50,24 @@ impl PoolKey {
 
 /// Bounded LIFO pool of clean [`Reservation`]s ready to be handed back to the engine.
 #[derive(Debug)]
-pub(crate) struct ReservationPool {
+pub struct ReservationPool {
     max_idle: usize,
     idle: Mutex<Vec<(PoolKey, Arc<Reservation>)>>,
 }
 
 impl ReservationPool {
+    /// A pool that keeps at most `max_idle` reservations; none with `0`.
     #[must_use]
-    pub(crate) fn new(max_idle: usize) -> Arc<Self> {
+    pub fn new(max_idle: usize) -> Arc<Self> {
         Arc::new(Self {
             max_idle,
             idle: Mutex::new(Vec::with_capacity(max_idle.min(64))),
         })
     }
 
+    /// How many clean reservations the pool holds now.
     #[must_use]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.idle.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
@@ -68,8 +77,20 @@ impl ReservationPool {
             && self.idle.lock().unwrap_or_else(PoisonError::into_inner).len() < self.max_idle
     }
 
+    /// Whether the pool holds none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Takes a clean reservation matching `(size, page_size, guard_before, guard_after)`, if one
     /// is available in the pool.
+    ///
+    /// What is returned is a new `Arc` of the reservation. A `Weak` that was made while it
+    /// was a memory of its former owner's is dead from here on, so a stale handle can never
+    /// be upgraded into the memory of whoever has the reservation next; and one that was
+    /// upgraded while the reservation lay in the pool keeps it out of reuse (it is dropped
+    /// with that handle, and the caller makes a new one).
     #[must_use]
     pub(crate) fn take(
         &self,
@@ -84,9 +105,17 @@ impl ReservationPool {
             guard_before,
             guard_after,
         };
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        let idx = idle.iter().rposition(|(k, _)| *k == want)?;
-        Some(idle.swap_remove(idx).1)
+        loop {
+            let pooled = {
+                let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+                let idx = idle.iter().rposition(|(k, _)| *k == want)?;
+                idle.swap_remove(idx).1
+            };
+            // Outside the lock: a reservation that is not ours alone is released here.
+            if let Ok(reservation) = Arc::try_unwrap(pooled) {
+                return Some(Arc::new(reservation));
+            }
+        }
     }
 
     /// Attempts to reset `reservation` to a completely uncommitted, zeroed state and store it in
@@ -112,7 +141,7 @@ impl ReservationPool {
     }
 
     /// Releases every pooled reservation back to the host (`munmap`) outside the pool lock.
-    pub(crate) fn drain(&self) {
+    pub fn drain(&self) {
         let drained = {
             let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *idle)

@@ -1,7 +1,7 @@
 //! Pure engine-handle-free snapshot and symbol-scope resolution for `dylink.0` `fork()`
 //! (`docs/abi.md` §8, §13; `docs/arch.md` §3.3, §7.1; `docs/arch-plan.md` M1-09).
 //!
-//! [`ParentDynSnapshot`] retains **zero** Store-owned Wasmtime handles (`Instance`, `Memory`,
+//! [`ParentDynSnapshot`] retains **zero** handles of the parent's store (`Instance`, `Memory`,
 //! `Global`, `Table`, `Func`, `Tag`), guaranteeing by construction that no handle from
 //! `parent_vm.store` can cross into `child_store`.
 
@@ -12,9 +12,10 @@ use std::sync::Arc;
 
 use wasmos_abi::{EXPORT_SIGNAL_POLL, PAGE_SIZE, TargetHeader};
 use wasmos_kernel::dylink::DylinkMetadata;
-use wasmtime::Module;
+use wasmos_wasm_engine::{Global, Module, Thread};
 
 use crate::error::KernelBug;
+use crate::proc_store::thread_global;
 use crate::process_vm::ProcessVm;
 
 pub(super) struct DsoCloneSpec {
@@ -94,7 +95,8 @@ pub(crate) fn page_overlaps_dso_data(dso_ranges: &[(u64, u64)], page_idx: u64) -
 /// Snapshots `parent_vm`'s dynamic linker metadata and GOT values without retaining any
 /// `parent_vm.store` handles.
 pub(crate) fn snapshot_parent_dyn_state(
-    parent_vm: &mut ProcessVm,
+    parent_vm: &ProcessVm,
+    thread: &Thread,
 ) -> Result<ParentDynSnapshot, KernelBug> {
     let ProcessVm {
         store: parent_store,
@@ -104,16 +106,18 @@ pub(crate) fn snapshot_parent_dyn_state(
     let ds = dyn_state
         .as_ref()
         .ok_or(KernelBug::Invariant("missing parent dyn_state on fork"))?;
-    let table_size = ds.indirect_table.size(&*parent_store);
+    // The child is the thread that forks: what a thread has of its own is read from it.
+    let word = |g: Global| thread_global(parent_store, thread, g).ok().and_then(|v| v.i64()).unwrap_or(0);
+    let table_size = ds.indirect_table.size(parent_store).map_err(KernelBug::Engine)?;
     let got_mem_vals = ds
         .got_mem
         .iter()
-        .map(|(k, &g)| (k.clone(), g.get(&mut *parent_store).i64().unwrap_or(0)))
+        .map(|(k, &g)| (k.clone(), word(g)))
         .collect();
     let got_func_vals = ds
         .got_func
         .iter()
-        .map(|(k, &g)| (k.clone(), g.get(&mut *parent_store).i64().unwrap_or(0)))
+        .map(|(k, &g)| (k.clone(), word(g)))
         .collect();
     let tls_reloc_specs = ds
         .tls_got_relocs
@@ -127,12 +131,12 @@ pub(crate) fn snapshot_parent_dyn_state(
             let local_got_mem_vals = m
                 .local_got_mem
                 .iter()
-                .map(|(k, &g)| (k.clone(), g.get(&mut *parent_store).i64().unwrap_or(0)))
+                .map(|(k, &g)| (k.clone(), word(g)))
                 .collect();
             let local_got_func_vals = m
                 .local_got_func
                 .iter()
-                .map(|(k, &g)| (k.clone(), g.get(&mut *parent_store).i64().unwrap_or(0)))
+                .map(|(k, &g)| (k.clone(), word(g)))
                 .collect();
             DsoCloneSpec {
                 handle: m.handle,
@@ -250,7 +254,7 @@ pub(super) fn resolve_spec_winner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasmtime::Engine;
+    use wasmos_wasm_engine::{Config, Engine};
 
     fn dummy_spec(
         module: &Module,
@@ -295,8 +299,7 @@ mod tests {
 
     #[test]
     fn instantiation_touch_predicate_covers_only_page0_and_dso_data_ranges() {
-        let engine = Engine::default();
-        let Ok(module) = Module::new(&engine, b"\0asm\x01\0\0\0") else {
+        let Ok(module) = Engine::new(&Config::default()).and_then(|e| Module::new(&e, b"\0asm\x01\0\0\0")) else {
             assert_eq!(1, 2, "minimal empty Wasm module must compile");
             return;
         };
@@ -326,8 +329,7 @@ mod tests {
 
     #[test]
     fn spec_search_order_and_winner_respect_strong_over_weak_and_rtld_local_scope() {
-        let engine = Engine::default();
-        let Ok(module) = Module::new(&engine, b"\0asm\x01\0\0\0") else {
+        let Ok(module) = Engine::new(&Config::default()).and_then(|e| Module::new(&e, b"\0asm\x01\0\0\0")) else {
             assert_eq!(1, 2, "minimal empty Wasm module must compile");
             return;
         };

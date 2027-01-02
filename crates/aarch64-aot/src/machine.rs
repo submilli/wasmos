@@ -6,32 +6,36 @@
 
 use std::collections::HashMap;
 
-use cranelift_codegen::ir;
-use wasmtime_environ::{DefinedFuncIndex, EntityRef, GlobalIndex, Inlining, MemoryIndex, PrimaryMap, PtrSize, TableIndex, WasmError, WasmResult};
-use wasmtime_internal_cranelift::{ForeignMachineCode, ForeignMachineCx};
+use wasmos_wasm_compile::layout::{func_ref, thread, GlobalPlace};
+use wasmos_wasm_compile::{
+    CompileError, Location, MachineCode, MachineCx, MachineReloc, Redirect, RelocKind, TrapCode, TrapSite,
+};
 
-use crate::lower::Layout;
-use crate::native::thunk::{self, Table, Vm};
-use crate::native::verify::{self, Owned, ThunkKind, ThunkTable, ThunkVm};
-use crate::native::{Blob, Callee, Funcs, Helper, Host, Native, RegionNotBuilt, RegionVm, Role, CODE_ALIGNMENT};
+use crate::native::thunk::{self, Vm};
+use crate::native::verify::{self, Owned, ThunkKind, ThunkVm};
+use crate::native::{Blob, Callee, Funcs, Helper, Host, Native, RegionNotBuilt, RegionVm, Role, Trap, CODE_ALIGNMENT};
 use crate::region::{Region, Target, SRCLOC_BASE};
+use crate::lower::Layout;
+use crate::Build;
+
+/// A global's cell in a thread's block, in bytes (`docs/wasm-engine.md` §3.3).
+const CELL: u32 = 16;
 
 /// What an access reaches past the address its base register holds, in either direction:
 /// the largest offset an instruction has. The engine's guard is to be longer.
 const REACH: u64 = 1 << 16;
 
-fn unsupported(what: &str) -> WasmError {
-    WasmError::Unsupported(format!("native AArch64 code: {what}"))
+fn unsupported(what: &str) -> CompileError {
+    CompileError::Body(format!("native AArch64 code: {what}"))
 }
 
 fn thunk_vm(vm: &Vm, base_reg: Option<u8>) -> ThunkVm<'_> {
     ThunkVm {
         globals: &vm.globals,
-        imported: vm.imported,
-        code_directory: vm.code_directory.map(|t| ThunkTable { at: t.at, imported: t.imported, base: t.base, length: t.length }),
+        first_global: vm.first_global,
+        block: vm.block,
+        code_directory: vm.code_directory,
         memory: vm.memory,
-        memory_base: vm.memory_base,
-        store: vm.store,
         epoch: vm.epoch,
         deadline: vm.deadline,
         stack_limit: vm.stack_limit,
@@ -48,8 +52,8 @@ pub(crate) fn body(
     first: u32,
     code_directory: Option<u32>,
     srcloc: &dyn Fn(u64) -> Option<u32>,
-    cx: &ForeignMachineCx<'_>,
-) -> WasmResult<ForeignMachineCode> {
+    cx: &MachineCx<'_>,
+) -> Build<MachineCode> {
     let too_large = || unsupported("the context is too large");
     let base = native.regs.base();
     let owned = Owned {
@@ -96,7 +100,8 @@ pub(crate) fn body(
             (&made, None)
         }
     };
-    machine_code(blob, alignment, first, srcloc, cx)
+    let func = |callee: Callee| first.saturating_add(Funcs::ordinal(Role::Callee(callee)));
+    Ok(finish(blob, alignment, srcloc, &func))
 }
 
 /// Builds native arm64 own code for a generated-code [`Region`] (`docs/arch.md` §8.16, §8.17).
@@ -105,11 +110,7 @@ pub(crate) fn body(
 /// contains only Cranelift-supported instructions and own-code emission declined it. Returns
 /// `Err` if own code failed on a `native_only` region (one containing instructions Cranelift
 /// cannot lower) or if the independent verifier refused the emitted code.
-pub(crate) fn region_body(
-    region: &Region,
-    target: &Target,
-    cx: &ForeignMachineCx<'_>,
-) -> WasmResult<Option<ForeignMachineCode>> {
+pub(crate) fn region_body(region: &Region, target: &Target, cx: &MachineCx<'_>) -> Build<Option<MachineCode>> {
     let Ok(host) = host(cx) else {
         return if region.native_only {
             Err(unsupported("region requires arm64 own code on a non-arm64 target"))
@@ -132,240 +133,144 @@ pub(crate) fn region_body(
                 .enumerate()
                 .map(|(i, &pc)| (pc, SRCLOC_BASE.saturating_add(1).saturating_add(i as u32)))
                 .collect();
-            let mut names = PrimaryMap::new();
-            let mut name = |_: Callee| names.push(cx.func_name(DefinedFuncIndex::from_u32(0)));
-            let buffer = finish(&blob, &|pc| locs.get(&pc).copied(), &mut name)?;
-            Ok(Some(ForeignMachineCode { buffer, names, alignment: None }))
+            // A region calls nothing of its module.
+            Ok(Some(finish(&blob, None, &|pc| locs.get(&pc).copied(), &|_| 0)))
         }
-        Err(RegionNotBuilt::Verifier(refused)) => {
-            Err(unsupported(&format!("region verifier refused at {refused}")))
-        }
-        Err(reason) if region.native_only => {
-            Err(unsupported(&format!("native-only region failed: {reason:?}")))
-        }
+        Err(RegionNotBuilt::Verifier(refused)) => Err(unsupported(&format!("region verifier refused at {refused}"))),
+        Err(reason) if region.native_only => Err(unsupported(&format!("native-only region failed: {reason:?}"))),
         Err(_) => Ok(None),
     }
 }
 
-fn region_vm(cx: &ForeignMachineCx<'_>, table_slots: u32) -> Option<RegionVm> {
-    let (module, offsets) = (cx.module(), cx.offsets());
-    let ptr = offsets.ptr;
-    if module.num_imported_memories == 0 || module.num_imported_tables == 0 {
-        return None;
-    }
-    Some(RegionVm {
-        table: offsets
-            .imported_tables()
-            .at(TableIndex::new(0))
-            .saturating_add(u32::from(ptr.vm_table_import().from())),
-        table_base: u32::from(ptr.vm_table_definition().base()),
-        table_slots,
-        memory: offsets
-            .imported_memories()
-            .at(MemoryIndex::new(0))
-            .saturating_add(u32::from(ptr.vm_memory_import().from())),
-        memory_base: u32::from(ptr.vm_memory_definition().base()),
-        store: u32::from(ptr.vmctx().store_context()),
-        epoch: u32::from(ptr.vmctx().epoch_ptr()),
-        deadline: u32::from(ptr.vm_store_context().epoch_deadline()),
-        stack_limit: u32::from(ptr.vm_store_context().stack_limit()),
-        func_ref_code: u32::from(ptr.vm_func_ref().wasm_call()),
-        func_ref_vmctx: u32::from(ptr.vm_func_ref().vmctx()),
-    })
-}
-
 /// The body of a guest function that compiled code runs nothing of (`Native::runs_compiled`):
-/// a single tail call to `__a64_resume`. Native code handles every block start of the
-/// function, so fallback reaches this slot only for a mid-block address (for example, a
-/// fault handler returning to the faulting instruction or the one after it).
-pub(crate) fn resume_stub(resume: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<ForeignMachineCode> {
-    let mut names = PrimaryMap::new();
-    let target = names.push(cx.func_name(resume));
+/// a single tail call to `resume`, the module's `__a64_resume`. Native code handles every
+/// block start of the function, so fallback reaches this slot only for a mid-block address
+/// (for example, a fault handler returning to the faulting instruction or the one after it).
+pub(crate) fn resume_stub(resume: u32) -> Build<MachineCode> {
     let stub = thunk::tail_stub();
     verify::verify_tail_stub(&stub, Callee::Compiled(Helper::Fallback))
         .map_err(|refused| unsupported(&format!("resume stub verifier refused at {refused}")))?;
-    let buffer = finish(&stub, &|_| None, &mut |_| target)?;
-    Ok(ForeignMachineCode { buffer, names, alignment: None })
+    Ok(finish(&stub, None, &|_| None, &|_| resume))
 }
 
-/// `blob` as a function body; `first` is the first of the native code's functions, which
-/// are what it may call.
-fn machine_code(
-    blob: &Blob,
-    alignment: Option<u32>,
-    first: u32,
-    srcloc: &dyn Fn(u64) -> Option<u32>,
-    cx: &ForeignMachineCx<'_>,
-) -> WasmResult<ForeignMachineCode> {
-    let mut names = PrimaryMap::new();
-    let mut name = |callee: Callee| {
-        let index = first.saturating_add(Funcs::ordinal(Role::Callee(callee)));
-        names.push(cx.func_name(DefinedFuncIndex::from_u32(index)))
-    };
-    let buffer = finish(blob, srcloc, &mut name)?;
-    Ok(ForeignMachineCode { buffer, names, alignment })
+/// `blob` as the engine takes a function body: bytes, and what the engine has to know of
+/// them. `func` is the function of the module each call of the code is to. Each word built
+/// from a guest instruction has the instruction's source location, as compiled code's do:
+/// that is how a crash report knows the instruction from the host address (`docs/arch.md`
+/// §8.17). The code's own words have none, so an address of them is never taken for the
+/// guest instruction before it.
+fn finish(blob: &Blob, align: Option<u32>, srcloc: &dyn Fn(u64) -> Option<u32>, func: &dyn Fn(Callee) -> u32) -> MachineCode {
+    let bytes = blob.words.iter().chain(&blob.meta).flat_map(|word| word.to_le_bytes()).collect();
+    let traps = blob.traps.iter().map(|&(offset, trap)| {
+        let code = match trap {
+            Trap::Memory => TrapCode::MemoryOutOfBounds,
+            Trap::Stack => TrapCode::StackExhausted,
+            Trap::Unreachable => TrapCode::Unreachable,
+        };
+        TrapSite { offset, code }
+    });
+    let relocs = blob.calls.iter().map(|&(offset, callee)| MachineReloc {
+        offset,
+        kind: RelocKind::Arm64Branch26,
+        func: func(callee),
+        addend: 0,
+    });
+    let redirects = blob.safepoints.iter().map(|&(from, to)| Redirect { from, to });
+    // A run of one location goes from where its instruction's words start to where the
+    // next one's do, and the last to the end of the instructions.
+    let end = blob.code.saturating_mul(4);
+    let ends = blob.pcs.iter().skip(1).map(|&(offset, _)| offset).chain([end]);
+    let locations = blob.pcs.iter().zip(ends).filter_map(|(&(start, pc), end)| {
+        let loc = srcloc(pc?)?;
+        (start < end).then_some(Location { start, end: end.min(blob.code.saturating_mul(4)), loc })
+    });
+    MachineCode {
+        bytes,
+        align: align.unwrap_or(0),
+        traps: traps.collect(),
+        relocs: relocs.collect(),
+        redirects: redirects.collect(),
+        locations: locations.collect(),
+    }
 }
 
 /// What the engine is, for the code to be built for; an error if no such code runs on it.
-pub(crate) fn host(cx: &ForeignMachineCx<'_>) -> WasmResult<Host> {
-    let tunables = cx.tunables();
+pub(crate) fn host(cx: &MachineCx<'_>) -> Build<Host> {
     if cx.isa().name() != "aarch64" {
         return Err(unsupported("the target is not arm64"));
     }
-    if !tunables.memory_reservation.is_power_of_two() || tunables.memory_may_move {
+    let plan = cx.memory_plan();
+    if !plan.reservation64.is_power_of_two() {
         return Err(unsupported("a memory is not one reservation the size of an address space"));
     }
-    if tunables.memory_guard_size < REACH.saturating_add(wasmos_abi::PAGE_SIZE.saturating_mul(2)) {
+    if plan.guard < REACH.saturating_add(wasmos_abi::PAGE_SIZE.saturating_mul(2)) {
         return Err(unsupported("the guard after a memory is too short"));
     }
-    // The code reads the address of another module's code from its function reference.
-    if cx.offsets().ptr.vm_func_ref().wasm_call() != crate::native::FUNC_REF_CODE {
-        return Err(unsupported("a function reference has its code elsewhere"));
+    if !cx.safepoints() {
+        return Err(unsupported("the engine's code has no safepoints"));
     }
-    // A body that is machine code has no IR for the engine to inline or to inline into.
-    if tunables.inlining != Inlining::No {
-        return Err(unsupported("the engine inlines functions"));
+    // The code reads the address of another module's code from its function's record.
+    if func_ref::CODE != i32::from(crate::native::FUNC_REF_CODE) {
+        return Err(unsupported("a function's record has its code elsewhere"));
     }
     let lse = cx.isa().isa_flags().iter().any(|flag| flag.name == "has_lse" && flag.as_bool() == Some(true));
-    Ok(Host { address_bits: tunables.memory_reservation.trailing_zeros(), lse })
+    Ok(Host { address_bits: plan.reservation64.trailing_zeros(), lse })
 }
 
 /// Where the engine keeps what the thunks use. `code_directory` is the index of the code
 /// directory's table, in a module of a process of several (`native::far`).
-fn vm(cx: &ForeignMachineCx<'_>, code_directory: Option<u32>) -> WasmResult<Vm> {
-    let (module, offsets) = (cx.module(), cx.offsets());
-    let ptr = offsets.ptr;
-    let first = GlobalIndex::from_u32(Layout::FIRST_DEFINED_GLOBAL);
-    // An object's register file is the executable's, which has each global one definition
-    // after the other: the executable's thunks are built only if it is so.
-    let size = u32::from(ptr.vm_global_definition().size());
-    let (globals, imported) = match module.defined_global_index(first) {
-        Some(_) => {
-            let globals: Vec<u32> = (0..Layout::GLOBAL_END)
-                .map(|index| match module.defined_global_index(GlobalIndex::from_u32(index)) {
-                    Some(defined) => offsets.globals().at(defined),
-                    // Only the kernel block's, which the thunks do not use.
-                    None => 0,
-                })
-                .collect();
-            let base = globals.get(first.index()).copied().unwrap_or(0);
-            let packed = (Layout::FIRST_DEFINED_GLOBAL..Layout::GLOBAL_END).zip(globals.iter().skip(first.index())).all(|(index, &at)| {
-                at.checked_sub(base) == index.checked_sub(Layout::FIRST_DEFINED_GLOBAL).and_then(|n| n.checked_mul(size))
-            });
-            if !packed {
-                return Err(unsupported("the register file is not one global after the other"));
-            }
-            (globals, None)
-        }
-        None => {
-            let globals = (0..Layout::GLOBAL_END)
-                .map(|index| index.saturating_sub(Layout::FIRST_DEFINED_GLOBAL).saturating_mul(size))
-                .collect();
-            let import = offsets.imported_globals().at(first).saturating_add(u32::from(ptr.vm_global_import().from()));
-            (globals, Some(import))
-        }
+fn vm(cx: &MachineCx<'_>, code_directory: Option<u32>) -> Build<Vm> {
+    let layout = cx.layout();
+    let offset = |at: Option<i32>, what: &str| at.and_then(|at| u32::try_from(at).ok()).ok_or_else(|| unsupported(what));
+    // The register file is the thread's, in a module that defines it and in one that has
+    // the executable's. The engine gives the globals of a thread that a module defines
+    // places one after the other in a thread's block, in the order of their indices
+    // (`docs/wasm-engine.md` §3.8), and the context says where the first is.
+    let scoped = |global: u32| match layout.global(global) {
+        Some(GlobalPlace::Thread(at)) => u32::try_from(at).ok(),
+        _ => None,
     };
-    if module.num_imported_memories == 0 {
-        return Err(unsupported("the module defines its memory"));
+    let first_global = scoped(Layout::FIRST_DEFINED_GLOBAL).ok_or_else(|| unsupported("the register file is not the thread's"))?;
+    if !(Layout::FIRST_DEFINED_GLOBAL..Layout::GLOBAL_END).all(|global| scoped(global).is_some()) {
+        return Err(unsupported("the register file is not the thread's"));
     }
-    let base = u32::from(ptr.vm_table_definition().base());
-    let length = u32::from(ptr.vm_table_definition().current_elements());
-    let code_directory = code_directory.map(TableIndex::from_u32).map(|table| match module.defined_table_index(table) {
-        Some(defined) => Table { at: offsets.tables().at(defined), imported: false, base, length },
-        None => {
-            let at = offsets.imported_tables().at(table).saturating_add(u32::from(ptr.vm_table_import().from()));
-            Table { at, imported: true, base, length }
-        }
-    });
+    let globals = (0..Layout::GLOBAL_END)
+        .map(|index| index.saturating_sub(Layout::FIRST_DEFINED_GLOBAL).saturating_mul(CELL))
+        .collect();
+    let code_directory = match code_directory {
+        Some(table) => Some(offset(layout.table(table), "the module has no code directory")?),
+        None => None,
+    };
     Ok(Vm {
         globals,
-        imported,
+        first_global,
+        block: offset(Some(thread::GLOBALS), "a thread has no block of globals")?,
         code_directory,
-        memory: offsets.imported_memories().at(MemoryIndex::new(0)).saturating_add(u32::from(ptr.vm_memory_import().from())),
-        memory_base: u32::from(ptr.vm_memory_definition().base()),
-        store: u32::from(ptr.vmctx().store_context()),
-        epoch: u32::from(ptr.vmctx().epoch_ptr()),
-        deadline: u32::from(ptr.vm_store_context().epoch_deadline()),
-        stack_limit: u32::from(ptr.vm_store_context().stack_limit()),
+        memory: offset(layout.memory(0), "the module has no memory")?,
+        epoch: offset(Some(thread::EPOCH), "a thread has no epoch")?,
+        deadline: offset(Some(thread::DEADLINE), "a thread has no deadline")?,
+        stack_limit: offset(Some(thread::STACK_LIMIT), "a thread has no stack limit")?,
     })
 }
 
-type Buffer = cranelift_codegen::MachBufferFinalized<cranelift_codegen::Final>;
+/// Where the engine keeps what a region reads: in the context of its instance, which imports
+/// its memory and the table of regions, in the context of a thread, and in a function record.
+fn region_vm(cx: &MachineCx<'_>, table_slots: u32) -> Option<RegionVm> {
+    use wasmos_wasm_compile::layout::{func_ref, thread};
 
-/// `blob` as the engine takes a function body. Each word built from a guest instruction
-/// has the instruction's source location, as compiled code's do: that is how a crash report
-/// knows the instruction from the host address (`docs/arch.md` §8.17).
-#[cfg(target_arch = "aarch64")]
-fn finish(
-    blob: &Blob,
-    srcloc: &dyn Fn(u64) -> Option<u32>,
-    name: &mut dyn FnMut(Callee) -> ir::UserExternalNameRef,
-) -> WasmResult<Buffer> {
-    use cranelift_codegen::binemit::Reloc;
-    use cranelift_codegen::ir::{RelSourceLoc, TrapCode};
-    use cranelift_codegen::isa::aarch64::inst::Inst;
-    use cranelift_codegen::{MachBuffer, VCodeConstants};
-    use wasmtime_internal_cranelift::TRAP_UNREACHABLE;
-
-    use crate::native::Trap;
-
-    let mut buffer = MachBuffer::<Inst>::new();
-    let (mut traps, mut calls) = (blob.traps.iter().peekable(), blob.calls.iter().peekable());
-    let mut pcs = blob.pcs.iter().peekable();
-    let mut named: Vec<(Callee, ir::UserExternalNameRef)> = Vec::new();
-    // Every instruction is in a run of one location, the code's own in a run of none: an
-    // address of them is never taken for the guest instruction before it.
-    let end = blob.code.saturating_mul(4);
-    let mut run = false;
-    for (&word, at) in blob.words.iter().zip((0_u32..).step_by(4)) {
-        let starts = match pcs.next_if(|&&(offset, _)| offset == at) {
-            Some(&(_, pc)) => Some(pc),
-            None => (at == 0).then_some(None),
-        };
-        if let Some(pc) = starts.filter(|_| at < end) {
-            if run {
-                buffer.end_srcloc();
-            }
-            buffer.start_srcloc(pc.and_then(srcloc).map_or_else(RelSourceLoc::default, RelSourceLoc::new));
-            run = true;
-        } else if run && at == end {
-            buffer.end_srcloc();
-            run = false;
-        }
-        if let Some(&(_, trap)) = traps.next_if(|&&(offset, _)| offset == at) {
-            buffer.add_trap(match trap {
-                Trap::Memory => TrapCode::HEAP_OUT_OF_BOUNDS,
-                Trap::Stack => TrapCode::STACK_OVERFLOW,
-                Trap::Unreachable => TRAP_UNREACHABLE,
-            });
-        }
-        if let Some(&(_, callee)) = calls.next_if(|&&(offset, _)| offset == at) {
-            let known = named.iter().find(|&&(other, _)| other == callee).map(|&(_, name)| name);
-            let name = known.unwrap_or_else(|| {
-                let name = name(callee);
-                named.push((callee, name));
-                name
-            });
-            buffer.add_reloc(Reloc::Arm64Call, &ir::ExternalName::User(name), 0);
-        }
-        buffer.put4(word);
+    let (desc, layout) = (cx.desc(), cx.layout());
+    if desc.imported_memories == 0 || desc.imported_tables == 0 {
+        return None;
     }
-    if run {
-        buffer.end_srcloc();
-    }
-    for &word in &blob.meta {
-        buffer.put4(word);
-    }
-    if traps.next().is_some() || calls.next().is_some() || pcs.next().is_some() {
-        return Err(unsupported("a record is out of order"));
-    }
-    let buffer = buffer.finish(&VCodeConstants::with_capacity(0), &mut Default::default());
-    // The locations are the module's own, from no base.
-    Ok(buffer.apply_base_srcloc(ir::SourceLoc::new(0)))
-}
-
-/// The engine builds a function body only with the instruction type of its own target.
-#[cfg(not(target_arch = "aarch64"))]
-fn finish(_: &Blob, _: &dyn Fn(u64) -> Option<u32>, _: &mut dyn FnMut(Callee) -> ir::UserExternalNameRef) -> WasmResult<Buffer> {
-    Err(unsupported("the host is not arm64"))
+    let offset = |at: i32| u32::try_from(at).ok();
+    Some(RegionVm {
+        table: offset(layout.table(0)?)?,
+        table_slots,
+        memory: offset(layout.memory(0)?)?,
+        epoch: offset(thread::EPOCH)?,
+        deadline: offset(thread::DEADLINE)?,
+        stack_limit: offset(thread::STACK_LIMIT)?,
+        func_ref_code: offset(func_ref::CODE)?,
+        func_ref_context: offset(func_ref::CONTEXT)?,
+    })
 }

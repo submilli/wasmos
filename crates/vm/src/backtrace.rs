@@ -1,4 +1,4 @@
-//! Wasmtime DWARF symbolication, Rust/C++ demangling, per-process backtrace cache, and guest
+//! DWARF symbolication of the engine's frames, Rust/C++ demangling, per-process backtrace cache, and guest
 //! `SYS_backtrace` / `SYS_backtrace_symbolize` encoding (`SUB-2567`; `docs/abi.md` §15).
 
 #![forbid(unsafe_code)]
@@ -12,9 +12,11 @@ use wasmos_abi::backtrace::{
 };
 use wasmos_kernel::crash::{CrashFrame, CrashFrameKind};
 use wasmos_kernel::mem::GuestMemory;
-use wasmtime::{Module, WasmBacktrace};
+use wasmos_wasm_engine::{Frame, Module};
 
-/// Maximum Wasm frames Wasmtime captures per trap or `WasmBacktrace::capture`.
+use crate::symbols::{Lines, ModuleSymbols};
+
+/// The most frames of compiled code the engine captures per trap or for a backtrace.
 pub(crate) const ENGINE_BACKTRACE_MAX_FRAMES: usize = 128;
 
 /// Maximum unique `(pc -> CrashFrame)` symbolication entries retained per live process for
@@ -81,68 +83,64 @@ pub fn demangle_symbol(raw: &str) -> String {
     raw.to_string()
 }
 
-fn resolve_module_id_and_path(
-    modules: &[ProcessModuleEntry],
-    frame_module: &Module,
-    fallback_exe: &str,
-) -> (u16, String) {
-    for entry in modules {
-        if Module::same(&entry.module, frame_module) {
-            let path = if entry.path.is_empty() {
-                fallback_exe.to_string()
-            } else {
-                entry.path.clone()
-            };
-            return (entry.id, path);
-        }
-    }
-    let path = frame_module
-        .name()
-        .filter(|n| !n.is_empty())
-        .unwrap_or(fallback_exe)
-        .to_string();
-    (0, path)
+/// The process's module a frame is in, with its number and its path in backtraces.
+fn module_of(modules: &[ProcessModuleEntry], id: Option<u64>) -> Option<&ProcessModuleEntry> {
+    let id = id?;
+    modules.iter().find(|entry| entry.module.id() == id)
 }
 
-/// Converts a captured [`WasmBacktrace`] into `(packed_pc, CrashFrame)` entries, expanding any
-/// DWARF-inlined subroutine frames and demangling Rust/C++ symbol names.
+/// The frames of a trap or of a backtrace (`frames`, innermost first, as the engine gives
+/// them) as the kernel reports them: each with the name of its function, its offsets and,
+/// where the module's file has debugging information, its lines, one entry for the function
+/// and one for each function inlined there. With each the number the guest is given for it.
+/// `link` is the link register at a trap, which names a caller that native code has in no
+/// frame (`crate::native_frames`).
 #[must_use]
 pub(crate) fn symbolize_wasm_backtrace(
-    bt: &WasmBacktrace,
+    frames: &[Frame],
+    link: Option<u64>,
     modules: &[ProcessModuleEntry],
     fallback_exe: &str,
     max_entries: usize,
 ) -> (Vec<(u64, CrashFrame)>, bool) {
-    let raw_frames = bt.frames();
     let mut out = Vec::new();
-    let mut truncated = raw_frames.len() >= ENGINE_BACKTRACE_MAX_FRAMES;
+    let mut truncated = frames.len() >= ENGINE_BACKTRACE_MAX_FRAMES;
+    // The debugging information of a module is read once for all of its frames.
+    let mut lines: BTreeMap<u64, Option<Lines<'_>>> = BTreeMap::new();
 
-    for shown in crate::native_frames::shown(raw_frames, modules) {
-        let frame = &*shown.info;
-        let (module_id, module_path) =
-            resolve_module_id_and_path(modules, frame.module(), fallback_exe);
+    for shown in crate::native_frames::shown(frames, modules, link) {
+        let entry = module_of(modules, shown.module);
+        let symbols = entry.and_then(|entry| ModuleSymbols::of(&entry.module));
+        let (module_id, module_path) = match entry {
+            Some(entry) if !entry.path.is_empty() => (entry.id, entry.path.clone()),
+            Some(entry) => (entry.id, fallback_exe.to_string()),
+            None => (0, fallback_exe.to_string()),
+        };
         let func_index = shown.func_index();
-        let module_offset = frame.module_offset().and_then(|o| u64::try_from(o).ok());
-        let func_offset = shown.func_offset().and_then(|o| u64::try_from(o).ok());
-        let (pc_offset, is_func_index) = match module_offset.and_then(|o| u32::try_from(o).ok()) {
+        let location = shown.location;
+        let module_offset = location.map(u64::from);
+        let func_offset = shown.func_offset(symbols);
+        let (pc_offset, is_func_index) = match location {
             Some(off) => (off, false),
             None => (func_index, true),
         };
-        let symbols = frame.symbols();
-        if symbols.is_empty() {
+        let module_lines = match (symbols, shown.module) {
+            (Some(symbols), Some(id)) => lines.entry(id).or_insert_with(|| symbols.lines()).as_ref(),
+            _ => None,
+        };
+        let sources = match (module_lines, location) {
+            (Some(lines), Some(location)) => lines.at(location),
+            _ => Vec::new(),
+        };
+        let own_name = || shown.func_name(symbols).map(str::to_string);
+        if sources.is_empty() {
             if out.len() >= max_entries {
                 truncated = true;
                 break;
             }
-            let raw_name = shown.func_name().map(str::to_string);
+            let raw_name = own_name();
             let func_name = raw_name.as_deref().map(demangle_symbol);
-            let pc = WasmFramePc {
-                module_id,
-                inline_idx: 0,
-                offset: pc_offset,
-                is_func_index,
-            }
-            .encode();
+            let pc = WasmFramePc { module_id, inline_idx: 0, offset: pc_offset, is_func_index }.encode();
             out.push((
                 pc,
                 CrashFrame {
@@ -160,45 +158,36 @@ pub(crate) fn symbolize_wasm_backtrace(
                     has_dwarf: false,
                 },
             ));
-        } else {
-            let sym_count = symbols.len();
-            for (sym_idx, sym) in symbols.iter().enumerate() {
-                if out.len() >= max_entries {
-                    truncated = true;
-                    break;
-                }
-                let is_outermost = sym_idx.saturating_add(1) == sym_count;
-                let raw_name = sym.name().map(str::to_string).or_else(|| {
-                    is_outermost
-                        .then(|| shown.func_name().map(str::to_string))
-                        .flatten()
-                });
-                let func_name = raw_name.as_deref().map(demangle_symbol);
-                let pc = WasmFramePc {
-                    module_id,
-                    inline_idx: u8::try_from(sym_idx).unwrap_or(u8::MAX),
-                    offset: pc_offset,
-                    is_func_index,
-                }
-                .encode();
-                out.push((
-                    pc,
-                    CrashFrame {
-                        kind: CrashFrameKind::Wasm,
-                        module: Some(module_path.clone()),
-                        func_index: Some(func_index),
-                        func_name,
-                        raw_name,
-                        file: sym.file().map(str::to_string),
-                        line: sym.line(),
-                        column: sym.column(),
-                        module_offset,
-                        func_offset,
-                        inlined: !is_outermost,
-                        has_dwarf: true,
-                    },
-                ));
+            continue;
+        }
+        let count = sources.len();
+        for (index, source) in sources.into_iter().enumerate() {
+            if out.len() >= max_entries {
+                truncated = true;
+                break;
             }
+            let is_outermost = index.saturating_add(1) == count;
+            let raw_name = source.name.or_else(|| is_outermost.then(own_name).flatten());
+            let func_name = raw_name.as_deref().map(demangle_symbol);
+            let inline_idx = u8::try_from(index).unwrap_or(u8::MAX);
+            let pc = WasmFramePc { module_id, inline_idx, offset: pc_offset, is_func_index }.encode();
+            out.push((
+                pc,
+                CrashFrame {
+                    kind: CrashFrameKind::Wasm,
+                    module: Some(module_path.clone()),
+                    func_index: Some(func_index),
+                    func_name,
+                    raw_name,
+                    file: source.file,
+                    line: source.line,
+                    column: source.column,
+                    module_offset,
+                    func_offset,
+                    inlined: !is_outermost,
+                    has_dwarf: true,
+                },
+            ));
         }
     }
 
@@ -314,7 +303,7 @@ pub(crate) fn exec_sys_backtrace_args(
     os: &crate::os::Os,
     pid: i32,
     exe_path: &str,
-    bt: &WasmBacktrace,
+    frames: &[Frame],
     mem: &mut dyn GuestMemory,
     args: &[u64],
 ) -> i64 {
@@ -323,7 +312,7 @@ pub(crate) fn exec_sys_backtrace_args(
         i32::from_ne_bytes((args.get(1).copied().unwrap_or(0) as u32).to_ne_bytes());
     let skip_frames =
         i32::from_ne_bytes((args.get(2).copied().unwrap_or(0) as u32).to_ne_bytes());
-    exec_sys_backtrace(os, pid, exe_path, bt, mem, out_pcs, max_frames, skip_frames)
+    exec_sys_backtrace(os, pid, exe_path, frames, mem, out_pcs, max_frames, skip_frames)
         .unwrap_or_else(Errno::to_syscall_ret)
 }
 
@@ -332,7 +321,7 @@ fn exec_sys_backtrace(
     os: &crate::os::Os,
     pid: i32,
     exe_path: &str,
-    bt: &WasmBacktrace,
+    frames: &[Frame],
     mem: &mut dyn GuestMemory,
     out_pcs: u64,
     max_frames: i32,
@@ -346,7 +335,7 @@ fn exec_sys_backtrace(
         .map_err(|_| Errno::Einval)?
         .min(MAX_BACKTRACE_FRAMES);
     let modules = os.process_modules(pid);
-    let (all_pairs, _) = symbolize_wasm_backtrace(bt, &modules, exe_path, MAX_BACKTRACE_FRAMES);
+    let (all_pairs, _) = symbolize_wasm_backtrace(frames, None, &modules, exe_path, MAX_BACKTRACE_FRAMES);
     let available = all_pairs.get(skip..).unwrap_or(&[]);
     if max_want == 0 {
         return Ok(i64::try_from(available.len()).unwrap_or(i64::MAX));

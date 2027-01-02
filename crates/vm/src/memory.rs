@@ -12,14 +12,17 @@ use wasmos_kernel::mem::{GuestMem, PagePerm};
 use wasmos_kernel::mm::{AddressSpace, InitialRegion, KernelVmaKind, MmChargeError, VmaProt};
 use wasmos_kernel::oom::OomDiagnosis;
 use wasmos_kernel::state::KernelState;
-use wasmtime::{AsContextMut, Memory, MemoryType, MemoryTypeBuilder, Store};
+use wasmos_hostmem::HostMemError;
+use std::sync::Arc;
+
+use wasmos_wasm_engine::{Error as EngineError, Memory, MemoryType};
 
 use crate::admission::format_bytes;
 use crate::error::{GuestFault, KernelBug};
-use crate::fault::{VmError, VmResult, classify_resource_error, take_if_kernel_bug};
+use crate::fault::{VmError, VmResult, classify_resource_error};
 use crate::guest_mem::ProcMem;
 use crate::os::Os;
-use crate::state::StoreData;
+use crate::proc_store::{Cx, Store};
 
 pub(crate) const WASM_PAGE_SIZE: u64 = PAGE_SIZE;
 pub(crate) const WASM_PAGE_SHIFT: u32 = PAGE_SHIFT;
@@ -40,7 +43,7 @@ pub(crate) const fn bytes_to_pages(bytes: u64) -> u64 {
 /// Writes `bytes` at `addr` in the process memory `mem`, as the kernel: `EFAULT` unless every
 /// page of the range is mapped writable.
 pub(crate) fn write_guest(
-    store: &mut Store<StoreData>,
+    store: &Store,
     mem: Memory,
     addr: u64,
     bytes: &[u8],
@@ -53,7 +56,7 @@ pub(crate) fn write_guest(
 /// Initializes a newly allocated thread kernel block (`docs/abi.md` §6): `state = RUNNING` and
 /// `frame_buf_{start,end,top} = 0` until the thread's first `fork` (M3-07).
 pub(crate) fn init_kernel_block_at(
-    store: &mut Store<StoreData>,
+    store: &Store,
     mem: Memory,
     kb_addr: u64,
 ) -> Result<(), GuestFault> {
@@ -72,7 +75,7 @@ pub(crate) fn init_kernel_block_at(
 }
 
 pub(crate) fn set_rewind_result(
-    store: &mut Store<StoreData>,
+    store: &Store,
     mem: Memory,
     kb_addr: u64,
     res: i64,
@@ -85,26 +88,19 @@ pub(crate) fn set_rewind_result(
     write_guest(store, mem, res_addr, &res.to_le_bytes()).map_err(efault)
 }
 
-pub(crate) fn kernel_memory_new(
-    store: &mut Store<StoreData>,
-    ty: MemoryType,
-) -> wasmtime::Result<Memory> {
-    store.data_mut().limiter_mut().allow_memory_grow = true;
-    let res = Memory::new(&mut *store, ty);
-    store.data_mut().limiter_mut().allow_memory_grow = false;
-    res
+/// Makes a memory of the process, which only the kernel may: the store's provider refuses
+/// any other (`proc_store::ProcessMemories`).
+pub(crate) fn kernel_memory_new(store: &Store, ty: MemoryType) -> Result<Memory, EngineError> {
+    Memory::new(store, ty)
 }
 
-/// Synchronously grows `mem` by `delta` Wasm pages under the Store's synchronous `ResourceLimiter`.
-pub(crate) fn kernel_memory_grow(
-    mut store: impl AsContextMut<Data = StoreData>,
-    mem: Memory,
-    delta: u64,
-) -> wasmtime::Result<u64> {
-    let mut cx = store.as_context_mut();
-    cx.data_mut().limiter_mut().allow_memory_grow = true;
-    let res = mem.grow(&mut cx, delta);
-    cx.data_mut().limiter_mut().allow_memory_grow = false;
+/// Grows `mem` by `delta` Wasm pages, which only the kernel may: a guest's `memory.grow` finds
+/// the switch off. `None`: the memory has no room for them.
+pub(crate) fn kernel_memory_grow(cx: &impl Cx, mem: Memory, delta: u64) -> Result<Option<u64>, EngineError> {
+    let may_grow = cx.data().memory_may_grow();
+    may_grow.store(true, std::sync::atomic::Ordering::Release);
+    let res = mem.grow(cx.engine_store(), delta);
+    may_grow.store(false, std::sync::atomic::Ordering::Release);
     res
 }
 
@@ -168,7 +164,7 @@ pub(crate) fn mm_charge_to_vm_error(
 /// address space will contain. The reservation is unmapped when the owning `Store` drops on
 /// process exit or `execve`.
 pub(crate) fn allocate_process_memory(
-    store: &mut Store<StoreData>,
+    store: &Store,
     init_pages: u64,
 ) -> VmResult<Memory> {
     let min_pages = init_pages.max(1);
@@ -183,22 +179,15 @@ pub(crate) fn allocate_process_memory(
         .into());
     }
     let task_pages = (task_size >> WASM_PAGE_SHIFT).max(min_pages);
-    let mut mem_ty = MemoryTypeBuilder::default();
-    mem_ty.memory64(true);
-    mem_ty.min(task_pages);
-    let built_ty = mem_ty.build().map_err(classify_resource_error)?;
-    let mem = kernel_memory_new(store, built_ty)
+    let mem = kernel_memory_new(store, MemoryType::new64(task_pages, None))
         .map_err(|err| classify_process_memory_error(err, task_size))?;
-    // The engine must have taken the memory from `hostmem`, as one reservation of `TASK_SIZE`.
-    let registry = store.data().os().host.address_spaces();
-    let Some(reservation) = registry.lookup(mem.data_ptr(&*store)) else {
-        return Err(KernelBug::Host(
-            "process memory is not a hostmem reservation: the vendored Wasmtime lacks the \
-             memory-creator change (delete vendor/ and run scripts/apply-wasmtime-patch.py)"
-                .to_string(),
-        )
-        .into());
+    // The engine takes the memory from the store's provider, as one reservation of
+    // `TASK_SIZE`: the only one the store has.
+    let reservations = store.reservations();
+    let [reservation] = reservations.as_slice() else {
+        return Err(KernelBug::Invariant("a process's store has another memory than the process memory").into());
     };
+    let reservation = Arc::clone(reservation);
     let spans_task_size = u64::try_from(reservation.size()).is_ok_and(|size| size == task_size)
         && u64::try_from(reservation.page_size()).is_ok_and(|page| page == WASM_PAGE_SIZE);
     if !spans_task_size {
@@ -207,27 +196,34 @@ pub(crate) fn allocate_process_memory(
     if reservation.committed_bytes() != 0 {
         return Err(KernelBug::Invariant("the engine committed pages of a process memory").into());
     }
-    store.data_mut().set_address_space(reservation);
+    // The page below the memory is the one native code reads at its safepoints
+    // (`crate::safepoint`): without it that code would read what is not the process's.
+    if reservation.guard_before() < wasmos_hostmem::host_page_size() {
+        return Err(KernelBug::Invariant("a process memory has no guard before it").into());
+    }
+    if !store.data().set_address_space(mem, reservation) {
+        return Err(KernelBug::Invariant("a process's store was given a second process memory").into());
+    }
     Ok(mem)
 }
 
 /// Distinguishes a failed host virtual address-space reservation from an OS memory-budget error
 /// (`SUB-2945`). Both map to `ENOMEM` when a guest calls `fork` or `posix_spawn`, while an error
 /// surfacing from [`Os::start`] names the host process's address space instead of the OS limit.
-pub(crate) fn classify_process_memory_error(err: wasmtime::Error, task_size: u64) -> VmError {
-    let err = match take_if_kernel_bug(err) {
-        Err(bug) => return VmError::Bug(bug),
-        Ok(e) => e,
+pub(crate) fn classify_process_memory_error(err: EngineError, task_size: u64) -> VmError {
+    // What the host refused, if the provider says it was the host.
+    let refused = match &err {
+        EngineError::Resource(io) => io.get_ref().and_then(|inner| inner.downcast_ref::<HostMemError>()),
+        _ => None,
     };
-    let msg = format!("{err:#}");
-    if msg.contains("host reserve failed") {
+    if let Some(HostMemError::Host { op: "reserve", source }) = refused {
         return VmError::Guest(GuestFault::address_space_exhausted(format!(
-            "failed to reserve {} of host virtual address space for a guest process ({msg}); \
+            "failed to reserve {} of host virtual address space for a guest process ({source}); \
              lower `HostConfig::task_size` (`--task-size`) or run another host process",
             format_bytes(task_size),
         )));
     }
-    VmError::Guest(GuestFault::oom(msg))
+    classify_resource_error(err)
 }
 
 /// [`allocate_process_memory`] for a new image: every page of `[PAGE_SIZE, init_pages * PAGE_SIZE)`
@@ -235,11 +231,11 @@ pub(crate) fn classify_process_memory_error(err: wasmtime::Error, task_size: u64
 /// space of the image exists, [`wasmos_kernel::mm::AddressSpace::mirror_all`] gives each page the
 /// protection of its mapping and unmaps the rest. Page 0 is never mapped.
 pub(crate) fn allocate_image_memory(
-    store: &mut Store<StoreData>,
+    store: &Store,
     init_pages: u64,
 ) -> VmResult<Memory> {
     let mem = allocate_process_memory(store, init_pages)?;
-    let mut guest_mem = ProcMem::new(&mut *store, mem)?;
+    let mut guest_mem = ProcMem::new(store, mem)?;
     let image_end = init_pages
         .max(1)
         .saturating_mul(WASM_PAGE_SIZE)
@@ -256,7 +252,7 @@ pub(crate) fn allocate_image_memory(
 /// Ends the loading of an image: gives every page the protection of its mapping in `mm`, the
 /// address space the image starts with, and unmaps what no mapping covers.
 pub(crate) fn protect_image(
-    store: &mut Store<StoreData>,
+    store: &Store,
     mem: Memory,
     mm: &AddressSpace,
 ) -> VmResult<()> {
@@ -314,7 +310,7 @@ impl Os {
 /// Runs a synchronous closure under `os`'s kernel lock with [`ProcMem`] over `mem`.
 pub(crate) fn with_os_kernel_and_mem<R>(
     os: &Os,
-    store: &mut Store<StoreData>,
+    store: &Store,
     mem: Memory,
     f: impl FnOnce(&mut KernelState, &mut ProcMem<'_>) -> R,
 ) -> Result<R, KernelBug> {
@@ -328,7 +324,7 @@ pub(crate) fn with_os_kernel_and_mem<R>(
 /// flat linear memory only if the chosen placement exceeds the current extent.
 pub(crate) fn alloc_kernel_vma(
     os: &Os,
-    store: &mut Store<StoreData>,
+    store: &Store,
     mem: Memory,
     pid: i32,
     bytes: u64,
@@ -357,14 +353,15 @@ pub(crate) fn alloc_kernel_vma(
     let needed_end = base
         .checked_add(aligned)
         .ok_or_else(|| GuestFault::oom("kernel VMA end overflow"))?;
-    let cur_bytes = mem.size(&*store).saturating_mul(WASM_PAGE_SIZE);
+    let cur_bytes = mem.size(store).map_err(KernelBug::Engine)?.saturating_mul(WASM_PAGE_SIZE);
     if needed_end > cur_bytes {
         let delta_pages = bytes_to_pages(needed_end.saturating_sub(cur_bytes));
-        let _ = kernel_memory_grow(&mut *store, mem, delta_pages)
-            .map_err(classify_resource_error)?;
+        kernel_memory_grow(store, mem, delta_pages)
+            .map_err(classify_resource_error)?
+            .ok_or_else(|| GuestFault::oom("the process memory has no room for a kernel region"))?;
     }
     // Pages first, mapping second: a region the address space lists is always backed.
-    let mut guest_mem = ProcMem::new(&mut *store, mem)?;
+    let mut guest_mem = ProcMem::new(store, mem)?;
     guest_mem
         .discard_pages(base, aligned)
         .and_then(|()| guest_mem.protect_pages(base, aligned, PagePerm::RW))
@@ -389,7 +386,7 @@ pub(crate) fn alloc_kernel_vma(
 /// Frees a kernel-owned VMA of process `pid` and gives its pages back to the host.
 pub(crate) fn free_kernel_vma(
     os: &Os,
-    store: &mut Store<StoreData>,
+    store: &Store,
     mem: Memory,
     pid: i32,
     base: u64,

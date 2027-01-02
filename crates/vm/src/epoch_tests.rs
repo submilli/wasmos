@@ -11,7 +11,7 @@ use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::signal::{KSigAction, SIGUSR1, SignalActions};
 use wasmos_kernel::state::{ProcessEntry, ThreadEntry};
-use wasmtime::{Extern, FiberStep, Func, FuncType, Module};
+use wasmos_wasm_engine::{Extern, FuncType, Module, Progress};
 
 use super::{
     DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_SLICE_TICKS, HostYieldHook, HostYieldOutcome,
@@ -24,7 +24,10 @@ use crate::linker::{host_slice_expired, host_yield_if_expired, host_yield_now};
 use crate::memory::{allocate_image_memory, init_kernel_block_at};
 use crate::os::Os;
 use crate::os_config::OsConfig;
-use crate::process_vm::{ProcessVm, ProcessVmParts, instantiate_in_store, new_process_store};
+use crate::proc_store::host_func;
+use crate::process_vm::{
+    ChargedFiber, ProcessVm, ProcessVmParts, instantiate_in_store, new_process_store, reserve_fiber_stack,
+};
 use crate::state::DEFAULT_PROCESS_STORE_LIMITS;
 
 fn make_test_host(tick_interval: Duration) -> Arc<Host> {
@@ -220,11 +223,11 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
         let _run_guard = host.enter_epoch_run();
 
         let (mut store, store_id) = new_process_store(&os, 1, 1);
-        let mem = allocate_image_memory(&mut store, 2)
+        let mem = allocate_image_memory(&store, 2)
             .unwrap_or_else(|e| panic!("allocate_image_memory failed: {e:?}"));
 
         let kb_addr = PAGE_SIZE;
-        init_kernel_block_at(&mut store, mem, kb_addr)
+        init_kernel_block_at(&store, mem, kb_addr)
             .unwrap_or_else(|e| panic!("init_kernel_block_at: {e:?}"));
         {
             let mut k = os.lock_kernel().unwrap_or_else(|e| panic!("lock: {e:?}"));
@@ -281,7 +284,7 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
             );
         }
 
-        let module = Module::new(os.engine(), build_host_call_wasm())
+        let module = Module::new(os.engine(), &build_host_call_wasm())
             .unwrap_or_else(|e| panic!("Module::new failed: {e}"));
 
         let continue_iters = Arc::new(AtomicU64::new(0));
@@ -296,11 +299,10 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
         let clr_seen = Arc::clone(&saw_clear_on_next_resume);
         let forced_seen = Arc::clone(&forced_yield_done);
 
-        let spin_ty = FuncType::new(os.engine(), [], []);
-        let spin_fn = Func::new(&mut store, spin_ty, move |mut caller, _args, _results| {
+        let spin_fn = host_func(&store, FuncType::new([], []), move |caller, _args, _results| {
             // 1. Spin cooperatively until 2 slice-driven yields occur.
             while y_done.load(Ordering::Acquire) < 2 {
-                match host_yield_if_expired(&mut caller)? {
+                match host_yield_if_expired(caller)? {
                     HostYieldOutcome::Continue => {
                         c_iters.fetch_add(1, Ordering::Relaxed);
                         std::thread::yield_now();
@@ -316,22 +318,25 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
                 }
             }
             // 2. Also verify unconditional cooperative yield (`host_yield_now`).
-            let out = host_yield_now(&mut caller)?;
+            let out = host_yield_now(caller)?;
             if matches!(out, HostYieldOutcome::Yielded { .. }) {
                 forced_seen.store(true, Ordering::Release);
             }
             Ok(())
-        });
+        })
+        .unwrap_or_else(|e| panic!("host_func: {e}"));
 
         let instance = instantiate_in_store(&mut store, &module, &[Extern::Func(spin_fn)])
-            .await
             .unwrap_or_else(|e| panic!("instantiate failed: {e:?}"));
         let run_fn = instance
-            .get_typed_func::<(), ()>(&mut store, "run")
-            .unwrap_or_else(|e| panic!("get run: {e}"));
-        let fiber_id = store
-            .spawn_task_fiber(run_fn, ())
-            .unwrap_or_else(|e| panic!("spawn_task_fiber: {e}"));
+            .func(&store, "run")
+            .unwrap_or_else(|e| panic!("get run: {e}"))
+            .unwrap_or_else(|| panic!("the module exports no `run`"));
+        // A thread of the engine that starts at `run` with its first step.
+        let thread = store.new_thread().unwrap_or_else(|e| panic!("new_thread: {e}"));
+        let stack_guard =
+            reserve_fiber_stack(&os, 1, "test").unwrap_or_else(|e| panic!("reserve_fiber_stack: {e:?}"));
+        let mut fiber = ChargedFiber::spawn(thread, run_fn, Vec::new(), stack_guard);
 
         let mut proc_vm = ProcessVm::new(
             Arc::clone(&os),
@@ -341,12 +346,8 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
         // Step 1: host loop runs for 1 full slice (`slice_ticks = 3`), then yields.
         let epoch_before_step1 = host.current_epoch();
         prepare_step(&os, &mut proc_vm, 1).unwrap_or_else(|e| panic!("prepare_step 1: {e:?}"));
-        let step1 = proc_vm
-            .store
-            .step_task_fiber(fiber_id)
-            .await
-            .unwrap_or_else(|e| panic!("step 1: {e}"));
-        assert_eq!(step1, FiberStep::Suspended);
+        let step1 = fiber.step().unwrap_or_else(|e| panic!("step 1: {e:?}"));
+        assert_eq!(step1, Progress::Suspended);
         let elapsed_ticks_1 = host.current_epoch().saturating_sub(epoch_before_step1);
         assert!(
             elapsed_ticks_1 >= slice_ticks,
@@ -367,12 +368,8 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
         }
         let epoch_before_step2 = host.current_epoch();
         prepare_step(&os, &mut proc_vm, 1).unwrap_or_else(|e| panic!("prepare_step 2: {e:?}"));
-        let step2 = proc_vm
-            .store
-            .step_task_fiber(fiber_id)
-            .await
-            .unwrap_or_else(|e| panic!("step 2: {e}"));
-        assert_eq!(step2, FiberStep::Suspended);
+        let step2 = fiber.step().unwrap_or_else(|e| panic!("step 2: {e:?}"));
+        assert_eq!(step2, Progress::Suspended);
         assert!(
             saw_signal_on_resume.load(Ordering::Acquire),
             "host_yield_if_expired must report signal_pending=true on resume"
@@ -390,12 +387,8 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
             }
         }
         prepare_step(&os, &mut proc_vm, 1).unwrap_or_else(|e| panic!("prepare_step 3: {e:?}"));
-        let step3 = proc_vm
-            .store
-            .step_task_fiber(fiber_id)
-            .await
-            .unwrap_or_else(|e| panic!("step 3: {e}"));
-        assert_eq!(step3, FiberStep::Suspended, "host_yield_now must suspend immediately");
+        let step3 = fiber.step().unwrap_or_else(|e| panic!("step 3: {e:?}"));
+        assert_eq!(step3, Progress::Suspended, "host_yield_now must suspend immediately");
         assert!(
             saw_clear_on_next_resume.load(Ordering::Acquire),
             "host_yield_if_expired must report signal_pending=false when no signal is pending"
@@ -403,33 +396,28 @@ fn in_fiber_host_yield_hook_preempts_host_loop_and_delivers_signal_pending_flag(
 
         // Step 4: completes cleanly after `host_yield_now` resumes.
         prepare_step(&os, &mut proc_vm, 1).unwrap_or_else(|e| panic!("prepare_step 4: {e:?}"));
-        let step4 = proc_vm
-            .store
-            .step_task_fiber(fiber_id)
-            .await
-            .unwrap_or_else(|e| panic!("step 4: {e}"));
-        assert_eq!(step4, FiberStep::Completed);
+        let step4 = fiber.step().unwrap_or_else(|e| panic!("step 4: {e:?}"));
+        assert_eq!(step4, Progress::Returned(Vec::new()));
         assert!(forced_yield_done.load(Ordering::Acquire));
 
         // Verify `host_slice_expired` reacts immediately to OS shutdown even with huge slice_ticks.
         os.sched.shutdown();
-        let spin_ty2 = FuncType::new(os.engine(), [], []);
         let expired_on_shutdown = Arc::new(AtomicBool::new(false));
         let exp_flag = Arc::clone(&expired_on_shutdown);
-        let check_fn = Func::new(&mut proc_vm.store, spin_ty2, move |caller, _args, _results| {
-            exp_flag.store(host_slice_expired(&caller), Ordering::Release);
+        let check_fn = host_func(&proc_vm.store, FuncType::new([], []), move |caller, _args, _results| {
+            exp_flag.store(host_slice_expired(caller), Ordering::Release);
             Ok(())
-        });
-        let inst2 = instantiate_in_store(&mut proc_vm.store, &proc_vm.module, &[Extern::Func(check_fn)])
-            .await
+        })
+        .unwrap_or_else(|e| panic!("host_func 2: {e}"));
+        let module = proc_vm.module.clone();
+        let inst2 = instantiate_in_store(&mut proc_vm.store, &module, &[Extern::Func(check_fn)])
             .unwrap_or_else(|e| panic!("instantiate 2: {e:?}"));
         let run2 = inst2
-            .get_typed_func::<(), ()>(&mut proc_vm.store, "run")
-            .unwrap_or_else(|e| panic!("get run2: {e}"));
+            .func(&proc_vm.store, "run")
+            .unwrap_or_else(|e| panic!("get run2: {e}"))
+            .unwrap_or_else(|| panic!("the module exports no `run`"));
         proc_vm.slice_state.begin(u64::MAX, false);
-        run2.call_async(&mut proc_vm.store, ())
-            .await
-            .unwrap_or_else(|e| panic!("call run2: {e}"));
+        proc_vm.store.call(run2, &[]).unwrap_or_else(|e| panic!("call run2: {e:?}"));
         assert!(
             expired_on_shutdown.load(Ordering::Acquire),
             "host_slice_expired must return true immediately once OS shutdown begins"

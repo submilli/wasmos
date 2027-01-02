@@ -49,7 +49,7 @@ pub(crate) fn try_fast_clock_gettime(
     data: &StoreData,
     clk_id: i32,
     tp_ptr: u64,
-) -> Option<wasmtime::Result<i64>> {
+) -> Option<crate::fault::ExecResult<i64>> {
     if data.pid() <= 0 {
         return Some(Err(HostTrap::FaultSignal(SIGILL).into()));
     }
@@ -64,7 +64,7 @@ pub(crate) fn try_fast_clock_gettime(
 
 /// Lock-free fast path for `gettimeofday(tv_ptr, _tz_ptr)`.
 #[inline]
-pub(crate) fn fast_gettimeofday(data: &StoreData, tv_ptr: u64) -> wasmtime::Result<i64> {
+pub(crate) fn fast_gettimeofday(data: &StoreData, tv_ptr: u64) -> crate::fault::ExecResult<i64> {
     if data.pid() <= 0 {
         return Err(HostTrap::FaultSignal(SIGILL).into());
     }
@@ -84,7 +84,7 @@ pub(crate) fn try_fast_untyped_clock(
     data: &StoreData,
     dyn_nr: u32,
     call_args: &[u64],
-) -> Option<wasmtime::Result<i64>> {
+) -> Option<crate::fault::ExecResult<i64>> {
     if dyn_nr == nr::CLOCK_GETTIME {
         let low = call_args.first().copied().unwrap_or(0) as u32;
         let clk_id = i32::from_ne_bytes(low.to_ne_bytes());

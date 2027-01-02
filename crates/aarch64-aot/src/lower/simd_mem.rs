@@ -6,7 +6,7 @@
 use cranelift_codegen::ir::types::{I64, I64X2, I8X16};
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
 use wasmos_aarch64::simd::Transfer;
-use wasmtime_environ::WasmResult;
+use crate::Build;
 
 use super::mem::Place;
 use super::simd::{lane_type, vector_type};
@@ -149,7 +149,7 @@ impl Lower<'_, '_, '_, '_> {
         }
     }
 
-    pub(super) fn simd_load(&mut self, inst: &Inst, transfer: Transfer) -> WasmResult<()> {
+    pub(super) fn simd_load(&mut self, inst: &Inst, transfer: Transfer) -> Build<()> {
         let (base, back) = self.simd_place(inst);
         let place = Place { index: base, offset: 0, back: None };
         let total = transfer.bytes();
@@ -205,7 +205,7 @@ impl Lower<'_, '_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn simd_store(&mut self, inst: &Inst, transfer: Transfer) -> WasmResult<()> {
+    pub(super) fn simd_store(&mut self, inst: &Inst, transfer: Transfer) -> Build<()> {
         let (base, back) = self.simd_place(inst);
         let place = Place { index: base, offset: 0, back: None };
         let total = transfer.bytes();

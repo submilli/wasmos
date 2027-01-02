@@ -4,8 +4,8 @@
 //!   parent (`Os::process_instance_count(parent_pid)` stays `Some(1)`).
 //! - Active `.data` mutations (both non-zero mutations and runtime-zeroed pages) survive `fork` in
 //!   both parent and child without active-segment clobbering.
-//! - A single static parent survives 10,050 sequential `fork`+`wait4` cycles (exceeding Wasmtime's
-//!   10,000-instance per-`Store` limit) with `process_instance_count(1) == Some(1)`.
+//! - A single static parent survives 10,050 sequential `fork`+`wait4` cycles (a child is
+//!   a store of its own, so none counts against its parent's) with `process_instance_count(1) == Some(1)`.
 
 #![allow(clippy::panic)]
 

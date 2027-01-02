@@ -31,7 +31,7 @@ pub const FAULT_RESUME: &str = "fault_resume";
 pub const BASE_PC: &str = "base_pc";
 /// Defined function index of the first guest function (`program.functions[0]`), immediately
 /// after the module's synthetic runtime functions.
-pub const FIRST_GUEST_DEFINED: usize = crate::envelope::SYNTHETIC_FUNCS as usize;
+pub const FIRST_GUEST_DEFINED: usize = crate::describe::SYNTHETIC_FUNCS as usize;
 /// The address a signal handler returns to.
 pub const SIGRETURN: &str = "sigreturn";
 /// The address, of the executable, whose slot makes the `svc` at `a64.pc` with the registers

@@ -20,7 +20,7 @@ End-to-end verification of the Python 3.13 ecosystem under WasmOS (post-M5/M6):
 
 ## Running locally
 
-Fast suite (~1–2 min with warm Wasmtime cache):
+Fast suite (~1–2 min with a warm cache of compiled modules):
 
 ```sh
 cargo build --release -p wasmos-cli --bin wasmos

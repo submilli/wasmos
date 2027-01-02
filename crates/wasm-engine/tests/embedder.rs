@@ -26,6 +26,24 @@ struct Given {
     size: AtomicU64,
     guard: u64,
     refused: Range<u64>,
+    /// What the memory shares with its store's data, if the test gives it something.
+    shared: Option<Shared>,
+}
+
+/// Something a memory and the data of its store both hold, and where the memory says how
+/// many held it when it was dropped.
+#[derive(Clone, Default)]
+struct Shared {
+    held: Arc<()>,
+    holders_at_drop: Arc<AtomicU64>,
+}
+
+impl Drop for Given {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.shared {
+            shared.holders_at_drop.store(Arc::strong_count(&shared.held) as u64, Ordering::Release);
+        }
+    }
 }
 
 impl Given {
@@ -90,6 +108,7 @@ struct Provider {
     asked: Mutex<Vec<(MemoryType, MemoryLayout)>>,
     /// The guard it claims: what it was asked for, unless the test wants it wrong.
     short_reservation: bool,
+    shared: Option<Shared>,
 }
 
 impl MemoryProvider for Provider {
@@ -101,6 +120,7 @@ impl MemoryProvider for Provider {
             size: AtomicU64::new(ty.limits.min * PAGE_SIZE),
             guard: layout.guard,
             refused: 4096..8192,
+            shared: self.shared.clone(),
         }))
     }
 }
@@ -121,7 +141,7 @@ const MEMORY: &str = r#"(module
 fn a_stores_memories_are_the_providers() {
     let engine = Engine::new(&small()).unwrap();
     let provider = Arc::new(Provider::default());
-    let options = StoreOptions { memory: Some(provider.clone()), limiter: None };
+    let options = StoreOptions { memory: Some(provider.clone()), limiter: None, data: None };
     let store = Store::with(&engine, options);
     let module = Module::new(&engine, &wat::parse_str(MEMORY).unwrap()).unwrap();
     let mut thread = Thread::new(&store).unwrap();
@@ -174,10 +194,32 @@ fn a_stores_memories_are_the_providers() {
 }
 
 #[test]
+fn a_store_lets_go_of_its_data_before_it_frees_its_memories() {
+    // An embedder keeps in the store's data what it needs of a memory at every call, and
+    // its provider has to know when a memory is dropped that nothing else holds it.
+    let engine = Engine::new(&small()).unwrap();
+    let shared = Shared::default();
+    let provider = Arc::new(Provider { shared: Some(shared.clone()), ..Provider::default() });
+    let data: Arc<dyn std::any::Any + Send + Sync> = Arc::new(Arc::clone(&shared.held));
+    let store = Store::with(&engine, StoreOptions { memory: Some(provider.clone()), limiter: None, data: Some(data) });
+    let module = Module::new(&engine, &wat::parse_str(MEMORY).unwrap()).unwrap();
+    let mut thread = Thread::new(&store).unwrap();
+    Instance::new(&store, &module, &[], &mut thread).unwrap();
+    let holders = Arc::clone(&shared.holders_at_drop);
+    // The provider's copy, the memory's, the data's and this one.
+    assert_eq!(Arc::strong_count(&shared.held), 4);
+    drop((shared, provider, thread));
+    assert_eq!(holders.load(Ordering::Acquire), 0, "the memory lives as long as its store");
+    drop(store);
+    // The memory, and the provider that made it, which the store lets go of last. Not the data.
+    assert_eq!(holders.load(Ordering::Acquire), 2, "the data was released before the memory");
+}
+
+#[test]
 fn a_memory_of_another_layout_is_refused_where_it_is_given() {
     let engine = Engine::new(&small()).unwrap();
     let provider = Arc::new(Provider { short_reservation: true, ..Provider::default() });
-    let store = Store::with(&engine, StoreOptions { memory: Some(provider), limiter: None });
+    let store = Store::with(&engine, StoreOptions { memory: Some(provider), limiter: None, data: None });
     let module = Module::new(&engine, &wat::parse_str(MEMORY).unwrap()).unwrap();
     let mut thread = Thread::new(&store).unwrap();
     assert!(matches!(Instance::new(&store, &module, &[], &mut thread), Err(Error::Arguments(_))));
@@ -190,7 +232,7 @@ fn a_memory_of_another_layout_is_refused_where_it_is_given() {
             Provider::default().new_memory(ty, MemoryLayout { guard: 0, ..layout })
         }
     }
-    let store = Store::with(&engine, StoreOptions { memory: Some(Arc::new(Unguarded)), limiter: None });
+    let store = Store::with(&engine, StoreOptions { memory: Some(Arc::new(Unguarded)), limiter: None, data: None });
     let limits = Limits { min: 1, max: None };
     let made = Memory::new(&store, MemoryType { limits, addr: AddrType::I64 });
     assert!(matches!(made, Err(Error::Arguments(_))));
@@ -243,7 +285,7 @@ fn the_limiter_is_asked_before_the_engine_allocates_for_a_store() {
     let stack = engine.config().stack_size as u64;
     let start = 2 * stack as i64 + 4096;
     let budget = Budget::new(start);
-    let store = Store::with(&engine, StoreOptions { memory: None, limiter: Some(budget.clone()) });
+    let store = Store::with(&engine, StoreOptions { memory: None, limiter: Some(budget.clone()), data: None });
 
     // A thread's stack, and a second; a third does not fit.
     let mut thread = Thread::new(&store).unwrap();
@@ -371,4 +413,17 @@ fn a_callee_inside_a_host_function_suspends_and_yields() {
     assert_eq!(progress, Progress::Yielded);
     let progress = std::thread::spawn(move || thread.resume().unwrap()).join().unwrap();
     assert_eq!(progress, Progress::Returned(vec![Val::I32(5)]));
+}
+
+#[test]
+fn a_module_keeps_what_the_embedder_attaches_to_it() {
+    let engine = Engine::new(&Config::default()).unwrap();
+    let module = Module::new(&engine, &wat::parse_str("(module)").unwrap()).unwrap();
+    assert!(module.attached().is_none());
+    let copy = module.clone();
+    assert!(module.attach(Arc::new(String::from("names"))));
+    // Once, and for every copy of the module.
+    assert!(!copy.attach(Arc::new(7_u32)));
+    let kept = copy.attached().and_then(|data| data.downcast_ref::<String>());
+    assert_eq!(kept.map(String::as_str), Some("names"));
 }

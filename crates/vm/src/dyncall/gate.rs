@@ -7,15 +7,16 @@
 
 use wasmos_kernel::dyncall_counts::DyncallCounts;
 use wasmos_kernel::signal::{SIGILL, SIGSEGV};
-use wasmtime::{Caller, Func, FuncType, Store, Table, Val};
+use wasmos_wasm_engine::{Func, FuncType, Table, Val};
+use crate::proc_store::{Caller, Store, host_func};
 
 use super::bridge::Scalar;
 use super::{Task, a64, bits_of, scalars, val_of};
-use crate::dyn_code::a64_tier_of_mut;
-use crate::fault::HostTrap;
+use crate::dyn_code::with_a64_tier;
+use crate::fault::{HostTrap, VmResult, classify_resource_error};
 use crate::linker::lock_caller_kernel;
-use crate::process_vm::MAX_HOST_TO_WASM_ENTRY_DEPTH;
-use crate::state::{StoreData, caller_task};
+use crate::host::MAX_HOST_TO_WASM_ENTRY_DEPTH;
+use crate::proc_store::caller_task;
 
 /// What a gate bridges: its signature under AAPCS64.
 #[derive(Debug, PartialEq, Eq)]
@@ -57,24 +58,25 @@ fn gate_of(ty: &FuncType) -> Option<Gate> {
 /// `table` is the function table the code called through this import calls out to. A module
 /// that imports its table is bound with it; `None` is the table the calling module exports.
 /// `module` is the module that imports the gate.
-pub(crate) fn bind(store: &mut Store<StoreData>, ty: FuncType, table: Option<Table>, module: GateModule) -> Func {
-    match gate_of(&ty) {
-        Some(gate) => Func::new(store, ty, move |mut caller, args, results| {
-            call(&mut caller, &gate, table, module, args, results)
+pub(crate) fn bind(store: &Store, ty: &FuncType, table: Option<Table>, module: GateModule) -> VmResult<Func> {
+    let func = match gate_of(ty) {
+        Some(gate) => host_func(store, ty.clone(), move |caller, args, results| {
+            call(caller, &gate, table, module, args, results)
         }),
-        None => Func::new(store, ty, |_caller, _args, _results| Err(HostTrap::FaultSignal(SIGILL).into())),
-    }
+        None => host_func(store, ty.clone(), |_caller, _args, _results| Err(HostTrap::FaultSignal(SIGILL).into())),
+    };
+    func.map_err(classify_resource_error)
 }
 
 /// One call through a gate: `args` are the callee's arguments followed by the target.
 fn call(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     gate: &Gate,
     table: Option<Table>,
     module: GateModule,
     args: &[Val],
     results: &mut [Val],
-) -> wasmtime::Result<()> {
+) -> crate::fault::ExecResult<()> {
     let (os, pid, tid) = caller_task(caller);
     let Some((target, args)) = args.split_last() else {
         return Err(HostTrap::KernelBug("a gate import was called without a target".to_string()).into());
@@ -100,7 +102,7 @@ fn call(
     };
     let task = Task { pid, tid, kb };
     let mut counts = DyncallCounts::default();
-    let outcome = if usize::try_from(depth).is_ok_and(|d| d <= MAX_HOST_TO_WASM_ENTRY_DEPTH) {
+    let outcome = if depth <= MAX_HOST_TO_WASM_ENTRY_DEPTH {
         a64::enter(caller, &os, task, &gate.a64, table, &args, bits_of(target), &mut counts)
     } else {
         Err(HostTrap::A64Fault {
@@ -113,7 +115,7 @@ fn call(
     // On every way out, a thread that unwinds included: it has no interpreter frame until it
     // comes back in. What the code did is added to its process here, under the lock this takes
     // anyway (`/proc/<pid>/dyncall`, `docs/abi.md` §12.7).
-    let tier = a64_tier_of_mut(caller).take_counts();
+    let tier = with_a64_tier(caller, |tier| tier.take_counts());
     counts.regions = counts.regions.saturating_add(tier.compiled).saturating_add(tier.shared);
     counts.translate_us = counts.translate_us.saturating_add(tier.compile_micros);
     let _ = lock_caller_kernel(&os)?.leave_dyncall_frame(pid, tid, may_fork, &counts);
@@ -128,12 +130,12 @@ fn call(
 
 #[cfg(test)]
 mod tests {
-    use wasmtime::{Engine, ValType};
+    use wasmos_wasm_engine::ValType;
 
     use super::*;
 
     fn bridged(params: &[ValType], results: &[ValType]) -> Option<Gate> {
-        let ty = FuncType::new(&Engine::default(), params.iter().cloned(), results.iter().cloned());
+        let ty = FuncType::new(params.iter().copied(), results.iter().copied());
         gate_of(&ty)
     }
 
@@ -158,7 +160,7 @@ mod tests {
         assert_eq!(bridged(&[], &[]), None, "no target");
         assert_eq!(bridged(&[I64, I32], &[]), None, "the target is not an i64");
         assert_eq!(bridged(&[V128, I64], &[]), None);
-        assert_eq!(bridged(&[ValType::EXTERNREF, I64], &[]), None);
+        assert_eq!(bridged(&[ValType::ExternRef, I64], &[]), None);
         assert_eq!(bridged(&[I64], &[V128]), None);
         assert_eq!(bridged(&[I64], &[I64, I64]), None, "two results");
     }

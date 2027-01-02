@@ -1,5 +1,7 @@
-//! M1-11 synchronous `ResourceLimiter` and explicit per-`Store` resource-limit tests
-//! (`docs/arch.md` §3.7, §15; `docs/arch-plan.md` M1-11).
+//! The limits of one process's store (`docs/arch.md` §3.7; `docs/arch-plan.md` M1-11): what
+//! counts against `StoreResourceLimits::instances` (a module, so a library `dlopen` loads) and
+//! what does not (a thread, which runs in the instances the process has), and the process
+//! memory, which only the kernel grows.
 
 #![allow(clippy::panic)]
 
@@ -8,7 +10,7 @@ mod support;
 use std::sync::Arc;
 
 use support::{
-    Arg, BaseImage, Errno, OsConfig, TargetHeader, WasmProg, decode_i64s, linux,
+    Arg, BaseImage, OsConfig, TargetHeader, WasmProg, decode_i64s, linux,
     lookup_by_import_name, new_host, passive_data, push_section, push_sleb, push_str, push_uleb,
     run_wasm, strs, test_runtime, wasm_config,
 };
@@ -60,7 +62,7 @@ fn emit_futex_wait_zero(p: &mut WasmProg, addr: i64, tmp_i32: u32) {
 }
 
 #[test]
-fn explicit_per_store_limits_enforce_concurrent_cap_and_recover_after_thread_exit() {
+fn threads_of_a_static_process_take_none_of_the_stores_instances() {
     let mut p = WasmProg::new().with_mem_pages(8).with_kernel_block();
     let boot = p.scratch(32 * 3);
     let ctids = p.scratch(8 * 3);
@@ -118,27 +120,29 @@ fn explicit_per_store_limits_enforce_concurrent_cap_and_recover_after_thread_exi
         p.drop_top();
     };
 
-    // With `StoreResourceLimits { instances: 3, tables: 3, memories: 1 }`:
-    // main (1) + slot 0 (2) + slot 1 (3) succeed; concurrent slot 2 hits cap -> -ENOMEM.
+    // The store may hold one instance, and the program is it. A thread is a thread of the
+    // engine in that instance with globals of its own, so three at once are all admitted:
+    // what bounds the threads of an OS is `pids.max` and the budget (`thread_limits.rs`).
     clone_slot(&mut p, 0);
     clone_slot(&mut p, 1);
     clone_slot(&mut p, 2);
 
-    // Release and join slot 0 -> returns its instance to the pool -> retry slot 2 succeeds.
+    // Release and join slot 0, then make a thread in its place.
     wake_slot(&mut p, 0);
     emit_futex_wait_zero(&mut p, ctids, ctid_tmp);
-    clone_slot(&mut p, 2);
+    clone_slot(&mut p, 0);
 
-    // Release and join remaining slots 1 and 2.
-    wake_slot(&mut p, 1);
-    wake_slot(&mut p, 2);
-    emit_futex_wait_zero(&mut p, ctids.saturating_add(8), ctid_tmp);
-    emit_futex_wait_zero(&mut p, ctids.saturating_add(16), ctid_tmp);
+    for slot in 0..3_i64 {
+        wake_slot(&mut p, slot);
+    }
+    for slot in 0..3_i64 {
+        emit_futex_wait_zero(&mut p, ctids.saturating_add(slot.saturating_mul(8)), ctid_tmp);
+    }
 
     let wasm = p.finish();
     let limits = StoreResourceLimits {
-        instances: 3,
-        tables: 3,
+        instances: 1,
+        tables: 1,
         memories: 1,
         regions: 0,
         region_heat: 0,
@@ -158,12 +162,16 @@ fn explicit_per_store_limits_enforce_concurrent_cap_and_recover_after_thread_exi
         (out, budget)
     });
     assert_eq!(out.exit_code, 0);
-    let &[t1, t2, t3_fail, t3_ok] = decode_i64s(&out.stdout).as_slice() else {
-        panic!("expected 4 clone results, got {:?}", decode_i64s(&out.stdout));
-    };
-    assert!(t1 > 1 && t2 > 1, "first two concurrent workers must succeed: {t1}, {t2}");
-    assert_eq!(t3_fail, Errno::Enomem.to_syscall_ret(), "3rd concurrent worker must hit instance cap");
-    assert!(t3_ok > 1, "retry after freeing slot 0 must succeed via pooled instance: {t3_ok}");
+    let tids = decode_i64s(&out.stdout);
+    assert_eq!(tids.len(), 4, "four clone results: {tids:?}");
+    assert!(
+        tids.iter().all(|&tid| tid > 1),
+        "every thread is admitted by a store that may hold one instance: {tids:?}"
+    );
+    let mut distinct = tids.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 4, "each thread has a tid of its own: {tids:?}");
     assert_eq!(budget.used(), 0);
 }
 

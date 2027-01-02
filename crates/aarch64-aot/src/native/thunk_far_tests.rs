@@ -1,60 +1,53 @@
-//! The thunks of a module of a process of several (`far`): an object's, which imports the
-//! register file, and the code directory they tell the code where to find.
+//! The thunks of a module of a process of several (`far`): an object's, whose context says
+//! where the register file is in another word than the executable's, and the code directory
+//! they tell the code where to find.
 #![allow(clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use wasmos_aarch64::encode::asm;
 use wasmos_aarch64::step;
 
 use super::tests::{
-    after_the_call, engine, global, host, regs, run, slot_at, vm, End, Memory, Thread, HOST, HOST_FPCR, LIMIT, MEMORY,
-    RETURN, STACK, VMCTX,
+    after_the_call, called, engine, entered, global, host, regs, run, slot_at, vm, End, Memory, Thread, HOST,
+    HOST_FPCR, LIMIT, MEMORY, RETURN, STACK, VMCTX,
 };
-use super::{enter, helper, run as run_thunk, Table, Vm, FRAME, RESERVE};
+use super::{enter, helper, run as run_thunk, Vm, FRAME, RESERVE};
 use crate::lower::Layout;
 use crate::native::buffer::{Callee, Helper};
 use crate::native::plan::Regs;
 use crate::native::slot;
 
-/// The table's definition, when it is the module's own.
-const OWN_TABLE: u32 = 0x300;
-/// An imported table's definition.
-const TABLE: u64 = 0x2500_0000;
+/// Where the directory's slots are, and where the number of them is.
 const SLOTS: u64 = 0x2600_0000;
+const LENGTH: u64 = 0x2500_0000;
 
-/// An object's: the register file one global after the other, from the first, which the
-/// context has the address of; the directory imported or its own.
-fn object(imported: bool) -> Vm {
-    let globals = (0..Layout::GLOBAL_END).map(|index| 16 * index.saturating_sub(Layout::FIRST_DEFINED_GLOBAL)).collect();
-    let at = if imported { 0x90 } else { OWN_TABLE };
-    let code_directory = Some(Table { at, imported, base: 0, length: 8 });
-    Vm { globals, imported: Some(0x80), code_directory, ..super::tests::vm() }
+/// An object's: its context says where the register file is in another word than the
+/// executable's does, and it has the code directory, at `table` in its context.
+fn object(table: u32) -> Vm {
+    Vm { first_global: 0x80, code_directory: Some(table), ..vm() }
 }
 
-/// The directory with `slots` slots.
+/// The directory with `slots` slots: the context has the address of the slots, and after
+/// it the address of how many there are.
 fn directory(vm: &Vm, memory: &mut Memory, slots: u64) {
     let Some(table) = vm.code_directory else { return };
-    let definition = if table.imported {
-        memory.write(VMCTX + u64::from(table.at), TABLE);
-        TABLE
-    } else {
-        VMCTX + u64::from(table.at)
-    };
-    memory.write(definition, SLOTS);
-    memory.write(definition + 8, slots);
+    memory.write(VMCTX + u64::from(table), SLOTS);
+    memory.write(VMCTX + u64::from(table) + 8, LENGTH);
+    memory.write(LENGTH, slots);
 }
 
 #[test]
 fn an_objects_thunk_enters_with_the_executables_registers_and_the_directory() {
     let regs = regs();
-    for imported in [true, false] {
-        let vm = object(imported);
+    for table in [0x90, 0x300] {
+        let vm = object(table);
         let blob = enter(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
         let (mut cpu, mut memory) = (host(), engine(&vm));
         directory(&vm, &mut memory, 4);
         let (before, after) = (Thread(7), Thread(8));
         before.to_globals(&vm, &mut memory);
-        assert_eq!(global(&vm, Layout::x_global(0)), super::tests::IMPORTED + 16 * u64::from(Layout::x_global(0) - Layout::FIRST_DEFINED_GLOBAL));
-        cpu.set_x(2, VMCTX);
+        // Not where the executable's context of these tests says it is.
+        assert_ne!(global(&vm, Layout::x_global(0)), global(&super::tests::vm(), Layout::x_global(0)));
+        called(&mut cpu);
         cpu.set_x(4, 0x40_1000);
         let frame = STACK - 16;
         let mut calls = 0;
@@ -62,38 +55,38 @@ fn an_objects_thunk_enters_with_the_executables_registers_and_the_directory() {
             calls += 1;
             assert_eq!(callee, Callee::Code);
             assert_eq!(cpu.x(SP_REG), frame - u64::from(FRAME));
-            before.assert_in_code(&regs, frame, cpu, memory);
+            before.assert_in_code(&vm, &regs, frame, cpu, memory);
             assert_eq!(memory.read(slot_at(frame, slot::CODE_DIRECTORY)), SLOTS);
             assert_eq!(memory.read(slot_at(frame, slot::CODE_DIRECTORY_LAST)), 3);
             after.to_code(&regs, frame, cpu, memory);
             cpu.set_x(regs.t0, 0x40_2000);
             true
         });
-        assert_eq!((end, calls, cpu.x(2)), (End::Returned, 1, 0x40_2000), "{imported}");
+        assert_eq!((end, calls, cpu.x(2)), (End::Returned, 1, 0x40_2000), "{table:#x}");
         after.assert_in_globals(&vm, &memory);
     }
 }
 
-/// A helper may map code, which grows the directory and can move it: the code is told where
-/// it is now.
+/// A helper may map code, which grows the directory: the code is told what it is now, read
+/// from the context again.
 #[test]
 fn a_helper_tells_the_code_where_the_directory_is_now() {
-    let (regs, vm) = (regs(), object(true));
+    let (regs, vm) = (regs(), object(0x90));
     let blob = helper(&regs, &vm, HOST, Helper::Syscall).unwrap_or_else(|| panic!("no thunk"));
     let (mut cpu, mut memory) = (host(), engine(&vm));
     directory(&vm, &mut memory, 4);
     let frame = STACK - 16;
     cpu.set_x(29, frame);
     cpu.set_x(SP_REG, frame - u64::from(FRAME));
-    memory.write(slot_at(frame, slot::VMCTX), VMCTX);
+    entered(&vm, frame, &mut memory);
     memory.write(slot_at(frame, slot::MEM), super::tests::MEMORY);
     cpu.set_x(regs.mem, super::tests::MEMORY);
     let thread = Thread(9);
     thread.to_code(&regs, frame, &mut cpu, &mut memory);
     let end = run(&blob, &mut cpu, &mut memory, |_, _, memory| {
         thread.assert_in_globals(&vm, memory);
-        memory.write(TABLE, SLOTS + 0x1000);
-        memory.write(TABLE + 8, 0);
+        memory.write(VMCTX + 0x90, SLOTS + 0x1000);
+        memory.write(LENGTH, 0);
         true
     });
     assert_eq!(end, End::Returned);
@@ -112,7 +105,7 @@ fn enter_returns_to_compiled_caller_without_looping_even_after_reset() {
     let (mut cpu, mut memory) = (host(), engine(&vm));
     let (before, after) = (Thread(11), Thread(12));
     before.to_globals(&vm, &mut memory);
-    cpu.set_x(2, VMCTX);
+    called(&mut cpu);
     cpu.set_x(4, 0x40_1000);
     let frame = STACK - 16;
     let mut calls = 0;
@@ -146,7 +139,7 @@ fn bail_out_stores_the_out_of_range_stack_pointer_without_looping_back() {
     let (mut cpu, mut memory) = (host(), engine(&vm));
     let (before, after) = (Thread(13), Thread(14));
     before.to_globals(&vm, &mut memory);
-    cpu.set_x(2, VMCTX);
+    called(&mut cpu);
     cpu.set_x(4, 0x40_1000);
     let frame = STACK - 16;
     let bad_sp = 0xdead_beef_cafe_babe_u64;
@@ -196,7 +189,7 @@ fn home_base_enters_bails_and_roundtrips_through_thunks() {
         let before = Thread(3);
         before.to_globals(&vm, &mut memory);
         memory.write(global(&vm, Layout::x_global(28)), init_base);
-        cpu.set_x(2, VMCTX);
+        called(&mut cpu);
         cpu.set_x(4, 0x40_1000);
         let (_, base_host) = regs.base().unwrap_or_else(|| panic!("expected base"));
         let end = run(&entry_blob, &mut cpu, &mut memory, |callee, cpu, _| {
@@ -214,7 +207,7 @@ fn home_base_enters_bails_and_roundtrips_through_thunks() {
     let (mut cpu, mut memory) = (host(), engine(&vm));
     Thread(4).to_globals(&vm, &mut memory);
     memory.write(global(&vm, Layout::x_global(28)), 1_u64 << HOST.address_bits);
-    cpu.set_x(2, VMCTX);
+    called(&mut cpu);
     cpu.set_x(4, 0x40_1000);
     let end = run(&entry_blob, &mut cpu, &mut memory, |_, _, _| false);
     assert_eq!(end, End::Called(Callee::Compiled(Helper::Fallback)));
@@ -229,7 +222,7 @@ fn home_base_enters_bails_and_roundtrips_through_thunks() {
     cpu.set_x(regs.mem, MEMORY);
     let before = Thread(5);
     before.to_code(&regs, frame, &mut cpu, &mut memory);
-    memory.write(slot_at(frame, slot::VMCTX), VMCTX);
+    entered(&vm, frame, &mut memory);
     memory.write(slot_at(frame, slot::MEM), MEMORY);
     memory.write(slot_at(frame, slot::HOST_FPCR), HOST_FPCR);
     memory.write(slot_at(frame, slot::BAIL), RETURN);

@@ -5,7 +5,8 @@
 //! - Every task the kernel or the VM layer starts is a boundary a panic stops at, so each
 //!   place that starts one is listed here with what makes it one. A new place fails this guard
 //!   until it is put behind the OS's `FaultLatch` (`crates/kernel/src/fault.rs`) and listed.
-//! - The APIs of the engine that abort the process by design are named nowhere.
+//! - Nothing of the kernel's side ends the host process, and the engine carries a panic of a
+//!   host function past compiled code instead of letting it unwind into it.
 //!
 //! `failure_containment.rs` is the behaviour: panics injected into one OS while others run.
 
@@ -46,7 +47,7 @@ const BOUNDARIES: [(&str, &str); 11] = [
 
 /// Files that start a thread of the Host itself, which runs no code of any OS.
 const HOST_THREADS: [(&str, &str); 1] =
-    [("vm/src/epoch.rs", "the epoch ticker: it only advances the engine's epoch")];
+    [("vm/src/epoch.rs", "the ticker: it only counts ticks and arms the safepoints that are due")];
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -194,25 +195,57 @@ fn a_panic_unwinds_in_every_profile() {
     }
 }
 
+/// Ways to end the host process without unwinding.
+const ENDS: [&str; 3] = ["process::abort", "process::exit", "abort_unwind"];
+
 #[test]
-fn the_engine_is_never_asked_to_do_what_aborts_the_process() {
-    // `Engine::unload_process_handlers` aborts when another handler was installed after
-    // Wasmtime's, and guest debugging aborts when code cannot be made executable again
-    // (`docs/arch.md` §13.3). Neither is used.
-    for krate in ["vm", "hostmem", "cwasm", "aarch64-aot", "daemon", "ffi", "cli"] {
+fn nothing_ends_the_host_process_and_a_panic_never_unwinds_into_compiled_code() {
+    // The kernel's side never ends the process: a failure there is an error or a panic, and
+    // both stop at the OS's boundary (`docs/arch.md` §13.3). The CLI may exit; it runs no OS
+    // in its own process that another shares.
+    let ours = ["abi", "kernel", "vm", "hostmem", "aarch64", "aarch64-aot", "oci", "daemon", "ffi", "wasm-compile"];
+    for krate in ours {
         for (rel, src) in sources(krate) {
-            assert!(
-                !code_has(&src, &["unload_process_handlers", "guest_debug("]),
-                "{rel} uses an engine API that aborts the host process"
-            );
+            assert!(!code_has(&src, &ENDS), "{rel} ends the host process instead of returning an error");
         }
     }
-    // The debugger's code is not even built into the engine.
-    let manifest = read(&workspace_root().join("crates/vm/Cargo.toml"));
-    let wasmtime = manifest
-        .lines()
-        .find(|line| line.starts_with("wasmtime = "))
-        .unwrap_or_else(|| panic!("crates/vm/Cargo.toml names no wasmtime dependency"));
-    assert!(wasmtime.contains("default-features = false"), "{wasmtime}");
-    assert!(!wasmtime.contains("\"debug\""), "{wasmtime}");
+    // The engine does in one place per host: the base of a coroutine's stack, which has no
+    // caller to return to and is never reached again once its function finished.
+    let mut enders: Vec<String> =
+        sources("wasm-engine").into_iter().filter(|(_, src)| code_has(src, &ENDS)).map(|(rel, _)| rel).collect();
+    enders.sort();
+    assert_eq!(
+        enders,
+        ["wasm-engine/src/stack/unix.rs", "wasm-engine/src/stack/windows.rs"],
+        "a file of the engine ends the host process, or the list here is out of date"
+    );
+    let crates = workspace_root().join("crates");
+    for file in ["wasm-engine/src/stack/unix.rs", "wasm-engine/src/stack/windows.rs"] {
+        let src = read(&crates.join(file));
+        let code = non_test_part(&src);
+        assert_eq!(
+            code.lines().filter(|line| !line.trim().starts_with("//") && line.contains("process::abort")).count(),
+            1,
+            "{file} aborts in more than the one place a finished coroutine cannot return from"
+        );
+        assert!(code_has(code, &["shared.run();"]) && code_has(code, &["switch_out(shared);"]), "{file}");
+    }
+    // Compiled code has no unwind tables, so a panic must not reach it. A panic of a host
+    // function (a syscall of the kernel's) is caught where compiled code called, carried past
+    // it as a trap, and continues where the thread was entered; one of the function a
+    // coroutine runs is caught at the base of its stack and continues in who resumed it.
+    for (file, needles) in [
+        ("wasm-engine/src/entry.rs", &["catch_unwind(AssertUnwindSafe(|| host.invoke(thread, slots, fp)))"][..]),
+        ("wasm-engine/src/thread_state.rs", &["Some(Pending::Panic(panic)) => resume_unwind(panic),"][..]),
+        (
+            "wasm-engine/src/thread.rs",
+            &["catch_unwind(AssertUnwindSafe(|| job(state)))", "Some(Outcome::Panicked(panic)) => resume_unwind(panic),"][..],
+        ),
+        ("wasm-engine/src/stack/mod.rs", &["let _ = catch_unwind(AssertUnwindSafe(body));"][..]),
+    ] {
+        let src = read(&crates.join(file));
+        for needle in needles {
+            assert!(code_has(non_test_part(&src), &[needle]), "{file} no longer has `{needle}`");
+        }
+    }
 }

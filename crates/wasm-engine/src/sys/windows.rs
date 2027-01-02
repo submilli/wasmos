@@ -23,6 +23,13 @@ pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
     NonNull::new(base.cast::<u8>()).ok_or_else(io::Error::last_os_error)
 }
 
+/// Reserves `len` bytes that can be read and written, and read as zero.
+pub(super) fn map_accessible(len: usize) -> io::Result<NonNull<u8>> {
+    // SAFETY: reserving and committing at an address the system picks aliases nothing.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    NonNull::new(base.cast::<u8>()).ok_or_else(io::Error::last_os_error)
+}
+
 pub(super) fn commit(start: NonNull<u8>, len: usize) -> io::Result<()> {
     // SAFETY: the caller checked that the range lies inside a reservation this module made.
     let base = unsafe { VirtualAlloc(start.as_ptr().cast(), len, MEM_COMMIT, PAGE_READWRITE) };

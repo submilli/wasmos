@@ -8,7 +8,7 @@ use wasmos_kernel::dylink::{
     parent_dir_of, parse_dylink0,
 };
 use wasmos_kernel::mm::KernelVmaKind;
-use wasmtime::Memory;
+use wasmos_wasm_engine::Memory;
 
 use super::batch::{BatchLinkConfig, DsoBatchItem, instantiate_and_link_dso_batch};
 use super::dlfcn::{write_ctors_out, write_dl_err};
@@ -20,7 +20,7 @@ use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmError, VmResult};
 use crate::lifecycle::finish_process;
 use crate::memory::{
-    WASM_PAGE_SIZE, align_up_pow2, alloc_kernel_vma, bytes_to_pages, free_kernel_vma,
+    align_up_pow2, alloc_kernel_vma, free_kernel_vma,
 };
 use crate::os::Os;
 use crate::process_vm::{PostStep, ProcessVm};
@@ -132,9 +132,9 @@ async fn load_discovered_dlopen(
     let mem = proc_vm.memory;
     let is_global = (req.flags & RTLD_GLOBAL) != 0;
     let strict_now = (req.flags & RTLD_NOW) != 0;
-    let (rel_offsets, max_align, alloc_bytes) = compute_dlopen_vma_layout(&discovered);
+    let (rel_offsets, max_align, alloc_bytes) = super::topo::dlopen_vma_layout(&discovered);
     let region_base =
-        match alloc_kernel_vma(os, &mut proc_vm.store, mem, pid, alloc_bytes, KernelVmaKind::Dylink)
+        match alloc_kernel_vma(os, &proc_vm.store, mem, pid, alloc_bytes, KernelVmaKind::Dylink)
         {
             Ok((base, _)) => base,
             Err(VmError::Bug(bug)) => {
@@ -182,16 +182,12 @@ async fn load_discovered_dlopen(
         main_is_in_batch: false,
         strict_now,
     };
-    match instantiate_and_link_dso_batch(
-        os.linker(),
-        &mut proc_vm.store,
-        &mut dyn_state,
-        batch,
-        cfg,
-        &mut cur_tls_bases,
-    )
-    .await
-    {
+    // The modules are loaded as the thread that asked: on the store's own thread, with
+    // that thread's globals, which it is given back with what loading made of them.
+    let loaded = crate::thread_ctx::lend_thread_globals(&mut proc_vm, tid).and_then(|()| {
+        instantiate_and_link_dso_batch(os.linker(), &mut proc_vm.store, &mut dyn_state, batch, cfg, &mut cur_tls_bases)
+    });
+    match loaded {
         Err(VmError::Bug(bug)) => {
             rollback_dlopen_batch(os, &mut proc_vm, dyn_state, prev, (region_base, alloc_bytes))?;
             Err(bug)
@@ -224,6 +220,23 @@ async fn load_discovered_dlopen(
         Ok(new_indices) => {
             let (ctor_slots, all_loaded) =
                 commit_dlopen_batch(&mut proc_vm, tid, dyn_state, cur_tls_bases, &new_indices);
+            // What the process shares changed: every thread is told.
+            match crate::thread_ctx::return_thread_globals(&mut proc_vm, tid) {
+                Ok(()) => {}
+                Err(VmError::Bug(bug)) => return Err(bug),
+                Err(VmError::OomKill(diag)) => {
+                    os.trigger_oom_kill(*diag);
+                    drop(proc_vm);
+                    return Ok(PostStep::ProcessExited { main_exited: true });
+                }
+                Err(VmError::Guest(fault)) => {
+                    let signal = match fault {
+                        GuestFault::TrapSignal { signal, .. } => signal,
+                        _ => wasmos_kernel::signal::SIGSEGV,
+                    };
+                    return finish_process(os, proc_vm, i32::from(signal)).await;
+                }
+            }
             proc_vm.sync_modules_to_os();
             let fork_info = proc_vm.dyn_state.as_ref().map(DynamicProcessVm::compute_fork_info);
             if let Some(fi) = fork_info.as_ref() {
@@ -422,7 +435,7 @@ async fn discover_dlopen_inner(
         },
     )
     .await?;
-    crate::thread_ctx::ensure_thread_tls_allocated(os, proc_vm, tid).await?;
+    crate::thread_ctx::ensure_thread_tls_allocated(os, proc_vm, tid)?;
     let ds = proc_vm
         .dyn_state
         .take()
@@ -431,24 +444,6 @@ async fn discover_dlopen_inner(
         .get_thread(tid)
         .map_or_else(Vec::new, |tv| tv.ctx.dso_tls_bases().to_vec());
     Ok((list, ds, t_bases))
-}
-
-fn compute_dlopen_vma_layout(discovered: &[DiscoveredDso]) -> (Vec<(u64, u64)>, u64, u64) {
-    let mut rel_cursor = 0_u64;
-    let mut max_align = 4096_u64;
-    let mut rel_offsets = Vec::with_capacity(discovered.len());
-    for disc in discovered {
-        let align = disc.dylink.mem_align_bytes().max(4096);
-        max_align = max_align.max(align);
-        rel_cursor = align_up_pow2(rel_cursor, align);
-        let sz = disc.dylink.mem_size.max(16);
-        rel_offsets.push((rel_cursor, sz));
-        rel_cursor = rel_cursor.saturating_add(sz);
-    }
-    let head_pad = max_align.saturating_sub(WASM_PAGE_SIZE);
-    let needed_pages = bytes_to_pages(rel_cursor.saturating_add(head_pad)).max(1);
-    let alloc_bytes = needed_pages.saturating_mul(WASM_PAGE_SIZE);
-    (rel_offsets, max_align, alloc_bytes)
 }
 
 fn rollback_dlopen_batch(
@@ -465,7 +460,7 @@ fn rollback_dlopen_batch(
     dyn_state.next_handle = prev_next_handle;
     proc_vm.dyn_state = Some(dyn_state);
     let mem = proc_vm.memory;
-    free_kernel_vma(os, &mut proc_vm.store, mem, pid, region_base, alloc_bytes)
+    free_kernel_vma(os, &proc_vm.store, mem, pid, region_base, alloc_bytes)
 }
 
 fn commit_dlopen_batch(

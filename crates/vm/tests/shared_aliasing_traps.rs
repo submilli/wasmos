@@ -1,7 +1,7 @@
 //! Protection and unmap fault tests on shared-object mappings across two process memories
 //! (`docs/arch.md` §6.2, §11.1, §11.4; `docs/arch-plan.md` M6-01).
 //!
-//! Separated from `shared_aliasing_wasm.rs` so hardware `SIGSEGV` -> `siglongjmp` traps run in the
+//! Separated from `shared_aliasing_wasm.rs` so traps that start as a hardware `SIGSEGV` run in the
 //! main `kernel` CI job (alongside `protected_pages.rs`) while `shared_aliasing_wasm.rs` runs
 //! under LLVM ThreadSanitizer.
 
@@ -13,13 +13,18 @@
 )]
 
 #[cfg(unix)]
+mod engine_rig;
+
+#[cfg(unix)]
 mod unix_tests {
     use std::sync::Arc;
 
-    use wasmos_hostmem::{Access, HostMemoryCreator, PageState, SharedObject};
-    use wasmtime::{
-        Config, Engine, Extern, Instance, Memory, MemoryCreator, MemoryType, Module, Store, Trap,
+    use wasmos_hostmem::{
+        Access, HostMemoryProvider, PageState, Reservation, ReservationRegistry, SharedObject,
     };
+    use wasmos_wasm_engine::{Engine, Extern, Instance, Module};
+
+    use crate::engine_rig::{self, Proc, assert_oob};
 
     const PAGE: usize = 65_536;
     const PAGES: u64 = 16;
@@ -124,79 +129,55 @@ mod unix_tests {
         wasm
     }
 
-    fn engine(creator: &Arc<HostMemoryCreator>) -> Engine {
-        let mut cfg = Config::new();
-        cfg.wasm_memory64(true);
-        cfg.wasm_bulk_memory(true);
-        cfg.wasm_threads(true);
-        cfg.memory_reservation((32 * PAGE) as u64);
-        cfg.memory_guard_size((4 * PAGE) as u64);
-        cfg.memory_may_move(false);
-        cfg.with_host_memory(Arc::clone(creator) as Arc<dyn MemoryCreator>);
-        Engine::new(&cfg).unwrap_or_else(|e| panic!("engine: {e:?}"))
-    }
-
-    fn spawn_proc(engine: &Engine, module: &Module) -> (Store<()>, Memory, Instance) {
-        let mut store = Store::new(engine, ());
-        let mem = Memory::new(&mut store, MemoryType::new64(PAGES, None))
-            .unwrap_or_else(|e| panic!("Memory::new: {e:?}"));
-        let inst = Instance::new(&mut store, module, &[Extern::Memory(mem)])
-            .unwrap_or_else(|e| panic!("Instance::new: {e:?}"));
-        (store, mem, inst)
-    }
-
-    fn assert_oob<T: std::fmt::Debug>(res: wasmtime::Result<T>) {
-        let err = res.expect_err("expected MemoryOutOfBounds trap");
-        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds), "{err:?}");
+    /// A store whose one memory is a reservation the kernel commits nothing of, recorded in
+    /// `registry`: the memory of a process. Returns the reservation and the instance.
+    fn spawn_proc(engine: &Engine, module: &Module, registry: &Arc<ReservationRegistry>) -> (Proc, Arc<Reservation>, Instance) {
+        let mut proc = Proc::on(engine, HostMemoryProvider::kernel_managed_in(Arc::clone(registry)));
+        let mem = proc.memory64(PAGES);
+        let reservation = proc.reservation();
+        let inst = proc.instantiate(module, &[Extern::Memory(mem)]);
+        (proc, reservation, inst)
     }
 
     #[test]
     fn wasm_traps_on_read_only_no_access_and_unmapped_shared_pages_without_harming_peer() {
-        let creator = Arc::new(HostMemoryCreator::kernel_managed());
-        let eng = engine(&creator);
-        let module = Module::new(&eng, build_trap_module()).unwrap_or_else(|e| panic!("mod: {e:?}"));
+        let registry = Arc::new(ReservationRegistry::new());
+        let eng = engine_rig::engine((32 * PAGE) as u64, (4 * PAGE) as u64, false);
+        let module = engine_rig::module(&eng, &build_trap_module());
 
-        let (mut store_a, mem_a, inst_a) = spawn_proc(&eng, &module);
-        let (mut store_b, mem_b, inst_b) = spawn_proc(&eng, &module);
-        let res_a = creator.registry().lookup(mem_a.data_ptr(&store_a)).unwrap();
-        let res_b = creator.registry().lookup(mem_b.data_ptr(&store_b)).unwrap();
+        let (mut a, res_a, inst_a) = spawn_proc(&eng, &module, &registry);
+        let (mut b, res_b, inst_b) = spawn_proc(&eng, &module, &registry);
 
         res_b.commit(PAGE, PAGE, Access::ReadWrite).unwrap();
         let shm = SharedObject::new(2 * PAGE).unwrap();
         res_a.map_shared(2 * PAGE, 2 * PAGE, &shm, 0, Access::ReadWrite).unwrap();
         res_b.map_shared(6 * PAGE, 2 * PAGE, &shm, 0, Access::Read).unwrap();
 
-        let load_a = inst_a.get_typed_func::<i64, i64>(&mut store_a, "load64").unwrap();
-        let store_a_fn = inst_a.get_typed_func::<(i64, i64), ()>(&mut store_a, "store64").unwrap();
-
-        let load_b = inst_b.get_typed_func::<i64, i64>(&mut store_b, "load64").unwrap();
-        let store_b_fn = inst_b.get_typed_func::<(i64, i64), ()>(&mut store_b, "store64").unwrap();
-        let add_b = inst_b.get_typed_func::<(i64, i64), ()>(&mut store_b, "atomic_add64").unwrap();
-        let fill_b = inst_b.get_typed_func::<(i64, i64, i64), ()>(&mut store_b, "fill").unwrap();
-        let copy_b = inst_b.get_typed_func::<(i64, i64, i64), ()>(&mut store_b, "copy").unwrap();
-        let copy32_b = inst_b.get_typed_func::<(i64, i64), ()>(&mut store_b, "copy32").unwrap();
-
         let magic = 0x0102_0304_0506_0708_u64.cast_signed();
-        store_a_fn.call(&mut store_a, ((2 * PAGE + 64) as i64, magic)).unwrap();
-        assert_eq!(load_b.call(&mut store_b, (6 * PAGE + 64) as i64).unwrap(), magic);
+        a.ok_i64(inst_a, "store64", &[(2 * PAGE + 64) as i64, magic]);
+        assert_eq!(b.ok_i64(inst_b, "load64", &[(6 * PAGE + 64) as i64]), magic);
 
         // Read-only alias traps on scalar, atomic, inlined copy, and host-call fill/copy writes.
-        assert_oob(store_b_fn.call(&mut store_b, ((6 * PAGE + 64) as i64, 99)));
-        assert_oob(add_b.call(&mut store_b, ((6 * PAGE + 64) as i64, 1)));
-        assert_oob(copy32_b.call(&mut store_b, ((6 * PAGE) as i64, PAGE as i64)));
-        assert_oob(fill_b.call(&mut store_b, ((6 * PAGE) as i64, 0xFF, 512)));
-        assert_oob(copy_b.call(&mut store_b, ((6 * PAGE) as i64, PAGE as i64, 512)));
-        assert_eq!(load_a.call(&mut store_a, (2 * PAGE + 64) as i64).unwrap(), magic);
+        let mut oob_b = |name: &str, args: &[i64]| assert_oob(&b.call_i64(inst_b, name, args), name);
+        oob_b("store64", &[(6 * PAGE + 64) as i64, 99]);
+        oob_b("atomic_add64", &[(6 * PAGE + 64) as i64, 1]);
+        oob_b("copy32", &[(6 * PAGE) as i64, PAGE as i64]);
+        oob_b("fill", &[(6 * PAGE) as i64, 0xFF, 512]);
+        oob_b("copy", &[(6 * PAGE) as i64, PAGE as i64, 512]);
+        assert_eq!(a.ok_i64(inst_a, "load64", &[(2 * PAGE + 64) as i64]), magic);
 
         // Protecting to `Access::None` and unmapping trap on reads as well.
         res_b.protect(6 * PAGE, 2 * PAGE, Access::None).unwrap();
-        assert_oob(load_b.call(&mut store_b, (6 * PAGE + 64) as i64));
-        assert_oob(copy32_b.call(&mut store_b, (PAGE as i64, (6 * PAGE) as i64)));
+        oob_b("load64", &[(6 * PAGE + 64) as i64]);
+        oob_b("copy32", &[PAGE as i64, (6 * PAGE) as i64]);
 
         res_b.unmap_shared(6 * PAGE, 2 * PAGE).unwrap();
         assert_eq!(res_b.page_state(6 * PAGE).ok(), Some(PageState::Reserved));
-        assert_oob(load_b.call(&mut store_b, (6 * PAGE + 64) as i64));
-        assert_oob(copy_b.call(&mut store_b, (PAGE as i64, (6 * PAGE) as i64, 512)));
-        assert_eq!(load_a.call(&mut store_a, (2 * PAGE + 64) as i64).unwrap(), magic);
+        oob_b("load64", &[(6 * PAGE + 64) as i64]);
+        oob_b("copy", &[PAGE as i64, (6 * PAGE) as i64, 512]);
+        assert_eq!(a.ok_i64(inst_a, "load64", &[(2 * PAGE + 64) as i64]), magic);
+        // The store that trapped still runs code on the page it may write.
+        b.ok_i64(inst_b, "store64", &[(PAGE + 8) as i64, 7]);
+        assert_eq!(b.ok_i64(inst_b, "load64", &[(PAGE + 8) as i64]), 7);
     }
 }

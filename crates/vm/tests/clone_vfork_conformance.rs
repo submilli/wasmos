@@ -41,8 +41,9 @@ fn clone_vfork_fixture_exercises_all_four_fork_imports_and_matches_expected() {
 
     let linux_imports: BTreeSet<String> = module
         .imports()
-        .filter(|imp| imp.module() == "linux")
-        .map(|imp| imp.name().to_string())
+        .iter()
+        .filter(|imp| imp.module == "linux")
+        .map(|imp| imp.name.clone())
         .collect();
     for required in ["SYS_fork", "SYS_clone", "SYS_clone3", "SYS__syscall"] {
         assert!(

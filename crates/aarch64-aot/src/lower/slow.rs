@@ -16,13 +16,15 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64, I8X16};
 use cranelift_codegen::ir::{InstBuilder, Value};
-use wasmtime_environ::{WasmError, WasmResult};
-use wasmtime_internal_cranelift::ForeignCx;
+use wasmos_wasm_compile::CompileError;
+
+use crate::Build;
+use wasmos_wasm_compile::BodyCx;
 
 use super::glue::call_import;
 use super::{Layout, Lower};
 use crate::decode::{vbit, xbit, Inst, Mode, Op, ZR};
-use crate::envelope::PAGE;
+use crate::describe::PAGE;
 
 const PROT_READ_WRITE: i64 = 3;
 const MAP_PRIVATE_ANONYMOUS: i64 = 0x22;
@@ -32,7 +34,7 @@ const _: () = assert!(wasmos_aarch64::simd::Vregs::STATE_BYTES as u64 <= PAGE);
 
 /// `__a64_state() -> address`: maps the page a thread's SIMD registers travel in, on the
 /// first instruction of the thread that needs it. A thread that cannot have it ends.
-pub fn state_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn state_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     let Some(mmap) = layout.threads.mmap else {
         cx.trap_unreachable();
         return Ok(());
@@ -52,7 +54,7 @@ pub fn state_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
         cx.trap_unreachable();
         cx.builder.switch_to_block(mapped);
         cx.global_set(Layout::VSTATE, page)?;
-        cx.return_(&[page]);
+        cx.return_(&[page])?;
     }
     cx.builder.seal_all_blocks();
     Ok(())
@@ -60,7 +62,7 @@ pub fn state_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
 
 /// With native code: what that code calls for `ic ivau`, `(addr) -> 0`, telling the host
 /// that generated code in the cache line at `addr` changed (`docs/arch.md` §8.16, §8.17).
-pub fn ic_ivau_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn ic_ivau_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     let Some(&addr) = cx.params().first() else {
         cx.trap_unreachable();
         return Ok(());
@@ -68,9 +70,8 @@ pub fn ic_ivau_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wasm
     let zero = cx.builder.ins().iconst(I64, 0);
     // `ic ivau, x0`: `submilli.__a64_exec` inspects only `Op::IcIvau` and `x1` (`addr`).
     let word = cx.builder.ins().iconst(I32, i64::from(0xd50b_7520_u32 as i32));
-    if cx.call(layout.exec_func, &[zero, word, addr, zero])?.is_some() {
-        cx.return_(&[zero]);
-    }
+    cx.call(layout.exec_func, &[zero, word, addr, zero])?;
+    cx.return_(&[zero])?;
     cx.builder.seal_all_blocks();
     Ok(())
 }
@@ -90,7 +91,7 @@ pub fn on_executor(inst: &Inst) -> bool {
 
 impl Lower<'_, '_, '_, '_> {
     /// The address of the thread's page for SIMD registers, mapped on first use.
-    fn state(&mut self) -> WasmResult<Value> {
+    fn state(&mut self) -> Build<Value> {
         let current = self.cx.global_get(Layout::VSTATE)?;
         let ready = self.cx.builder.create_block();
         let state = self.cx.builder.append_block_param(ready, I64);
@@ -99,7 +100,7 @@ impl Lower<'_, '_, '_, '_> {
         self.cx.builder.ins().brif(current, ready, &[current.into()], allocate, &[]);
 
         self.cx.builder.switch_to_block(allocate);
-        match self.cx.call(self.layout.state_func, &[])?.and_then(|results| results.first().copied()) {
+        match self.cx.call(self.layout.state_func, &[])?.first().copied() {
             Some(page) => {
                 self.cx.builder.ins().jump(ready, &[page.into()]);
             }
@@ -113,23 +114,21 @@ impl Lower<'_, '_, '_, '_> {
     /// code does not change, but what the process generated and the host translated from that
     /// line does (`docs/arch.md` §8.16), so the host is told, with the same call and no page
     /// of SIMD registers.
-    pub(super) fn invalidate_line(&mut self, inst: &Inst) -> WasmResult<()> {
+    pub(super) fn invalidate_line(&mut self, inst: &Inst) -> Build<()> {
         if self.hart.is_some() {
-            return Err(WasmError::Unsupported("ic ivau in a region of generated code".to_string()));
+            return Err(CompileError::Body("ic ivau in a region of generated code".to_string()));
         }
         let addr = self.x(inst.rd);
         let zero = self.iconst(0);
         let word = self.cx.builder.ins().iconst(I32, i64::from(inst.word as i32));
-        if self.cx.call(self.layout.exec_func, &[zero, word, addr, zero])?.is_none() {
-            self.after_trap();
-        }
+        self.cx.call(self.layout.exec_func, &[zero, word, addr, zero])?;
         Ok(())
     }
 
     /// Runs `inst` on the reference executor.
-    pub(super) fn execute(&mut self, inst: &Inst) -> WasmResult<()> {
+    pub(super) fn execute(&mut self, inst: &Inst) -> Build<()> {
         if self.hart.is_some() {
-            return Err(WasmError::Unsupported(format!("{:?} in a region of generated code", inst.op)));
+            return Err(CompileError::Body(format!("{:?} in a region of generated code", inst.op)));
         }
         let (uses, defs) = inst.uses_defs();
         let is_mem = matches!(inst.op, Op::SimdLoad | Op::SimdStore);
@@ -139,17 +138,16 @@ impl Lower<'_, '_, '_, '_> {
         let state = self.state()?;
         for reg in (0..32u8).filter(|&reg| uses & vbit(reg) != 0) {
             let value = self.v(reg);
-            let (addr, flags) = self.native(state, u32::from(reg).wrapping_mul(16), 16);
+            let (addr, flags) = self.native(state, u32::from(reg).wrapping_mul(16), 16)?;
             self.cx.builder.ins().store(flags, value, addr, 0);
         }
         let word = self.cx.builder.ins().iconst(I32, i64::from(inst.word as i32));
         let results = self.cx.call(self.layout.exec_func, &[state, word, x1, x2])?;
-        let Some(out) = results.and_then(|results| results.first().copied()) else {
-            self.after_trap();
-            return Ok(());
+        let Some(out) = results.first().copied() else {
+            return Err(CompileError::Body("the executor's import has no result".to_string()));
         };
         for reg in (0..32u8).filter(|&reg| defs & vbit(reg) != 0) {
-            let (addr, flags) = self.native(state, u32::from(reg).wrapping_mul(16), 16);
+            let (addr, flags) = self.native(state, u32::from(reg).wrapping_mul(16), 16)?;
             let value = self.cx.builder.ins().load(I8X16, flags, addr, 0);
             self.set_v(reg, value);
         }

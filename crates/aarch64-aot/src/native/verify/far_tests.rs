@@ -21,6 +21,13 @@ fn helper(offset: u16) -> [u32; 3] {
 /// `way`, and the place both tests go when there is none, which falls back cleanly for the
 /// current record state.
 fn far(way: u32) -> Vec<u32> {
+    far_with(way, &[])
+}
+
+/// The same with `strip` between the slot's read and the test of what it holds, where
+/// a table of the engine this code was once built for had a bit to take off.
+fn far_with(way: u32, strip: &[u32]) -> Vec<u32> {
+    let extra = strip.len() as i32;
     let framed = way != header::JUMP;
     let is_call = way == header::CALL;
     let mut words = Vec::new();
@@ -31,13 +38,15 @@ fn far(way: u32) -> Vec<u32> {
         asm::stur(T0, 29, slot::offset(slot::ARG)),
         slot_load(T1, slot::CODE_DIRECTORY_LAST),
         asm::sub_shift(T1, T1, T0, 1, 16),
-        asm::tbz(true, T1, 63, if is_call { 13 } else { 11 }),
+        asm::tbz(true, T1, 63, extra + if is_call { 12 } else { 10 }),
         asm::bic_shift(T1, T0, T1, 2, 63),
         asm::lsr(T1, T1, 16),
         slot_load(T0, slot::CODE_DIRECTORY),
         asm::ldr_index(T1, T0, T1),
         slot_load(T0, slot::ARG),
-        asm::and_imm(T1, T1, !1).unwrap_or(asm::UDF),
+    ]);
+    words.extend(strip);
+    words.extend([
         asm::cbz(false, true, T1, if is_call { 6 } else { 4 }),
         asm::ldr(T1, T1, u16::from(FUNC_REF_CODE)),
         asm::add_imm(T1, T1, way as u16, false),
@@ -120,8 +129,8 @@ fn another_modules_code_is_reached_through_the_directory_only() {
         read(&words, &[], &[])
     };
     // Into the header's first word, or a helper's stub.
-    assert_eq!(refused(12, asm::add_imm(T1, T1, 0, false)), Err((1, Why::Indirect)));
-    assert_eq!(refused(12, asm::add_imm(T1, T1, header::HELPERS as u16, false)), Err((1, Why::Indirect)));
+    assert_eq!(refused(11, asm::add_imm(T1, T1, 0, false)), Err((1, Why::Indirect)));
+    assert_eq!(refused(11, asm::add_imm(T1, T1, header::HELPERS as u16, false)), Err((1, Why::Indirect)));
     // The index not cut to the directory, or cut with the flags.
     assert_eq!(refused(4, asm::add_imm(T1, T0, 0, false)), Err((1, Why::Indirect)));
     assert_eq!(refused(4, asm::bic_shift(T1, T0, T1, 1, 63)), Err((1, Why::Indirect)));
@@ -129,11 +138,22 @@ fn another_modules_code_is_reached_through_the_directory_only() {
     assert_eq!(refused(1, slot_load(T1, slot::CODE_DIRECTORY)), Err((1, Why::Frame)));
     assert_eq!(refused(6, slot_load(T0, slot::HELPERS)), Err((1, Why::Indirect)));
     assert_eq!(refused(2, asm::sub_shift(T1, T1, T0, 1, 12)), Err((1, Why::Indirect)));
-    // The reference's other fields, or one that was not set.
-    assert_eq!(refused(11, asm::ldr(T1, T1, 0)), Err((1, Why::Indirect)));
-    assert_eq!(refused(9, asm::and_imm(T1, T1, !3).unwrap_or(asm::UDF)), Err((1, Why::Indirect)));
+    // The other fields of a function's record (its context, its type), or a slot that
+    // holds none read as if it held one.
+    assert_eq!(FUNC_REF_CODE, 0);
+    assert_eq!(refused(10, asm::ldr(T1, T1, 8)), Err((1, Why::Indirect)));
+    assert_eq!(refused(10, asm::ldr(T1, T1, 16)), Err((1, Why::Indirect)));
+    assert_eq!(refused(9, asm::add_imm(T1, T1, 0, false)), Err((1, Why::Indirect)));
     // One of the tests goes elsewhere.
-    assert_eq!(refused(10, asm::cbz(false, true, T1, 3)), Err((1, Why::Indirect)));
+    assert_eq!(refused(9, asm::cbz(false, true, T1, 3)), Err((1, Why::Indirect)));
+    // A slot holds the address of a record or nothing, with no bit to take off first: what
+    // took one off would make an address the engine never gave.
+    for way in [header::JUMP, header::FRAMED_JUMP, header::CALL] {
+        let at = if way == header::JUMP { 1 } else { 2 };
+        for strip in [asm::and_imm(T1, T1, !1).unwrap_or(asm::UDF), asm::sub_imm(T1, T1, 1, false)] {
+            assert_eq!(read(&far_with(way, &[strip]), &[], &[]), Err((at, Why::Indirect)), "{way}");
+        }
+    }
     // With the stack pointer moved.
     let mut drifted = vec![asm::add_imm(OWNED_STACK, OWNED_STACK, 16, false)];
     drifted.extend(far(header::JUMP));

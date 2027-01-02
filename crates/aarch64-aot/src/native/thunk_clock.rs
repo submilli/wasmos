@@ -12,7 +12,7 @@ use wasmos_aarch64::decode::sysreg::SysReg;
 use wasmos_aarch64::encode::asm;
 use wasmos_abi::syscalls::nr;
 
-use super::{ARG, ARG2, CALLER, RESULT, Thunk, VMCTX};
+use super::{ARG, ARG2, RESULT, THREAD, Thunk, VMCTX};
 use crate::decode::INST_BYTES;
 use crate::native::buffer::Callee;
 use crate::native::plan::Home;
@@ -92,13 +92,13 @@ impl Thunk<'_> {
             self.code.emit(asm::stp_q(asm::Index::Offset, q0, q0.saturating_add(1), asm::SP, off));
         }
 
-        // 4. Populate engine call args (x2=vmctx, x3=vmctx, x4=clk_id, x5=tp_ptr) and call.
+        // 4. Populate engine call args (x2=instance, x3=thread, x4=clk_id, x5=tp_ptr) and call.
         if ARG != t1 {
             self.code.emit(asm::mov_reg(ARG, t1));
         }
         self.load_saved_guest_x(ARG2, 1)?;
         self.slot_load(VMCTX, slot::VMCTX);
-        self.code.emit(asm::mov_reg(CALLER, VMCTX));
+        self.slot_load(THREAD, slot::THREAD);
         self.code.call(Callee::ClockGettime);
 
         // 5. Place syscall return value (`RESULT` = x2) into guest x0's home.

@@ -1,4 +1,4 @@
-//! Unified per-OS memory accounting shared by Wasmtime's `Store` limiter, `AddressSpace`
+//! Unified per-OS memory accounting shared by the VM's `Store` limiter, `AddressSpace`
 //! commit/VMA accounting, and kernel allocations (`docs/arch.md` §6.3, §6.4; `docs/arch-plan.md`
 //! M3-05).
 

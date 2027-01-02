@@ -16,9 +16,8 @@ use wasmos_kernel::dylink::{PreloadedDsoCache, has_dylink_section};
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::fork_policy::ProcessForkInfo;
 use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode};
-use wasmtime::{
-    Extern, ExternType, Global, GlobalType, Instance, Linker, Memory, Module,
-    Mutability, Store, Val, ValType,
+use wasmos_wasm_engine::{
+    AddrType, Extern, ExternType, Global, GlobalType, ImportType, Instance, Memory, Module, Val, ValType,
 };
 
 use crate::error::{GuestFault, KernelBug};
@@ -34,7 +33,10 @@ use crate::process_vm::{
     ChargedFiber, ProcessVm, ProcessVmParts, ThreadVm, instantiate_in_store, new_process_store,
     reserve_fiber_stack,
 };
-use crate::state::{DynamicProcessVm, StoreData};
+use crate::linker::Linker;
+use crate::lifecycle::threads::spawn_entry_fiber_with_guard;
+use crate::proc_store::Store;
+use crate::state::DynamicProcessVm;
 use crate::thread_ctx::{StaticThreadContext, ThreadContext};
 pub use crate::validate::{extract_target_header, validate_v2_module};
 pub(crate) use crate::validate::is_dyncall_import;
@@ -86,11 +88,11 @@ pub(crate) struct SpawnedImage {
     pub(crate) elf: Option<ElfLink>,
 }
 
-/// Newly constructed `Store<StoreData>`, instantiated image, and `_start` fiber ready to become
+/// Newly constructed `Store`, instantiated image, and `_start` fiber ready to become
 /// a [`ProcessVm`] (`docs/arch.md` §3.3; `docs/arch-plan.md` M1-08).
 pub(crate) struct PreparedProcessVm {
     pub(crate) store_id: u64,
-    pub(crate) store: Store<StoreData>,
+    pub(crate) store: Store,
     pub(crate) spawned: SpawnedImage,
     pub(crate) entry_fiber: ChargedFiber,
 }
@@ -156,12 +158,12 @@ impl PreparedProcessVm {
 
 pub(crate) fn find_imported_memory_min(module: &Module) -> Result<u64, GuestFault> {
     for imp in module.imports() {
-        if imp.module() == SUBMILLI_MODULE && imp.name() == SUBMILLI_MEMORY_IMPORT {
-            if let ExternType::Memory(mty) = imp.ty() {
-                if !mty.is_64() || mty.is_shared() {
+        if imp.module == SUBMILLI_MODULE && imp.name == SUBMILLI_MEMORY_IMPORT {
+            if let ExternType::Memory(mty) = imp.ty {
+                if mty.addr != AddrType::I64 {
                     return Err(GuestFault::enoexec("submilli.memory must be unshared memory64"));
                 }
-                return Ok(mty.minimum());
+                return Ok(mty.limits.min);
             }
         }
     }
@@ -169,14 +171,13 @@ pub(crate) fn find_imported_memory_min(module: &Module) -> Result<u64, GuestFaul
 }
 
 fn extract_mut_i64_export(
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     instance: &Instance,
     name: &'static str,
 ) -> Result<Global, GuestFault> {
-    match instance.get_export(&mut *store, name) {
+    match instance.export(store, name).ok().flatten() {
         Some(Extern::Global(g)) => {
-            let ty = g.ty(&*store);
-            if ty.mutability() == Mutability::Var && matches!(ty.content(), ValType::I64) {
+            if g.ty(store).is_ok_and(|ty| ty.mutable && ty.content == ValType::I64) {
                 Ok(g)
             } else {
                 Err(GuestFault::enoexec(format!(
@@ -189,7 +190,7 @@ fn extract_mut_i64_export(
 }
 
 pub(crate) fn extract_process_globals(
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     instance: &Instance,
 ) -> Result<(Global, Global), GuestFault> {
     let tls_base = extract_mut_i64_export(store, instance, "__tls_base")?;
@@ -200,7 +201,7 @@ pub(crate) fn extract_process_globals(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_initial_stack(
     entropy: &dyn Entropy,
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     mem: Memory,
     stack_pointer: &Global,
     argv: &[&str],
@@ -212,7 +213,7 @@ pub(crate) fn write_initial_stack(
     let efault = || GuestFault::invalid_binary(Errno::Efault, "initial stack write out of bounds");
     let mut str_cursor = str_area_base;
     let str_area_end = str_area_base.saturating_add(str_area_cap);
-    let mut push_cstr = |s: &str, store: &mut Store<StoreData>| -> Result<u64, GuestFault> {
+    let mut push_cstr = |s: &str, store: &mut Store| -> Result<u64, GuestFault> {
         let ptr = str_cursor;
         let len_u64 = u64::try_from(s.len())
             .ok()
@@ -230,7 +231,7 @@ pub(crate) fn write_initial_stack(
         let mut bytes = Vec::with_capacity(s.len().saturating_add(1));
         bytes.extend_from_slice(s.as_bytes());
         bytes.push(0);
-        write_guest(&mut *store, mem, ptr, &bytes).map_err(|_| efault())?;
+        write_guest(store, mem, ptr, &bytes).map_err(|_| efault())?;
         str_cursor = next;
         Ok(ptr)
     };
@@ -252,7 +253,7 @@ pub(crate) fn write_initial_stack(
     entropy
         .fill_bytes(&mut rand_seed)
         .map_err(|e| KernelBug::Host(format!("entropy provider failed: {e:?}")))?;
-    write_guest(&mut *store, mem, random_ptr, &rand_seed).map_err(|_| efault())?;
+    write_guest(store, mem, random_ptr, &rand_seed).map_err(|_| efault())?;
 
     let mut words: Vec<u64> = Vec::new();
     words.push(u64::try_from(argv_ptrs.len()).unwrap_or(0));
@@ -274,7 +275,7 @@ pub(crate) fn write_initial_stack(
     }
 
     let sp_high =
-        u64::from_ne_bytes(stack_pointer.get(&mut *store).i64().unwrap_or(0).to_ne_bytes());
+        store.global(*stack_pointer).ok().and_then(|sp| sp.i64()).unwrap_or(0).cast_unsigned();
     let vec_bytes_len = u64::try_from(words.len()).unwrap_or(0).saturating_mul(8);
     let sp_aligned = sp_high
         .checked_sub(vec_bytes_len)
@@ -292,22 +293,22 @@ pub(crate) fn write_initial_stack(
     for w in words {
         raw_vec.extend_from_slice(&w.to_le_bytes());
     }
-    write_guest(&mut *store, mem, sp_aligned, &raw_vec).map_err(|_| efault())?;
+    write_guest(store, mem, sp_aligned, &raw_vec).map_err(|_| efault())?;
     Ok(sp_aligned)
 }
 
 /// Resolves a single static-module import against the shared immutable `linker` and per-process
 /// handles (`docs/arch.md` §3.4; `docs/arch-plan.md` M1-07).
 pub(crate) fn resolve_static_import(
-    linker: &Linker<StoreData>,
-    store: &mut Store<StoreData>,
-    imp: &wasmtime::ImportType<'_>,
+    linker: &Linker,
+    store: &mut Store,
+    imp: &ImportType,
     memory: Memory,
     kb_global: &mut Option<Global>,
 ) -> VmResult<Extern> {
-    let mod_name = imp.module();
-    let sym_name = imp.name();
-    match imp.ty() {
+    let mod_name = imp.module.as_str();
+    let sym_name = imp.name.as_str();
+    match &imp.ty {
         ExternType::Memory(_)
             if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_MEMORY_IMPORT =>
         {
@@ -319,12 +320,10 @@ pub(crate) fn resolve_static_import(
             let g = match *kb_global {
                 Some(existing) => existing,
                 None => {
-                    let created = Global::new(
-                        &mut *store,
-                        GlobalType::new(ValType::I64, Mutability::Var),
-                        Val::I64(0),
-                    )
-                    .map_err(classify_resource_error)?;
+                    // Each thread has its own kernel block (`thread_ctx`).
+                    let ty = GlobalType { content: ValType::I64, mutable: true };
+                    let created =
+                        Global::new_thread_scoped(store, ty, Val::I64(0)).map_err(classify_resource_error)?;
                     *kb_global = Some(created);
                     created
                 }
@@ -332,23 +331,20 @@ pub(crate) fn resolve_static_import(
             Ok(Extern::Global(g))
         }
         ExternType::Func(ty) if is_dyncall_import(mod_name, sym_name) => {
-            Ok(Extern::Func(crate::dyncall::bind(&mut *store, ty, None, crate::dyncall::GateModule::Only)))
+            Ok(Extern::Func(crate::dyncall::bind(store, ty, None, crate::dyncall::GateModule::Only)?))
         }
         ExternType::Func(_) if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_A64_EXEC_IMPORT => {
-            Ok(Extern::Func(crate::dyncall::bind_a64_exec(&mut *store)))
+            Ok(Extern::Func(crate::dyncall::bind_a64_exec(store)?))
         }
         ExternType::Func(_) if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_A64_RESUME_IMPORT => {
-            Ok(Extern::Func(crate::dyncall::bind_a64_resume(&mut *store)))
+            Ok(Extern::Func(crate::dyncall::bind_a64_resume(store)?))
         }
         // What the directory holds for generated code (`elf_dyn`), for an address a module's
         // tables do not have.
         ExternType::Func(_) if mod_name == SUBMILLI_MODULE && sym_name == SUBMILLI_A64_GENERATED_IMPORT => {
-            Ok(Extern::Func(crate::dyncall::bind_a64_elf(&mut *store)))
+            Ok(Extern::Func(crate::dyncall::bind_a64_elf(store)?))
         }
-        _ => match linker
-            .try_get_by_import(&mut *store, imp)
-            .map_err(classify_resource_error)?
-        {
+        _ => match linker.try_get_by_import(store, imp) {
             Some(host_ext) => Ok(host_ext),
             None => Err(GuestFault::enoexec(format!(
                 "unknown import `{mod_name}.{sym_name}`"
@@ -358,23 +354,24 @@ pub(crate) fn resolve_static_import(
     }
 }
 
-pub(crate) async fn instantiate_with_memory(
-    linker: &Linker<StoreData>,
-    store: &mut Store<StoreData>,
+pub(crate) fn instantiate_with_memory(
+    linker: &Linker,
+    store: &mut Store,
     module: &Module,
     memory: Memory,
 ) -> VmResult<(Instance, Option<Global>)> {
     let mut kb_global: Option<Global> = None;
     let mut imports = Vec::with_capacity(module.imports().len());
     for imp in module.imports() {
-        let ext = resolve_static_import(linker, store, &imp, memory, &mut kb_global)?;
+        let ext = resolve_static_import(linker, store, imp, memory, &mut kb_global)?;
         imports.push(ext);
     }
-    let instance = instantiate_in_store(store, module, &imports).await?;
+    let instance = instantiate_in_store(store, module, &imports)?;
+    store.data().set_main_instance(instance);
     Ok((instance, kb_global))
 }
 
-/// Creates a dedicated `Store<StoreData>`, allocates linear memory, instantiates `module` (static
+/// Creates a dedicated `Store`, allocates linear memory, instantiates `module` (static
 /// or `dylink.0`), and spawns the initial `_start` fiber (`docs/arch.md` §3.3).
 ///
 /// Any failure drops the new `Store` automatically, reclaiming all memory and budget reservations.
@@ -435,7 +432,7 @@ pub(crate) async fn spawn_image_into_new_store(
         initial_mm
             .charge_initial(&os.budget, true)
             .map_err(|err| mm_charge_to_vm_error(os, lookup_pid, "exec", err))?;
-        let mem = allocate_image_memory(&mut store, init_pages)?;
+        let mem = allocate_image_memory(&store, init_pages)?;
         load_static_image(
             os,
             interp,
@@ -452,15 +449,11 @@ pub(crate) async fn spawn_image_into_new_store(
         .await?
     };
     // The image is laid out: from here on its pages have the protection of their mappings.
-    protect_image(&mut store, spawned.memory, &spawned.mm)?;
-    let start_fn = spawned
-        .thread_ctx
-        .entry_instance()
-        .get_typed_func::<(), ()>(&mut store, "_start")
-        .map_err(|_| GuestFault::missing_export("_start"))?;
+    protect_image(&store, spawned.memory, &spawned.mm)?;
     let stack_guard = reserve_fiber_stack(os, lookup_pid, "fiber_stack")?;
-    let entry_fiber_id = store.spawn_task_fiber(start_fn, ()).map_err(classify_resource_error)?;
-    let entry_fiber = ChargedFiber::with_guard(entry_fiber_id, stack_guard);
+    // The first thread starts with what loading the image left on the store's own thread.
+    let entry = spawned.thread_ctx.entry_instance();
+    let entry_fiber = spawn_entry_fiber_with_guard(&mut store, &entry, None, stack_guard)?;
     Ok(PreparedProcessVm { store_id, store, spawned, entry_fiber })
 }
 
@@ -469,7 +462,7 @@ async fn load_static_image(
     os: &Os,
     interp: Option<(u64, Interp)>,
     static_code: Option<ElfLayout>,
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     module: &Module,
     mem: Memory,
     (aux_page_base, aux_bytes, kb_addr): (u64, u64, u64),
@@ -478,25 +471,23 @@ async fn load_static_image(
     argv: &[&str],
     env: &[&str],
 ) -> VmResult<SpawnedImage> {
-    let (instance, kb_global) = instantiate_with_memory(os.linker(), &mut *store, module, mem).await?;
-    let (tls_base, stack_pointer) = extract_process_globals(&mut *store, &instance)?;
-    let (elf, mut described) = Interp::start(interp, os, &mut *store, mem, (instance, kb_global)).await?;
+    let (instance, kb_global) = instantiate_with_memory(os.linker(), store, module, mem)?;
+    let (tls_base, stack_pointer) = extract_process_globals(store, &instance)?;
+    let (elf, mut described) = Interp::start(interp, os, store, mem, (instance, kb_global))?;
     if let Some(layout) = static_code {
-        crate::elf_dyn::run_static(store, module, &layout.code);
+        crate::elf_dyn::run_static(store, kb_global, &layout.code)?;
     }
     if fork_info.is_aarch64_aot {
         described.push((AT_HWCAP, crate::aarch64::a64_hwcap()));
     }
     let sp_val = write_initial_stack(
-        &*os.entropy, &mut *store, mem, &stack_pointer, argv, env, aux_page_base, aux_bytes, &described,
+        &*os.entropy, store, mem, &stack_pointer, argv, env, aux_page_base, aux_bytes, &described,
     )?;
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
-    stack_pointer.set(&mut *store, Val::I64(sp_i64)).map_err(KernelBug::Engine)?;
-    init_kernel_block_at(&mut *store, mem, kb_addr)?;
+    store.set_global(stack_pointer, Val::I64(sp_i64)).map_err(KernelBug::Engine)?;
+    init_kernel_block_at(store, mem, kb_addr)?;
     if let Some(kb_global) = kb_global {
-        kb_global
-            .set(&mut *store, Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())))
-            .map_err(KernelBug::Engine)?;
+        store.set_global(kb_global, Val::I64(kb_addr.cast_signed())).map_err(KernelBug::Engine)?;
     }
     Ok(SpawnedImage {
         memory: mem,

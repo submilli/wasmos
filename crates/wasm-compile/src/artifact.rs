@@ -8,6 +8,7 @@
 use crate::layout::InstanceLayout;
 use crate::module::ModuleDesc;
 use crate::trap::TrapCode;
+use crate::types::FuncType;
 
 /// A place in the text where execution can stop with a trap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,14 +118,31 @@ pub struct Artifact {
     pub funcs: Vec<u32>,
 }
 
-/// The two trampolines of one function type (`docs/wasm-engine.md` §3.5).
-#[derive(Clone, Debug)]
-pub struct Trampolines {
-    /// The code of both.
-    pub code: Code,
-    /// The offset of the entry trampoline, which the host calls to run a compiled function:
+/// Which of the two trampolines of a function type (`docs/wasm-engine.md` §3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrampolineKind {
+    /// What the host calls to run a compiled function:
     /// `fn(code, context, thread context, values) -> status` in the host's C convention.
-    pub entry: u32,
-    /// The offset of the host trampoline, which is the code of a host function's record.
-    pub host: u32,
+    Entry,
+    /// The code of a host function's record.
+    Host,
+}
+
+/// Which code of an engine's own a trampoline is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrampolineOf {
+    /// One of the two trampolines of a function type.
+    Type(FuncType, TrampolineKind),
+    /// What compiled code calls for the slow half of a safepoint
+    /// (`docs/wasm-engine.md` §3.7).
+    SafepointCall,
+}
+
+/// A trampoline: one of a function type, or the one of safepoints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trampoline {
+    /// Its code.
+    pub code: Code,
+    /// The offset of its first instruction.
+    pub at: u32,
 }

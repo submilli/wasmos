@@ -1,7 +1,7 @@
 //! Engine-free structured crash reports, symbolicated stack frames, and bounded per-OS crash log
 //! (`SUB-2567`; `docs/arch.md` §3.5, §12.3).
 //!
-//! Kept strictly Wasmtime-free inside `wasmos-kernel` so `KernelState`, `RunOutput`, CLI
+//! Kept strictly engine-free inside `wasmos-kernel` so `KernelState`, `RunOutput`, CLI
 //! diagnostics, and future `wasmosd` outcomes share one clean representation.
 
 #![forbid(unsafe_code)]

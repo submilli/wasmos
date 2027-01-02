@@ -80,7 +80,7 @@ fn a_trap_has_its_address_and_its_program_counter_and_no_more_unless_asked() {
 
 #[test]
 fn a_trap_carries_the_registers_and_the_frames_that_were_asked_for() {
-    let capture = Capture { registers: true, frames: 8, stack_words: 256 };
+    let capture = Capture { registers: true, frames: 8, stack_words: 256, top_words: 0 };
     let mut f = fixture(&Config { capture, locations: true, ..Config::default() });
     let trap = f.trap("outer", Some(70000));
 
@@ -122,7 +122,7 @@ fn a_trap_carries_the_registers_and_the_frames_that_were_asked_for() {
 
 #[test]
 fn what_is_kept_is_what_there_is_room_for() {
-    let capture = Capture { registers: false, frames: 2, stack_words: 3 };
+    let capture = Capture { registers: false, frames: 2, stack_words: 3, top_words: 0 };
     let mut f = fixture(&Config { capture, ..Config::default() });
     let trap = f.trap("outer", Some(70000));
     assert!(trap.registers().is_none());
@@ -132,10 +132,13 @@ fn what_is_kept_is_what_there_is_room_for() {
     assert!(trap.frames().iter().all(|frame| frame.location.is_none() && frame.func.is_some()));
 }
 
-// A module of two functions of machine code: `peek` reads memory and is redirected when
-// the read faults; `page` reads the thread's safepoint page and goes to its stub.
+// A module of three functions of machine code: `peek` reads memory and is redirected when
+// the read faults; `page` reads the thread's safepoint page and goes to its stub; `keep`
+// puts two words in its frame and reads memory, which is a trap when the read faults.
 const PEEK: u32 = 0;
 const PAGE: u32 = 1;
+const KEEP: u32 = 2;
+const KEPT: [u64; 2] = [0x1111_2222_3333_4444, 0x5555_6666_7777_0008];
 
 struct Redirected;
 
@@ -145,6 +148,20 @@ impl FunctionSource for Redirected {
         let fixed = MemFlagsData::trusted();
         let faults = MemFlagsData::new().with_trap_code(Some(common::from_mark()));
         Ok(Some(common::assemble(cx, func, |b, p| {
+            if func == KEEP {
+                for value in KEPT {
+                    let slot = b.create_sized_stack_slot(StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+                    let value = b.ins().iconst(types::I64, value as i64);
+                    b.ins().stack_store(pointer, value, slot, 0);
+                }
+                let traps = MemFlagsData::new().with_trap_code(Some(TrapCode::MemoryOutOfBounds.to_ir()));
+                let base = b.ins().load(pointer, fixed, p[0], cx.layout().memory(0).unwrap());
+                let index = b.ins().uextend(pointer, p[2]);
+                let address = b.ins().iadd(base, index);
+                let read = b.ins().load(types::I32, traps, address, 0);
+                b.ins().return_(&[read]);
+                return;
+            }
             // A stub has to be reachable to be compiled: a negative argument goes there.
             let (fast, stub) = (b.create_block(), b.create_block());
             // What the stub needs it finds in the frame, where a fault leaves it.
@@ -202,7 +219,7 @@ fn redirected(config: &Config) -> (Store, Instance, Thread) {
     let engine = Engine::new(config).unwrap();
     let store = Store::new(&engine);
     let unary = FuncType::new([ValType::I32], [ValType::I32]);
-    let mut desc = common::desc(vec![unary], &[("peek", 0), ("page", 0)]);
+    let mut desc = common::desc(vec![unary], &[("peek", 0), ("page", 0), ("keep", 0)]);
     let limits = Limits { min: 1, max: Some(1) };
     desc.memories.push(MemoryType { limits, addr: AddrType::I32 });
     desc.exports.push(Export { name: "memory".into(), kind: ExternKind::Memory, index: 0 });
@@ -253,6 +270,30 @@ fn machine_code_reaches_a_safepoint_by_reading_the_threads_page() {
     assert_eq!(thread.start(func, &[Val::I32(0)]).unwrap(), Progress::Yielded);
     let resumed = std::thread::spawn(move || thread.resume().unwrap()).join().unwrap();
     assert_eq!(resumed, Progress::Returned(vec![Val::I32(100 + safepoint::CONTINUE)]));
+}
+
+#[test]
+fn a_trap_carries_the_top_of_the_frame_that_faulted() {
+    let capture = Capture { registers: false, frames: 1, stack_words: 0, top_words: 8 };
+    let (store, instance, mut thread) = redirected(&Config { capture, ..Config::default() });
+    assert_eq!(call(&mut thread, &store, &instance, "keep", 8).unwrap(), Val::I32(0));
+    let Err(Error::Trap(trap)) = call(&mut thread, &store, &instance, "keep", 65536) else {
+        panic!("a read past the memory is a trap");
+    };
+    assert_eq!(trap.code(), TrapCode::MemoryOutOfBounds);
+    // What the function keeps just below its frame pointer, nearest first, and no more
+    // than the frame has: nothing the stack pointer is above.
+    let top = trap.frame_top();
+    assert!(KEPT.iter().all(|kept| top.contains(kept)), "{top:x?}");
+    let frame = &trap.frames()[0];
+    assert!(top.len() <= 8 && top.len() as u64 <= (frame.fp - frame.sp) / 8, "{top:x?}");
+
+    // Nobody asked: nothing is kept.
+    let (store, instance, mut thread) = redirected(&Config::default());
+    let Err(Error::Trap(trap)) = call(&mut thread, &store, &instance, "keep", 65536) else {
+        panic!("a read past the memory is a trap");
+    };
+    assert!(trap.frame_top().is_empty());
 }
 
 #[test]

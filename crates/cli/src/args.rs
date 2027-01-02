@@ -271,7 +271,7 @@ pub(crate) struct RunArgs {
     /// Override on-disk compiled-module cache directory (defaults to `$WASMOS_CACHE_DIR` or `$SUBMILLI_HOME/wasmos/cache`, where `SUBMILLI_HOME` defaults to `~/.submilli`).
     #[arg(long = "cache-dir")]
     pub(crate) cache_dir: Option<PathBuf>,
-    /// Disable on-disk Wasmtime compiled-module cache (defaults to `$SUBMILLI_HOME/wasmos/cache` or `~/.submilli/wasmos/cache`).
+    /// Disable on-disk compiled-module cache (defaults to `$SUBMILLI_HOME/wasmos/cache` or `~/.submilli/wasmos/cache`).
     #[arg(long = "no-cache")]
     pub(crate) no_cache: bool,
     /// Run a built-in init as PID 1 that forwards signals and reaps orphaned processes; the command

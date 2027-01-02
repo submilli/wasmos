@@ -77,6 +77,7 @@ impl Context {
     }
 
     /// The address of the word at `offset`.
+    #[inline]
     pub(crate) fn address_of(&self, offset: i32) -> Option<usize> {
         Some(self.word(offset)?.as_ptr() as usize)
     }

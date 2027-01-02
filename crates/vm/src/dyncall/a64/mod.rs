@@ -34,7 +34,8 @@ use wasmos_abi::{DYN_BASE, DYN_RETURN_SENTINEL};
 use wasmos_kernel::dyncall_counts::DyncallCounts;
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::{SIGBUS, SIGILL, SIGSEGV, SIGTRAP};
-use wasmtime::{Caller, Table};
+use wasmos_wasm_engine::Table;
+use crate::proc_store::Caller;
 
 pub(super) use self::bridge::Signature;
 pub(crate) use self::elf::bind as bind_elf;
@@ -46,7 +47,6 @@ use crate::epoch::HostYieldOutcome;
 use crate::fault::HostTrap;
 use crate::linker::host_yield_if_expired;
 use crate::os::Os;
-use crate::state::StoreData;
 
 pub(super) fn fault(sig: u8, addr: Option<u64>, what: String) -> HostTrap {
     HostTrap::A64Fault { sig, addr, what }
@@ -73,7 +73,7 @@ fn stop(cpu: &Cpu, event: Event) -> HostTrap {
 }
 
 /// Saves the hart if `exit` says the thread is unwinding, and says whether it is.
-fn unwinds(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu: &Cpu, exit: Exit) -> wasmtime::Result<bool> {
+fn unwinds(caller: &mut Caller<'_, '_>, os: &Os, task: Task, cpu: &Cpu, exit: Exit) -> crate::fault::ExecResult<bool> {
     match exit {
         Exit::Done => Ok(false),
         Exit::Unwinding(pending) => fork::save(caller, os, task, cpu, pending).map(|()| true),
@@ -89,14 +89,14 @@ fn unwinds(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu: &Cpu, e
 /// What the code does is added to `counts`. A call made again from `pending` was counted when
 /// it was first made.
 fn interpret(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     os: &Os,
     task: Task,
     table: Option<Table>,
     mut cpu: Cpu,
     pending: Option<Pending>,
     counts: &mut DyncallCounts,
-) -> wasmtime::Result<Option<Cpu>> {
+) -> crate::fault::ExecResult<Option<Cpu>> {
     let Task { pid, .. } = task;
     let mut budget = SLICE_BUDGET;
     match pending {
@@ -116,9 +116,11 @@ fn interpret(
         counts.instructions = counts.instructions.saturating_add(executed);
         budget = budget.saturating_sub(executed);
         let exit = match stopped {
-            // A region left because its epoch deadline expired or a signal poll was requested:
-            // yield the fiber if expired (advancing the deadline) and deliver any waiting signal.
+            // A region left because the engine's clock reached the thread's word: the thread
+            // looks (and yields there if the engine says so), the fiber yields if its slice
+            // is over, and a waiting signal is delivered.
             tier::Stop::Poll => {
+                caller.safepoint()?;
                 host_yield_if_expired(caller)?;
                 signals::deliver(caller, os, task, &cpu)?;
                 budget = SLICE_BUDGET;
@@ -163,7 +165,7 @@ fn interpret(
 /// call is not counted as an entry: the one it goes on with already was.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn enter(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     os: &Os,
     task: Task,
     sig: &Signature,
@@ -171,7 +173,7 @@ pub(super) fn enter(
     args: &[u64],
     target: u64,
     counts: &mut DyncallCounts,
-) -> wasmtime::Result<Option<u64>> {
+) -> crate::fault::ExecResult<Option<u64>> {
     let left = |cpu: Option<Cpu>| cpu.as_ref().and_then(|cpu| sig.leave(cpu));
     if rewinding(caller, os, task)? {
         let (cpu, pending) = fork::restore(caller, os, task)?;
@@ -186,7 +188,7 @@ pub(super) fn enter(
     // The code runs on the caller's C stack.
     let sp = os
         .thread_stack_pointer(task.tid)
-        .and_then(|global| global.get(&mut *caller).i64())
+        .and_then(|global| caller.global(global).ok()?.i64())
         .map(i64::cast_unsigned)
         .ok_or_else(|| HostTrap::KernelBug(format!("thread {} has no __stack_pointer", task.tid)))?;
     let (cpu, stack) = sig.enter(args, target, sp);

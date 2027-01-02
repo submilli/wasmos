@@ -11,28 +11,47 @@ use wasmos_wasm_compile::layout::thread as ctx;
 use crate::entry;
 use crate::error::Error;
 use crate::func::{Func, FuncData};
-use crate::global::Global;
+use crate::global::{Global, ThreadCell};
 use crate::provider::Allocation;
 use crate::safepoint::ThreadHandle;
 use crate::stack::Coroutine;
 use crate::store::Store;
 use crate::thread_state::ThreadState;
 use crate::traphandler;
-use crate::val::{Slot, Val};
+use crate::val::{Few, Slot, Val};
 
 /// Calls a function on the thread's stack, which the caller is running on.
 pub(crate) fn call(thread: &ThreadState, func: &FuncData, args: &[Val]) -> Result<Vec<Val>, Error> {
+    let mut results = vec![Val::I32(0); func.ty.ty.results().len()];
+    call_into(thread, func, args, &mut results)?;
+    Ok(results)
+}
+
+/// [`call`] with the results written to `results`, which has one place for each.
+pub(crate) fn call_into(
+    thread: &ThreadState,
+    func: &FuncData,
+    args: &[Val],
+    results: &mut [Val],
+) -> Result<(), Error> {
     let ty = &func.ty.ty;
     if args.len() != ty.params().len() || args.iter().zip(ty.params()).any(|(arg, ty)| arg.ty() != *ty)
     {
         return Err(Error::Arguments(format!("arguments that do not match {ty}")));
     }
+    if results.len() != ty.results().len() {
+        return Err(Error::Arguments(format!("{} places for the results of {ty}", results.len())));
+    }
     let store = thread.store();
-    let mut slots =
-        args.iter().map(|arg| Slot::of_in(store, arg)).collect::<Result<Vec<_>, _>>()?;
-    slots.resize(ty.params().len().max(ty.results().len()).max(1), Slot::default());
-    entry::invoke(thread, func, &mut slots)?;
-    ty.results().iter().zip(&slots).map(|(ty, slot)| slot.get_in(store, *ty)).collect()
+    let mut slots = Few::of(ty.params().len().max(ty.results().len()).max(1), Slot::default());
+    for (arg, slot) in args.iter().zip(slots.as_mut_slice()) {
+        *slot = Slot::of_in(store, arg)?;
+    }
+    entry::invoke(thread, func, slots.as_mut_slice())?;
+    for ((ty, slot), result) in ty.results().iter().zip(slots.as_slice()).zip(results) {
+        *result = slot.get_in(store, *ty)?;
+    }
+    Ok(())
 }
 
 /// What a thread runs next.
@@ -77,13 +96,35 @@ pub struct Thread {
     started: bool,
 }
 
+/// A thread can be moved to another host thread and shared between host threads, on every
+/// host: what runs it takes `&mut self`.
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    shared::<Thread>();
+};
+
 impl Thread {
     /// A thread of `store`, with a stack of the size the engine is configured with.
     pub fn new(store: &Store) -> Result<Self, Error> {
+        Self::make(store, None)
+    }
+
+    /// As [`Thread::new`], with something of the embedder's that every host function the
+    /// thread calls is given ([`Caller::data`](crate::Caller::data)).
+    pub fn with_data(store: &Store, data: Arc<dyn Any + Send + Sync>) -> Result<Self, Error> {
+        Self::make(store, Some(data))
+    }
+
+    /// What the thread was made with.
+    pub fn data(&self) -> Option<&(dyn Any + Send + Sync)> {
+        self.state.data()
+    }
+
+    fn make(store: &Store, data: Option<Arc<dyn Any + Send + Sync>>) -> Result<Self, Error> {
         let config = *store.engine().config();
         let stack = config.stack_size as u64;
         store.ledger().allow(Allocation::Stack, stack)?;
-        let made = ThreadState::new(store).and_then(|state| {
+        let made = ThreadState::new(store, data).and_then(|state| {
             let state = Arc::new(state);
             state.shared();
             let jobs = Arc::new(Jobs::default());
@@ -91,7 +132,7 @@ impl Thread {
                 let (state, jobs) = (Arc::clone(&state), Arc::clone(&jobs));
                 Box::new(move || run_jobs(&state, &jobs, config.host_stack))
             };
-            let (coroutine, suspender) = Coroutine::new(config.stack_size, body)?;
+            let (coroutine, suspender) = Coroutine::new(config.stack_size, body, store.take_spare_stack())?;
             let _ = state.suspender.set(suspender);
             Ok(Self { state, coroutine, jobs, started: false })
         });
@@ -135,6 +176,18 @@ impl Thread {
     /// before a new thread first runs.
     pub fn set_global(&self, global: Global, value: Val) -> Result<(), Error> {
         self.state.set_global(global, value)
+    }
+
+    /// This thread's value of the thread-scoped global of `cell`, with no lookup of the
+    /// global ([`Global::thread_cell`]).
+    pub fn cell(&self, cell: ThreadCell) -> Result<[u64; 2], Error> {
+        self.state.cell(cell)
+    }
+
+    /// Changes this thread's value of the thread-scoped global of `cell`. Every value is
+    /// one of a global of numbers: of a narrower number the low bits are read.
+    pub fn set_cell(&self, cell: ThreadCell, value: [u64; 2]) -> Result<(), Error> {
+        self.state.set_cell(cell, value)
     }
 
     /// Gives this thread the value `other` has of every thread-scoped global of their
@@ -243,11 +296,22 @@ fn run_jobs(state: &ThreadState, jobs: &Jobs, host_stack: usize) {
     }
 }
 
+impl Thread {
+    /// Leaves the thread's stack to its store, for the store's next thread. Called when
+    /// nothing is on the stack any more.
+    fn leave_stack(&mut self) {
+        if let Some(spare) = self.coroutine.take_spare() {
+            self.state.store().keep_spare_stack(spare);
+        }
+    }
+}
+
 impl Drop for Thread {
     fn drop(&mut self) {
         let stack = self.state.store().engine().config().stack_size as u64;
         self.state.store().ledger().release(Allocation::Stack, stack);
         if !self.started {
+            self.leave_stack();
             return;
         }
         // A suspended call is told to end: its `suspend` returns `Cancelled`, every host
@@ -262,5 +326,6 @@ impl Drop for Thread {
         drop(self.jobs.outcome.lock().unwrap_or_else(PoisonError::into_inner).take());
         // The loop finds no job and returns, which leaves the stack empty.
         let _ = self.step();
+        self.leave_stack();
     }
 }

@@ -32,8 +32,8 @@ pub const OS_OVERHEAD: u64 = 2 << 20;
 pub const DEFAULT_HOST_VA_SHARE: u32 = 90;
 
 /// Guard bytes placed on each side of a process's `TASK_SIZE` linear-memory reservation
-/// (`32 MiB`, matching Wasmtime's 64-bit default and well above `aarch64-aot`'s `192 KiB`
-/// reach).
+/// (`32 MiB`, well above `aarch64-aot`'s `192 KiB` reach): the engine's `Config::memory_guard`
+/// after it, and the memory provider's guard before it (`crate::proc_store`).
 pub const PROCESS_MEMORY_GUARD_BYTES: u64 = 32 << 20;
 
 /// What an OS of memory limit `memory_max` counts for admission.

@@ -95,10 +95,6 @@ jobs:
       - name: Install TypeScript compiler
         run: npm install -g typescript
 
-      - name: Vendor and patch Wasmtime
-        shell: bash
-        run: ${{ matrix.py }} scripts/apply-wasmtime-patch.py
-
       - name: Install Rust toolchain (macOS & Windows)
         if: matrix.manylinux == ''
         uses: dtolnay/rust-toolchain@stable

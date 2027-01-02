@@ -22,18 +22,26 @@ pub(super) struct Switch {
 
 pub(super) struct Stack {
     /// Owns the memory; nothing reads it but what runs on it.
-    _mapping: Mapping,
+    mapping: Mapping,
 }
 
+/// The memory of a stack that nothing runs on any more, for the next one of its size. It
+/// holds whatever the last coroutine left there.
+pub(crate) struct Spare(Mapping);
+
 impl Stack {
-    pub(super) fn new(size: usize, shared: &Arc<Shared>) -> io::Result<Self> {
+    pub(super) fn new(size: usize, shared: &Arc<Shared>, spare: Option<Spare>) -> io::Result<Self> {
         let too_large = || io::Error::new(io::ErrorKind::InvalidInput, "stack too large");
         let guard = sys::round_to_pages(GUARD).ok_or_else(too_large)?;
         let len = sys::round_to_pages(size)
             .and_then(|size| size.checked_add(guard))
             .ok_or_else(too_large)?;
-        let mapping = Mapping::reserve_above(len, guard)?;
-        mapping.grow_accessible(len)?;
+        let mapping = match spare {
+            // The same size has the same guard, which is the only other thing a stack's
+            // mapping has.
+            Some(Spare(mapping)) if mapping.len() == len => mapping,
+            _ => Mapping::accessible_above(len, guard)?,
+        };
 
         // The frame `arch::switch` pops when it first switches here: it "returns" into
         // `arch::start`, which calls `main` with the address of `shared`.
@@ -42,11 +50,11 @@ impl Stack {
         for word in frame {
             bytes.extend_from_slice(&word.to_ne_bytes());
         }
-        // Two zero words stay above the frame, so a walk of frame pointers ends there.
-        let offset = len
-            .checked_sub(16)
-            .and_then(|top| top.checked_sub(bytes.len()))
-            .ok_or_else(too_large)?;
+        // Two zero words are above the frame, so a walk of frame pointers ends there. They
+        // are written, since a stack that was another coroutine's is not zero.
+        let top = len.checked_sub(16).ok_or_else(too_large)?;
+        let offset = top.checked_sub(bytes.len()).ok_or_else(too_large)?;
+        mapping.write(top, &[0; 16]).ok_or_else(too_large)?;
         mapping.write(offset, &bytes).ok_or_else(too_large)?;
         let sp = mapping.base().checked_add(offset).ok_or_else(too_large)?;
         let low = mapping.base().checked_add(guard).ok_or_else(too_large)?;
@@ -54,11 +62,17 @@ impl Stack {
         shared.switch.child_sp.store(sp, Ordering::Release);
         shared.stack_low.store(low, Ordering::Release);
         shared.stack_high.store(high, Ordering::Release);
-        Ok(Self { _mapping: mapping })
+        Ok(Self { mapping })
+    }
+
+    /// The stack's memory, for another coroutine. The caller knows that nothing runs on it
+    /// or will: its function returned, or never started.
+    pub(super) fn into_spare(self) -> Option<Spare> {
+        Some(Spare(self.mapping))
     }
 
     /// Runs the coroutine until it switches back.
-    pub(super) fn switch_in(&self, shared: &Shared) -> io::Result<()> {
+    pub(super) fn switch_in(&mut self, shared: &Shared) -> io::Result<()> {
         let to = shared.switch.child_sp.load(Ordering::Acquire);
         // SAFETY: `to` is where the coroutine last switched away, or the frame `new` wrote:
         // a frame of `arch::switch`'s shape on a stack this `Stack` keeps mapped. The

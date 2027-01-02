@@ -18,14 +18,13 @@ use wasmos_aarch64::{Cpu, Fault};
 use wasmos_abi::PAGE_SIZE;
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::{FaultContext, SIGBUS, SIGILL, SIGSEGV};
-use wasmtime::Caller;
+use crate::proc_store::Caller;
 
 use super::super::callout::call_below;
 use super::super::signals::poll_func;
 use super::super::{Task, proc_mem};
 use crate::linker::lock_caller_kernel;
 use crate::os::Os;
-use crate::state::StoreData;
 
 /// The register block: `x0` to `x30`, `sp`, `pc` and `pstate`, eight bytes each.
 const REGS_BYTES: u64 = 272;
@@ -72,12 +71,12 @@ fn block_below(sp: u64) -> Option<u64> {
 ///
 /// A handler that leaves through `siglongjmp` comes back as the error, as from any poll.
 pub(super) fn raise(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     os: &Os,
     task: Task,
     cpu: &mut Cpu,
     fault: Fault,
-) -> wasmtime::Result<bool> {
+) -> crate::fault::ExecResult<bool> {
     let Some(poll) = poll_func(caller, os, task.pid) else {
         return Ok(false);
     };

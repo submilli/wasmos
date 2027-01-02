@@ -2,7 +2,7 @@
 """What the engine-safepoint signal poll costs real v2 programs.
 
 The benchmark behind arch-plan M5-09. M0-20 put the loop poll of `docs/abi.md` §10.2 on the cold
-slow path of Wasmtime's epoch check: every function of a module that has a
+slow path of the engine's safepoint: every function of a module that has a
 `__submilli_signal_poll` (exported, imported, or named) gets a cold block that calls it. Nothing
 runs on the fast path, but the block can change how Cranelift allocates registers in the rest of
 the function. This measures that, on the released v2 packages (`signal_poll/image.json`):

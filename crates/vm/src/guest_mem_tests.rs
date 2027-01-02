@@ -4,7 +4,10 @@
 
 #![allow(clippy::panic, clippy::arithmetic_side_effects)]
 
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Barrier;
+#[cfg(unix)]
 use std::thread;
 
 use wasmos_abi::{Errno, PAGE_SIZE};
@@ -12,7 +15,8 @@ use wasmos_hostmem::Access;
 #[cfg(unix)]
 use wasmos_hostmem::SharedObject;
 use wasmos_kernel::mem::{GuestMem, PagePerm};
-use wasmtime::{Memory, Store};
+use wasmos_wasm_engine::Memory;
+use crate::proc_store::Store;
 
 use super::{GuestView, ProcMem};
 #[cfg(unix)]
@@ -22,7 +26,6 @@ use crate::host::{Host, HostConfig};
 use crate::os::Os;
 use crate::os_config::OsConfig;
 use crate::process_vm::new_process_store;
-use crate::state::StoreData;
 
 const PAGE: u64 = PAGE_SIZE;
 
@@ -33,9 +36,9 @@ fn test_os() -> Arc<Os> {
     Arc::new(Arc::new(host).create_os(config).unwrap_or_else(|e| panic!("create_os: {e:?}")))
 }
 
-fn proc_store_and_mem(os: &Arc<Os>, pid: i32) -> (Store<StoreData>, Memory) {
-    let (mut store, _) = new_process_store(os, pid, pid);
-    let mem = allocate_process_memory(&mut store, 1)
+fn proc_store_and_mem(os: &Arc<Os>, pid: i32) -> (Store, Memory) {
+    let (store, _) = new_process_store(os, pid, pid);
+    let mem = allocate_process_memory(&store, 1)
         .unwrap_or_else(|e| panic!("allocate_process_memory: {e:?}"));
     (store, mem)
 }
@@ -43,10 +46,10 @@ fn proc_store_and_mem(os: &Arc<Os>, pid: i32) -> (Store<StoreData>, Memory) {
 #[test]
 fn proc_mem_and_guest_view_enforce_null_page_permissions_exec_and_atomics() {
     let os = test_os();
-    let (mut store, mem) = proc_store_and_mem(&os, 10);
+    let (store, mem) = proc_store_and_mem(&os, 10);
 
     {
-        let mut pm = ProcMem::new(&mut store, mem).unwrap_or_else(|e| panic!("ProcMem: {e}"));
+        let mut pm = ProcMem::new(&store, mem).unwrap_or_else(|e| panic!("ProcMem: {e}"));
         // Page 1: RW, Page 2: RO, Page 3: NONE (committed after RW), Page 4: RX.
         assert_eq!(pm.protect_pages(PAGE, PAGE, PagePerm::RW), Ok(()));
         assert_eq!(pm.protect_pages(2 * PAGE, PAGE, PagePerm::RO), Ok(()));
@@ -126,8 +129,8 @@ fn proc_mem_and_guest_view_enforce_null_page_permissions_exec_and_atomics() {
 #[test]
 fn a64_guest_bus_atomics_and_proc_mem_race_cleanly_across_two_aliased_stores() {
     let os = test_os();
-    let (mut store_a, mem_a) = proc_store_and_mem(&os, 21);
-    let (mut store_b, mem_b) = proc_store_and_mem(&os, 22);
+    let (store_a, mem_a) = proc_store_and_mem(&os, 21);
+    let (store_b, mem_b) = proc_store_and_mem(&os, 22);
 
     let shm = SharedObject::new(usize::try_from(PAGE).unwrap_or(65_536))
         .unwrap_or_else(|e| panic!("shm: {e}"));
@@ -175,7 +178,7 @@ fn a64_guest_bus_atomics_and_proc_mem_race_cleanly_across_two_aliased_stores() {
         prog_bytes.extend_from_slice(&w.to_le_bytes());
     }
     {
-        let mut pm_a = ProcMem::new(&mut store_a, mem_a).unwrap_or_else(|e| panic!("pm_a: {e}"));
+        let mut pm_a = ProcMem::new(&store_a, mem_a).unwrap_or_else(|e| panic!("pm_a: {e}"));
         assert_eq!(pm_a.protect_pages(code_addr, PAGE, PagePerm::RW), Ok(()));
         assert_eq!(pm_a.write_bytes(code_addr, &prog_bytes), Ok(()));
         assert_eq!(pm_a.protect_pages(code_addr, PAGE, PagePerm::RX), Ok(()));
@@ -188,7 +191,7 @@ fn a64_guest_bus_atomics_and_proc_mem_race_cleanly_across_two_aliased_stores() {
     thread::scope(|s| {
         let bar_a = Arc::clone(&barrier);
         s.spawn(move || {
-            let pm_a = ProcMem::new(&mut store_a, mem_a).unwrap_or_else(|e| panic!("pm_a: {e}"));
+            let pm_a = ProcMem::new(&store_a, mem_a).unwrap_or_else(|e| panic!("pm_a: {e}"));
             let mut bus = GuestBus::new(pm_a, &*os_a.clock);
             let mut cpu = wasmos_aarch64::Cpu::new(code_addr);
             cpu.set_pc(code_addr);
@@ -205,7 +208,7 @@ fn a64_guest_bus_atomics_and_proc_mem_race_cleanly_across_two_aliased_stores() {
         let bar_b = Arc::clone(&barrier);
         s.spawn(move || {
             let mut pm_b =
-                ProcMem::new(&mut store_b, mem_b).unwrap_or_else(|e| panic!("pm_b: {e}"));
+                ProcMem::new(&store_b, mem_b).unwrap_or_else(|e| panic!("pm_b: {e}"));
             let mut buf = [0_u8; 32];
             bar_b.wait();
             for i in 0..iters {
@@ -247,7 +250,7 @@ fn a64_guest_bus_atomics_and_proc_mem_race_cleanly_across_two_aliased_stores() {
     let expected64 = 2 * iters;
     assert_eq!(shm.mapped_bytes(), 0);
     // Re-map `shm` once to verify all three counters have zero lost updates.
-    let (mut check_store, check_mem) = proc_store_and_mem(&os, 23);
+    let (check_store, check_mem) = proc_store_and_mem(&os, 23);
     check_store
         .data()
         .address_space()
@@ -255,7 +258,7 @@ fn a64_guest_bus_atomics_and_proc_mem_race_cleanly_across_two_aliased_stores() {
         .map_shared(page_usize, page_usize, &shm, 0, Access::Read)
         .unwrap_or_else(|e| panic!("map check: {e}"));
     let pm_check =
-        ProcMem::new(&mut check_store, check_mem).unwrap_or_else(|e| panic!("pm_check: {e}"));
+        ProcMem::new(&check_store, check_mem).unwrap_or_else(|e| panic!("pm_check: {e}"));
     assert_eq!(pm_check.atomic_load_u32(PAGE), Ok(expected32));
     assert_eq!(pm_check.read_u64(PAGE + 8), Ok(expected64));
     assert_eq!(pm_check.atomic_load_u32(PAGE + 16), Ok(expected32));

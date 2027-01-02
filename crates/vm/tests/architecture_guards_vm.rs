@@ -30,6 +30,11 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// `file` as a path from the workspace's root, with `/` between its parts.
+fn rel_of(root: &Path, file: &Path) -> String {
+    file.strip_prefix(root).unwrap_or(file).to_string_lossy().replace('\\', "/")
+}
+
 fn contains_ident(haystack: &str, ident: &str) -> bool {
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let bytes = haystack.as_bytes();
@@ -47,6 +52,19 @@ fn contains_ident(haystack: &str, ident: &str) -> bool {
     false
 }
 
+/// `src`, a file of `crates/vm/src`, as lines of code without their comments, numbered from 1.
+fn code_lines(src: &str) -> impl Iterator<Item = (usize, &str)> {
+    src.lines().enumerate().map(|(idx, line)| (idx.saturating_add(1), line.split("//").next().unwrap_or("")))
+}
+
+/// The fields of `strukt`, a struct `src` declares with one field a line.
+fn fields_of<'a>(src: &'a str, strukt: &str) -> &'a str {
+    let (_, tail) = src
+        .split_once(&format!("struct {strukt} {{"))
+        .unwrap_or_else(|| panic!("missing `struct {strukt}`"));
+    tail.split_once("\n}\n").map_or(tail, |(fields, _)| fields)
+}
+
 #[test]
 fn instantiate_in_store_is_sole_wasm_instantiation_site_and_fork_never_instantiates_in_parent() {
     let root = workspace_root();
@@ -54,50 +72,70 @@ fn instantiate_in_store_is_sole_wasm_instantiation_site_and_fork_never_instantia
     collect_rs_files(&root.join("crates/vm/src"), &mut vm_files);
     vm_files.sort();
 
+    // The engine's `Instance::new` is called once, by the store of a process
+    // (`proc_store::Store::instantiate`), and that and its form for a host call
+    // (`Caller::instantiate`) only by `process_vm.rs`, which counts every instance.
+    let mut engine_sites = Vec::new();
     for file in vm_files {
-        let rel = file
-            .strip_prefix(&root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if rel == "crates/vm/src/process_vm.rs" {
+        let rel = rel_of(&root, &file);
+        let raw = fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let prod_part = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        if rel.ends_with("_tests.rs") {
             continue;
         }
-        let raw = fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {rel}: {e}"));
-        for (idx, line) in raw.lines().enumerate() {
-            let code = line.split("//").next().unwrap_or("");
-            for pat in ["Instance::new(", "Instance::new_async("] {
-                assert!(
-                    !code.contains(pat),
-                    "{rel}:{} calls `{pat}` directly; all module instantiations must go through `process_vm::instantiate_in_store` (M1-09)",
-                    idx.saturating_add(1)
-                );
+        for (line_no, code) in code_lines(prod_part) {
+            if code.contains("Instance::new(") || code.contains("Instance::new_async(") {
+                engine_sites.push(format!("{rel}:{}", code.trim()));
             }
+            let owner = matches!(rel.as_str(), "crates/vm/src/proc_store.rs" | "crates/vm/src/process_vm.rs");
+            assert!(
+                owner || !code.contains(".instantiate("),
+                "{rel}:{line_no} instantiates a module itself; every instantiation goes through \
+                 `process_vm::instantiate_in_store` or `instantiate_from_host` (M1-09)"
+            );
         }
     }
+    assert_eq!(
+        engine_sites,
+        ["crates/vm/src/proc_store.rs:Instance::new(&store, module, imports, self.aux()?)"],
+        "the engine is asked for an instance in one place, `proc_store::Store::instantiate` (M1-09)"
+    );
+    let pvm_rs = fs::read_to_string(root.join("crates/vm/src/process_vm.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/process_vm.rs: {e}"));
+    let pvm_prod = pvm_rs.split("#[cfg(test)]").next().unwrap_or(&pvm_rs);
+    assert_eq!(
+        (pvm_prod.matches(".instantiate(").count(), pvm_prod.matches("note_instance_created(store_id);").count()),
+        (3, 2),
+        "process_vm.rs instantiates in `instantiate_in_store` and `instantiate_from_host`, which count the \
+         instance, and in `instantiate_own_in_store`, whose instance is the kernel's own"
+    );
 
+    // A fork leaves the parent's store as it is: the parent is restarted on the thread it
+    // has, and the child is built from a store that is only read.
     let fork_rs = fs::read_to_string(root.join("crates/vm/src/lifecycle/fork.rs"))
         .unwrap_or_else(|e| panic!("read crates/vm/src/lifecycle/fork.rs: {e}"));
     assert!(
-        fork_rs.contains("fn spawn_parent_rewind_fiber(")
-            && fork_rs.contains("parent_store: &Store<StoreData>"),
-        "lifecycle/fork.rs must re-enter parent's existing instance and pass `&Store<StoreData>` immutably to `build_fork_child`"
+        fork_rs.contains("fn restart_parent(parent_vm: &ProcessVm,")
+            && fork_rs.contains("parent_store: &Store,")
+            && !fork_rs.contains("&mut parent_vm.store")
+            && !fork_rs.contains("parent_store: &mut Store"),
+        "lifecycle/fork.rs must restart the parent on its own thread and pass its store immutably to `build_fork_child`"
     );
 
+    // What a fork keeps of the parent holds no handle of the parent's store, so none can
+    // reach the child's. (A `Module` belongs to the engine, not to a store.)
     let fork_snap_rs = fs::read_to_string(root.join("crates/vm/src/dylink/fork_snap.rs"))
         .unwrap_or_else(|e| panic!("read crates/vm/src/dylink/fork_snap.rs: {e}"));
-    let prod_part = fork_snap_rs
-        .split("#[cfg(test)]")
-        .next()
-        .unwrap_or(&fork_snap_rs);
-    for (idx, line) in prod_part.lines().enumerate() {
-        let code = line.split("//").next().unwrap_or("");
-        for handle_ty in ["Instance", "Memory", "Global", "Table", "Func", "Tag", "TypedFunc"] {
-            assert!(
-                !contains_ident(code, handle_ty),
-                "dylink/fork_snap.rs:{} references Store-owned Wasmtime handle `{handle_ty}`; parent fork snapshots must hold zero Store handles (M1-09)",
-                idx.saturating_add(1)
-            );
+    for strukt in ["DsoCloneSpec", "ParentDynSnapshot"] {
+        let fields = fields_of(&fork_snap_rs, strukt);
+        for (line_no, code) in code_lines(fields) {
+            for handle_ty in ["Instance", "Memory", "Global", "Table", "Func", "Tag", "Thread", "Extern", "Store"] {
+                assert!(
+                    !contains_ident(code, handle_ty),
+                    "dylink/fork_snap.rs: field {line_no} of `{strukt}` holds `{handle_ty}`, a handle of the \
+                     parent's store; a fork's snapshot holds none (M1-09)"
+                );
+            }
         }
     }
 }
@@ -143,112 +181,25 @@ fn execve_builds_new_vm_before_destroying_old_vm_and_never_unwinds_caller_fiber(
 }
 
 #[test]
-fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
+fn a_store_has_a_synchronous_limiter_and_a_thread_is_no_instance() {
     let root = workspace_root();
 
-    // 1. `patches/wasmtime-49.0.6-submilli.patch` touches ONLY the arch §15 kept/added files
-    //    and contains zero reset-and-decommit or grow-on-fiber code.
-    let wt_patch = fs::read_to_string(root.join("patches/wasmtime-49.0.6-submilli.patch"))
-        .unwrap_or_else(|e| panic!("read patches/wasmtime-49.0.6-submilli.patch: {e}"));
-    for forbidden in [
-        "reset_and_decommit",
-        "memory_set_byte_size",
-        "set_local_byte_size",
-        "grow_on_fiber",
-        "_grow_opaque",
-    ] {
-        assert!(
-            !wt_patch.contains(forbidden),
-            "patches/wasmtime-49.0.6-submilli.patch must not contain removed single-Store change `{forbidden}` (M1-11)"
-        );
-    }
-    let mut patched_files: Vec<String> = wt_patch
-        .lines()
-        .filter_map(|l| l.strip_prefix("diff --git a/"))
-        .filter_map(|rest| rest.split_whitespace().next())
-        .map(String::from)
-        .collect();
-    patched_files.sort();
-    let expected_wt_files = vec![
-        "src/compile.rs",
-        "src/compile/code_builder.rs",
-        "src/compile/runtime.rs",
-        // `Config::precomputed_table_limit`, and the cache's check that ignores it (§15).
-        "src/config.rs",
-        "src/engine/serialization.rs",
-        "src/runtime.rs",
-        "src/runtime/fiber.rs",
-        "src/runtime/func.rs",
-        "src/runtime/func/typed.rs",
-        "src/runtime/memory.rs",
-        // A frame's host stack in a backtrace, for native AArch64 code's frames (§15).
-        "src/runtime/module.rs",
-        "src/runtime/store.rs",
-        "src/runtime/store/async_.rs",
-        "src/runtime/store/data.rs",
-        "src/runtime/store/gc.rs",
-        "src/runtime/trampoline/memory.rs",
-        "src/runtime/trap.rs",
-        "src/runtime/vm/instance.rs",
-        "src/runtime/vm/libcalls.rs",
-        "src/runtime/vm/memory.rs",
-        "src/runtime/vm/memory/shared_memory.rs",
-        "src/runtime/vm/memory/shared_memory_disabled.rs",
-        // The stack pointer and link register of a trap, on macOS and Linux (§15).
-        "src/runtime/vm/sys/unix/machports.rs",
-        // `SIGBUS` is a trap on Linux too: a page past the end of a mapped host file (§15).
-        "src/runtime/vm/sys/unix/signals.rs",
-        "src/runtime/vm/traphandlers.rs",
-        "src/runtime/vm/traphandlers/backtrace.rs",
-    ];
-    assert_eq!(
-        patched_files, expected_wt_files,
-        "Wasmtime patch file set must match the kept/added rows of arch §15 (M1-11)"
-    );
-
-    let cl_patch = fs::read_to_string(
-        root.join("patches/wasmtime-internal-cranelift-49.0.6-submilli.patch"),
-    )
-    .unwrap_or_else(|e| panic!("read cranelift patch: {e}"));
-    let mut cl_files: Vec<String> = cl_patch
-        .lines()
-        .filter_map(|l| l.strip_prefix("diff --git a/"))
-        .filter_map(|rest| rest.split_whitespace().next())
-        .map(String::from)
-        .collect();
-    cl_files.sort();
-    // `compiler.rs`, `foreign.rs` and `lib.rs` are the foreign-code hook (arch §15): function
-    // bodies supplied as Cranelift IR. Nothing in it knows what the bodies are translated from.
-    assert_eq!(
-        cl_files,
-        vec!["src/bounds_checks.rs", "src/compiler.rs", "src/foreign.rs", "src/func_environ.rs", "src/lib.rs"]
-    );
-    assert!(
-        !["risc", "rv64", "aarch64", "arm64", "a64"].iter().any(|arch| cl_patch.to_ascii_lowercase().contains(arch)),
-        "the foreign-code hook must stay generic: what code is translated from belongs in `wasmos-rv64-aot` and `wasmos-aarch64-aot`"
-    );
-
-    // 2. `wasmos-vm` uses synchronous `ResourceLimiter` (no `ResourceLimiterAsync`, no
-    //    `async-trait`, no `grow_on_fiber`, no `reset_and_decommit`, no memory slot pool).
+    // 1. The limiter of a store is the engine's synchronous `Limiter`: nothing waits in it,
+    //    and nothing of the single-store design or of a pool of thread instances is left.
     let vm_cargo = fs::read_to_string(root.join("crates/vm/Cargo.toml"))
         .unwrap_or_else(|e| panic!("read crates/vm/Cargo.toml: {e}"));
     assert!(
         !vm_cargo.contains("async-trait"),
-        "crates/vm/Cargo.toml must not depend on `async-trait` once ResourceLimiter is sync (M1-11)"
+        "crates/vm/Cargo.toml must not depend on `async-trait`: the store's limiter is synchronous (M1-11)"
     );
 
     let mut vm_files = Vec::new();
     collect_rs_files(&root.join("crates/vm/src"), &mut vm_files);
     vm_files.sort();
     for file in vm_files {
-        let rel = file
-            .strip_prefix(&root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = rel_of(&root, &file);
         let raw = fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {rel}: {e}"));
-        for (idx, line) in raw.lines().enumerate() {
-            let code = line.split("//").next().unwrap_or("");
+        for (line_no, code) in code_lines(&raw) {
             for forbidden in [
                 "ResourceLimiterAsync",
                 "limiter_async",
@@ -257,32 +208,64 @@ fn wasmtime_patch_matches_arch_15_and_vm_uses_sync_limiter_and_thread_pool() {
                 "async_trait",
                 "free_memories",
                 "recycle_memory_slot",
+                "free_thread_instances",
+                "PooledThreadInstance",
             ] {
                 assert!(
                     !code.contains(forbidden),
-                    "{rel}:{} references removed single-Store/async-limiter API `{forbidden}` (M1-11)",
-                    idx.saturating_add(1)
+                    "{rel}:{line_no} references `{forbidden}`, of the single store, an asynchronous limiter or a \
+                     pool of thread instances (M1-11)"
                 );
             }
+            // A unit test of what a module does on the engine alone has a store and a
+            // thread of the engine's of its own.
+            assert!(
+                rel == "crates/vm/src/proc_store.rs" || rel.ends_with("_tests.rs") || !code.contains("Thread::new("),
+                "{rel}:{line_no} makes a thread of the engine outside `proc_store::Store`"
+            );
         }
     }
 
-    // 3. Explicit per-Store limits and static thread instance pooling are wired up.
+    // 2. The limits are explicit and reach the engine with the store: instances and tables
+    //    are counted by the limiter, memories where they are provided.
     let state_rs = fs::read_to_string(root.join("crates/vm/src/state.rs"))
         .unwrap_or_else(|e| panic!("read crates/vm/src/state.rs: {e}"));
+    for required in [
+        "impl Limiter for StoreBudgetLimiter {",
+        "fn allow(&self, what: Allocation, bytes: u64) -> bool {",
+        "Allocation::Instance => count_one(&self.instances, self.most_instances()),",
+        "Allocation::Table => count_one(&self.tables, self.most_tables()),",
+    ] {
+        assert!(state_rs.contains(required), "state.rs must have `{required}` (M1-11)");
+    }
+    let store_rs = fs::read_to_string(root.join("crates/vm/src/proc_store.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/proc_store.rs: {e}"));
+    for required in [
+        "limiter: Some(limiter as Arc<dyn engine::Limiter>),",
+        "let most = limiter.limits().memories;",
+        "(made < self.most).then(|| made.saturating_add(1))",
+    ] {
+        assert!(store_rs.contains(required), "proc_store.rs must have `{required}` (M1-11)");
+    }
+
+    // 3. A thread of a process is a thread of the engine in the instances the process has,
+    //    with its own value of each thread-scoped global: making one instantiates nothing.
     assert!(
-        state_rs.contains("impl ResourceLimiter for StoreBudgetLimiter")
-            && state_rs.contains("fn instances(&self) -> usize")
-            && state_rs.contains("fn tables(&self) -> usize")
-            && state_rs.contains("fn memories(&self) -> usize"),
-        "StoreBudgetLimiter must implement synchronous ResourceLimiter with explicit instance/table/memory caps (M1-11)"
+        store_rs.contains("pub(crate) fn new_thread(&self) -> Result<Thread, EngineError> {")
+            && store_rs.matches("Thread::new(&self.engine)").count() == 2,
+        "a thread of the engine is made by `Store::new_thread` and for the store's own thread"
     );
-    let pvm_rs = fs::read_to_string(root.join("crates/vm/src/process_vm.rs"))
-        .unwrap_or_else(|e| panic!("read crates/vm/src/process_vm.rs: {e}"));
+    let threads_rs = fs::read_to_string(root.join("crates/vm/src/lifecycle/threads.rs"))
+        .unwrap_or_else(|e| panic!("read crates/vm/src/lifecycle/threads.rs: {e}"));
+    // The first thread of a process is the store's own thread, handed over: a process that
+    // asks for no other has one stack and one block of thread-scoped globals, not two.
     assert!(
-        pvm_rs.contains("store.limiter(|s| s.limiter_mut())")
-            && pvm_rs.contains("free_thread_instances: Vec<PooledThreadInstance>"),
-        "ProcessVm must install synchronous Store::limiter and pool static thread instances (M1-11)"
+        store_rs.contains("match self.aux.take() {") && threads_rs.contains("let thread = store.first_thread()"),
+        "the first thread of a process is the store's own thread (`Store::first_thread`)"
+    );
+    assert!(
+        threads_rs.contains("store.new_thread()") && !threads_rs.contains("instantiate"),
+        "lifecycle/threads.rs makes a thread with `Store::new_thread` and instantiates nothing (M1-11)"
     );
 }
 
@@ -295,11 +278,7 @@ fn no_wake_path_iterates_over_all_threads_and_wait_reason_is_gone() {
     collect_rs_files(&root.join("crates"), &mut all_files);
     all_files.sort();
     for file in &all_files {
-        let rel = file
-            .strip_prefix(&root)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = rel_of(&root, file);
         if rel == "crates/vm/tests/architecture_guards_vm.rs" {
             continue;
         }
@@ -349,11 +328,7 @@ fn no_wake_path_iterates_over_all_threads_and_wait_reason_is_gone() {
         "in &mut ctx.kernel.threads",
     ];
     for file in prod_files {
-        let rel = file
-            .strip_prefix(&root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = rel_of(&root, &file);
         // `ProcessVm` owns per-process `threads: BTreeMap<i32, ThreadVm>` (not `KernelState`).
         if rel == "crates/vm/src/process_vm.rs" {
             continue;
@@ -382,11 +357,7 @@ fn os_owns_run_queue_vm_state_is_removed_and_scheduler_is_vcpu_loop() {
     collect_rs_files(&root.join("crates"), &mut all_files);
     all_files.sort();
     for file in &all_files {
-        let rel = file
-            .strip_prefix(&root)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = rel_of(&root, file);
         if rel == "crates/vm/tests/architecture_guards_vm.rs" {
             continue;
         }

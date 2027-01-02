@@ -11,14 +11,15 @@ use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 use wasmos_aarch64_aot::Options;
-use wasmos_aarch64_aot::native::{Callee, Role, meta};
+use wasmos_aarch64_aot::native::{Callee, Role};
 use wasmos_abi::TargetHeader;
-use wasmtime::{CodeBuilder, Engine, Module};
+use wasmos_wasm_engine::{Engine, Module};
 
 use crate::aarch64_report::{A64HostReason, A64NativeInfo, A64NativeInspection};
 use crate::elf_image::ElfAs;
 use crate::error::GuestFault;
 use crate::fault::{VmResult, classify_compile_error};
+use crate::symbols::ModuleSymbols;
 
 /// The target header of every translated module. It is a property of the translator, so a
 /// module loaded from the disk cache needs no translation to know it.
@@ -94,6 +95,12 @@ fn host_unsupported_reason() -> Option<A64HostReason> {
     None
 }
 
+/// Whether `module` has code made of its file's own instructions (`docs/arch.md` §8.17).
+#[must_use]
+pub(crate) fn has_own_code(module: &Module) -> bool {
+    ModuleSymbols::of(module).is_some_and(ModuleSymbols::own_code)
+}
+
 #[cfg(not(target_arch = "aarch64"))]
 fn host_unsupported_reason() -> Option<A64HostReason> {
     Some(A64HostReason::NotArm64)
@@ -108,80 +115,47 @@ pub(crate) fn mix_cache_key(hasher: &mut Sha256) {
 fn mix_cache_key_for(hasher: &mut Sha256, native: bool, lse: bool) {
     hasher.update(b"\0wasmos-aarch64-aot\0");
     hasher.update(wasmos_aarch64_aot::FINGERPRINT.as_bytes());
+    hasher.update(REGISTER_CELL.to_le_bytes());
     if native {
         hasher.update(if lse { b"\0native:lse\0" as &[u8] } else { b"\0native:nolse\0" });
     }
 }
 
-/// Translates and compiles `elf`: as an executable, or as what a dynamic linker maps, a
-/// shared library or the linker itself (`elf_link`). A file the translator refuses is
-/// `ENOEXEC`. Returns the compiled module and its own-code report (`docs/arch.md` §8.17).
+/// The cell of a thread's block a process's register file starts at. The first
+/// thread-scoped global a process's store is given is the kernel block, which an executable
+/// imports, and the next ones are the registers it defines; the engine refuses a module
+/// compiled for this cell in a store where that is not so.
+const REGISTER_CELL: u32 = 1;
+
+/// Translates `elf` and compiles the module it is as `what`, with the names and the
+/// debugging information of the file kept with the module ([`ModuleSymbols`]).
 pub(crate) fn compile(engine: &Engine, elf: &[u8], what: ElfAs) -> VmResult<(Module, A64NativeInfo)> {
-    let options = Options { native: a64_native() };
+    let options = Options { native: a64_native(), registers_at: Some(REGISTER_CELL) };
+    let compiled = Options { native: false, ..options };
     let translation = match what {
         ElfAs::Executable => wasmos_aarch64_aot::translate_with(elf, options),
         ElfAs::Object { at: Some(at) } => wasmos_aarch64_aot::translate_object_with(elf, options, at),
-        ElfAs::Object { at: None } => wasmos_aarch64_aot::translate_object(elf),
+        ElfAs::Object { at: None } => wasmos_aarch64_aot::translate_object_with(elf, compiled, 0),
     };
-    let translation = translation.map_err(|e| GuestFault::enoexec(e.to_string()))?;
-    let mut builder = CodeBuilder::new(engine);
-    builder
-        .wasm_binary(&translation.envelope, None)
-        .map_err(classify_compile_error)?;
-    let module = builder
-        .compile_module_with_foreign_code(&*translation.code)
-        .map_err(classify_compile_error)?;
+    let mut translation = translation.map_err(|e| GuestFault::enoexec(e.to_string()))?;
+    let desc = std::mem::take(&mut translation.desc);
+    let module = Module::from_desc(engine, desc, &*translation.code).map_err(classify_compile_error)?;
     let info = A64NativeInfo::from_report(translation.native_report(), a64_host_reason());
-    register_safepoints(&module);
+    let names = std::mem::take(&mut translation.names);
+    let own_code = names.iter().any(|name| Role::named(name) == Some(Role::Callee(Callee::Code)));
+    let starts = std::mem::take(&mut translation.starts);
+    let register_map = translation.register_map().unwrap_or_default();
+    ModuleSymbols::of_elf(names, starts, own_code, register_map, translation.debug_sections().to_vec()).attach(&module);
     Ok((module, info))
 }
 
-/// Registers any hardware safepoint PC redirects embedded in `module`'s native own-code body
-/// (`Callee::Code`, `docs/arch.md` §8.17). Idempotent and safe on both cold compiles and warm
-/// `.cwasm` disk-cache loads.
-pub(crate) fn register_safepoints(module: &Module) {
-    if module.has_trap_redirects() {
-        return;
-    }
-    let Some(code_func) = module
-        .functions()
-        .find(|f| f.name.as_deref().and_then(Role::named) == Some(Role::Callee(Callee::Code)))
-    else {
-        return;
-    };
-    let Some(end) = code_func.offset.checked_add(code_func.len) else {
-        return;
-    };
-    let Some(bytes) = module.text().get(code_func.offset..end) else {
-        return;
-    };
-    let Some(reg_map) = meta::decode(bytes) else {
-        return;
-    };
-    if reg_map.safepoints.is_empty() {
-        return;
-    }
-    let Ok(base) = u32::try_from(code_func.offset) else {
-        return;
-    };
-    let Some(pairs) = reg_map
-        .safepoints
-        .iter()
-        .map(|&(site, stub)| Some((base.checked_add(site)?, base.checked_add(stub)?)))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return;
-    };
-    let _ = module.register_trap_redirects(pairs);
-}
-
-/// Computes the [`A64NativeInfo`] for `elf` without invoking Wasmtime (used on a warm disk-cache
+/// Computes the [`A64NativeInfo`] for `elf` without compiling it (used on a warm disk-cache
 /// hit whose metadata sidecar is missing when `WASMOS_A64_NATIVE_LOG` is active).
 pub(crate) fn analyze(elf: &[u8], what: ElfAs, task_size: u64) -> Option<A64NativeInfo> {
     let host_reason = a64_host_reason();
     if host_reason.is_some() {
         let translation = match what {
-            ElfAs::Executable => wasmos_aarch64_aot::translate_with(elf, Options { native: false }),
+            ElfAs::Executable => wasmos_aarch64_aot::translate_with(elf, Options::default()),
             ElfAs::Object { .. } => wasmos_aarch64_aot::translate_object(elf),
         }
         .ok()?;

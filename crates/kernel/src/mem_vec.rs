@@ -8,7 +8,7 @@ use wasmos_abi::{Errno, GuestAddr, PAGE_SHIFT, PAGE_SIZE};
 use super::{GuestMem, PagePerm};
 use crate::mm::{InMemorySharedBacking, SharedObjectBacking, SharedObjectRef, is_page_aligned};
 
-/// Pure-Rust byte-vector guest memory for Wasmtime-free kernel handler unit tests (`docs/arch.md` §5.2).
+/// Pure-Rust byte-vector guest memory for engine-free kernel handler unit tests (`docs/arch.md` §5.2).
 pub struct VecGuestMem {
     data: Vec<u8>,
     max_bytes: u64,

@@ -8,7 +8,8 @@
 
 use crate::error::CompileError;
 use crate::module::{
-    ConstExpr, ConstOp, DataKind, ElementItems, ElementKind, ExternKind, ImportKind, ModuleDesc,
+    ConstExpr, ConstOp, DataKind, ElementItems, ElementKind, ElementSegment, ExternKind, ImportKind,
+    ModuleDesc,
 };
 use crate::types::{FuncType, GlobalType, Limits, RefType, ValType};
 
@@ -176,7 +177,7 @@ impl ModuleDesc {
 
     fn validate_extensions(&self) -> Result<(), CompileError> {
         let ext = &self.extensions;
-        if !sorted(&ext.thread_globals) || !sorted(&ext.unpolled) {
+        if !sorted(&ext.thread_globals) || !sorted(&ext.unpolled) || !sorted(&ext.lazy_tables) {
             return Err(invalid("an extension's list of indices is not sorted"));
         }
         for global in &ext.thread_globals {
@@ -185,13 +186,55 @@ impl ModuleDesc {
                 return Err(invalid(format!("global {global} cannot be thread-scoped")));
             }
         }
+        if let Some((first, end)) = ext.thread_run {
+            let imported = first < end && end <= self.imported_globals;
+            if !imported || !(first..end).all(|global| ext.thread_globals.binary_search(&global).is_ok()) {
+                return Err(invalid("a run of thread-scoped globals that are not all imported and thread-scoped"));
+            }
+        }
+        let scoped = |global: &u32| ext.thread_globals.binary_search(global).is_ok();
+        if let Some((global, _)) = ext.thread_cell.filter(|(global, _)| !scoped(global)) {
+            return Err(invalid(format!("global {global} has a cell and is not thread-scoped")));
+        }
         if let Some(poll) = ext.poll {
             let ty = self.func_type(poll).ok_or_else(|| invalid("the poll function is unknown"))?;
             if !ty.params().is_empty() || !ty.results().is_empty() {
                 return Err(invalid("the poll function is not of type [] -> []"));
             }
         }
+        self.validate_lazy_tables()?;
         ext.unpolled.iter().try_for_each(|func| self.func_exists(*func))
+    }
+
+    /// A table that is filled lazily is one nothing reaches but an indirect call of the
+    /// module's own code, and what each of its elements will hold is known from the module
+    /// alone: so the runtime can apply its segments to an element the first time that
+    /// element is called (`docs/wasm-engine.md` §4.4).
+    fn validate_lazy_tables(&self) -> Result<(), CompileError> {
+        for table in &self.extensions.lazy_tables {
+            let ty = at(&self.tables, *table);
+            let own = *table >= self.imported_tables && ty.is_some_and(|ty| ty.element == RefType::FuncRef);
+            let exported = self.exports.iter().any(|export| export.kind == ExternKind::Table && export.index == *table);
+            if !own || exported {
+                return Err(invalid(format!("table {table} cannot be filled lazily")));
+            }
+        }
+        let mut constant = 0_usize;
+        for (table, first, funcs, _) in self.lazy_segments() {
+            let min = at(&self.tables, table).map_or(0, |ty| ty.limits.min);
+            if !first.checked_add(funcs.len() as u64).is_some_and(|end| end <= min) {
+                return Err(invalid(format!("a segment does not fit table {table}, which is filled lazily")));
+            }
+            constant = constant.saturating_add(1);
+        }
+        let for_lazy = |segment: &&ElementSegment| {
+            matches!(&segment.kind, ElementKind::Active { table, .. } if self.is_lazy_table(*table))
+        };
+        if self.elements.iter().filter(for_lazy).count() != constant {
+            let why = "a segment for a table that is filled lazily is not a list of functions at a constant offset";
+            return Err(invalid(why));
+        }
+        Ok(())
     }
 
     /// Where a reference to an exception may not be (`docs/wasm-engine.md` §2.3).

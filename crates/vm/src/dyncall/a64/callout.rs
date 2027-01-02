@@ -15,7 +15,8 @@
 use wasmos_aarch64::decode::{LR, SP};
 use wasmos_aarch64::{Bus, Cpu};
 use wasmos_kernel::signal::{SIGILL, SIGSEGV};
-use wasmtime::{Caller, Table, Val};
+use wasmos_wasm_engine::{Table, Val};
+use crate::proc_store::Caller;
 
 use super::super::bus::GuestBus;
 use super::super::callout::{Below, table_entry};
@@ -25,7 +26,6 @@ use super::super::{Task, bits_of, proc_mem, scalars, val_of};
 use super::bridge::Signature;
 use super::fault;
 use crate::os::Os;
-use crate::state::StoreData;
 
 /// Calls table entry `index` for the hart `cpu`, which branched to it, and leaves the hart as
 /// the callee's `ret` would: at the address in `x30`, with the result in its register.
@@ -38,21 +38,22 @@ use crate::state::StoreData;
 /// it was, and the answer is the call to make again, with `again` what [`Pending::Call`] then
 /// holds. `__stack_pointer` is left alone too, as every unwinding function leaves it.
 pub(super) fn call(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     os: &Os,
     task: Task,
     table: Option<Table>,
     cpu: &mut Cpu,
     index: u64,
     again: Option<u64>,
-) -> wasmtime::Result<Exit> {
+) -> crate::fault::ExecResult<Exit> {
     let Task { pid, tid, .. } = task;
     let lr = cpu.x(LR);
     let Some(func) = table_entry(caller, table, index) else {
         let what = format!("call of table entry {index}, which holds no function; return address {lr:#x}");
         return Err(fault(SIGSEGV, Some(index), what).into());
     };
-    let Some(sig) = scalars(&func.ty(&*caller)).map(|(params, result)| Signature::new(&params, result)) else {
+    let ty = func.ty(caller.store())?;
+    let Some(sig) = scalars(&ty).map(|(params, result)| Signature::new(&params, result)) else {
         let what = format!("call of table entry {index}, whose signature has no bridge; return address {lr:#x}");
         return Err(fault(SIGILL, None, what).into());
     };
@@ -68,7 +69,6 @@ pub(super) fn call(
     }
     let args: Vec<Val> =
         sig.params().zip(sig.arguments(cpu, &stack)).map(|(scalar, bits)| val_of(scalar, bits)).collect();
-    let mut results: Vec<Val> = sig.result().map(|scalar| val_of(scalar, 0)).into_iter().collect();
 
     // The arguments of a call made again are the original ones here, because the hart and its
     // stack are. The callee does not look: it takes its parameters from its own frame.
@@ -76,12 +76,12 @@ pub(super) fn call(
         Some(callers) => Below::again(os, tid, callers)?,
         None => Below::enter(caller, os, tid, sp)?,
     };
-    let outcome = func.call_on_fiber(&mut *caller, &args, &mut results);
+    let outcome = caller.call(func, &args);
     if outcome.is_ok() && unwinding(caller, os, task)? {
         return Ok(Exit::Unwinding(Pending::Call { index, callers: below.callers }));
     }
     below.leave(caller)?;
-    outcome?;
+    let results = outcome?;
 
     if let Some(result) = results.first() {
         sig.set_result(cpu, bits_of(result));

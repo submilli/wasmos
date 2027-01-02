@@ -12,6 +12,10 @@ use crate::error::HostMemError;
 use crate::layout::is_aligned;
 use crate::reservation::Reservation;
 
+/// The most bytes one step of a move or a fill inside a reservation goes through: a buffer
+/// on the stack, so that a copy of a few bytes, which most are, allocates nothing.
+const STEP: usize = 512;
+
 impl Reservation {
     /// Copies `dst.len()` bytes starting at `offset` into `dst` without forming a slice or
     /// reference into the reservation.
@@ -49,6 +53,58 @@ impl Reservation {
         self.backing()
             .copy_in(self.layout().mapping_offset(offset), dst)
             .map_err(|_| self.out_of_range(offset, dst.len()))
+    }
+
+    /// Moves `len` bytes from `src` to `dst` as `memmove` does, whether the two ranges
+    /// overlap or not, without forming a slice or reference into the reservation.
+    ///
+    /// Fails, moving nothing, unless every page of the source grants at least
+    /// [`Access::Read`] and every page of the destination [`Access::ReadWrite`]. The lock is
+    /// taken and the table asked once for the whole move.
+    pub fn move_within(&self, dst: usize, src: usize, len: usize) -> Result<(), HostMemError> {
+        let _data = self.lock_data();
+        self.check_access(src, len, Access::Read)?;
+        self.check_access(dst, len, Access::ReadWrite)?;
+        let mut buffer = [0_u8; STEP];
+        // From the end that keeps an overlap intact.
+        let backward = dst > src;
+        let mut done = 0_usize;
+        while done < len {
+            let left = len.saturating_sub(done);
+            let step = left.min(STEP);
+            let at = if backward { left.saturating_sub(step) } else { done };
+            let Some(piece) = buffer.get_mut(..step) else { break };
+            let (from, to) = (src.saturating_add(at), dst.saturating_add(at));
+            self.backing()
+                .copy_in(self.layout().mapping_offset(from), piece)
+                .map_err(|_| self.out_of_range(from, step))?;
+            self.backing()
+                .copy_out(self.layout().mapping_offset(to), piece)
+                .map_err(|_| self.out_of_range(to, step))?;
+            done = done.saturating_add(step);
+        }
+        Ok(())
+    }
+
+    /// Writes `byte` to each of the `len` bytes starting at `offset`, without forming a slice
+    /// or reference into the reservation.
+    ///
+    /// Fails, writing nothing, unless every touched page grants [`Access::ReadWrite`].
+    pub fn fill_with(&self, offset: usize, byte: u8, len: usize) -> Result<(), HostMemError> {
+        let _data = self.lock_data();
+        self.check_access(offset, len, Access::ReadWrite)?;
+        let buffer = [byte; STEP];
+        let mut done = 0_usize;
+        while done < len {
+            let step = len.saturating_sub(done).min(STEP);
+            let Some(piece) = buffer.get(..step) else { break };
+            let at = offset.saturating_add(done);
+            self.backing()
+                .copy_out(self.layout().mapping_offset(at), piece)
+                .map_err(|_| self.out_of_range(at, step))?;
+            done = done.saturating_add(step);
+        }
+        Ok(())
     }
 
     /// Returns whether every byte of `[offset, offset + len)` is `0`, checking [`Access::Read`]

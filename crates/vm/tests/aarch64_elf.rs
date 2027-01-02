@@ -100,13 +100,14 @@ fn an_aarch64_executable_compiles_to_an_abi_v2_module() {
     // The module has the shape of one built for the ABI: the kernel's memory and kernel block,
     // typed system calls, and the exports a static image is entered and forked through.
     let imports: Vec<String> =
-        module.imports().map(|i| format!("{}.{}", i.module(), i.name())).collect();
+        module.imports().iter().map(|i| format!("{}.{}", i.module, i.name)).collect();
     for name in ["submilli.memory", "submilli.__kernel_block", "linux.SYS_writev", "linux.SYS_mprotect"] {
         assert!(imports.iter().any(|i| i == name), "missing import {name} in {imports:?}");
     }
     assert!(imports.iter().all(|i| i.starts_with("submilli.") || i.starts_with("linux.SYS_")));
+    let exports = module.exports();
     for name in ["_start", "__submilli_thread_start", "__stack_pointer", "__tls_base", "a64.x0", "a64.sp", "a64.v31", "a64.pc"] {
-        assert!(module.get_export(name).is_some(), "missing export {name}");
+        assert!(exports.iter().any(|e| e.name == name), "missing export {name}");
     }
 
     // The same bytes again are a cache hit, not a second translation.

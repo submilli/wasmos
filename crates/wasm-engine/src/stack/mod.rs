@@ -45,6 +45,7 @@ mod windows;
 use windows as imp;
 
 mod jump;
+pub(crate) use imp::Spare;
 pub(crate) use jump::jump;
 
 thread_local! {
@@ -93,13 +94,16 @@ impl Shared {
 
 /// A stack with a function on it.
 pub(crate) struct Coroutine {
-    stack: imp::Stack,
+    /// The stack, until it is given away ([`Coroutine::take_spare`]).
+    stack: Option<imp::Stack>,
     shared: Arc<Shared>,
 }
 
 impl Coroutine {
-    /// Makes a stack of `size` bytes for `body`, which starts at the first `resume`.
-    pub(crate) fn new(size: usize, body: Body) -> io::Result<(Self, Suspender)> {
+    /// Makes a stack of `size` bytes for `body`, which starts at the first `resume`. The
+    /// stack is `spare` if that is one of this size, and a new one otherwise; nothing may
+    /// expect a stack to be zero.
+    pub(crate) fn new(size: usize, body: Body, spare: Option<Spare>) -> io::Result<(Self, Suspender)> {
         let shared = Arc::new(Shared {
             body: Mutex::new(Some(body)),
             running: AtomicBool::new(false),
@@ -109,9 +113,26 @@ impl Coroutine {
             runner: AtomicUsize::new(0),
             switch: imp::Switch::default(),
         });
-        let stack = imp::Stack::new(size, &shared)?;
+        let stack = imp::Stack::new(size, &shared, spare)?;
         let suspender = Suspender { shared: Arc::clone(&shared) };
-        Ok((Self { stack, shared }, suspender))
+        Ok((Self { stack: Some(stack), shared }, suspender))
+    }
+
+    /// The stack of a coroutine that is over, for another coroutine: one whose function
+    /// returned or never started, so that nothing is on the stack and nothing will run on
+    /// it. `None` for one that is suspended, whose frames are there, and on a system that
+    /// keeps nothing of a stack. The coroutine cannot be resumed afterwards.
+    pub(crate) fn take_spare(&mut self) -> Option<Spare> {
+        let never_ran = {
+            let mut body = self.shared.body.lock().unwrap_or_else(PoisonError::into_inner);
+            // A function that is still here has not started, and now never will.
+            body.take().is_some()
+        };
+        if !never_ran && !self.shared.finished.load(Ordering::Acquire) {
+            return None;
+        }
+        self.shared.finished.store(true, Ordering::Release);
+        self.stack.take()?.into_spare()
     }
 
     /// Runs the coroutine until it suspends or its function returns. Returns whether the
@@ -120,9 +141,10 @@ impl Coroutine {
         if self.shared.finished.load(Ordering::Acquire) {
             return Ok(true);
         }
+        let Some(stack) = &mut self.stack else { return Ok(true) };
         self.shared.running.store(true, Ordering::Release);
         self.shared.runner.store(host_thread(), Ordering::Release);
-        let switched = self.stack.switch_in(&self.shared);
+        let switched = stack.switch_in(&self.shared);
         self.shared.runner.store(0, Ordering::Release);
         self.shared.running.store(false, Ordering::Release);
         switched?;

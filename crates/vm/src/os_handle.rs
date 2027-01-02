@@ -95,6 +95,7 @@ impl OsHandle {
             Some(run) => match run.await {
                 Ok(Some(out)) => {
                     self.run = None;
+                    self.os.host.keep_trampolines();
                     return out;
                 }
                 // The supervisor panicked: the fault is recorded, and so is what the run left.

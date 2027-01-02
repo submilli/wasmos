@@ -75,9 +75,9 @@ impl Verifier<'_> {
     fn directory(&self, at: u32, state: State) -> Result<Step, Refused> {
         let Owned { t0, t1, .. } = self.owned;
         let refused = || Self::refuse(at, Why::Indirect);
-        let words: Option<Vec<Inst>> = (1..13).map(|ahead| self.next(at, ahead)).collect();
+        let words: Option<Vec<Inst>> = (1..12).map(|ahead| self.next(at, ahead)).collect();
         let Some(words) = words else { return refused() };
-        let [sub, test, cut, index, table, slot, back, tag, null, code, entry, jump] = words.as_slice() else { return refused() };
+        let [sub, test, cut, index, table, slot, back, null, code, entry, jump] = words.as_slice() else { return refused() };
         let shift = u8::try_from(crate::tables::DIRECTORY_SHIFT).unwrap_or(0);
         let shifted = |inst: &Inst, op: Op, rd: u8, rn: u8, rm: u8, kind: u8, amount: u8| {
             (inst.op, inst.sf, inst.mode, inst.rd, inst.rn, inst.rm, inst.shift, inst.amount) == (op, true, Mode::Shifted, rd, rn, rm, kind, amount)
@@ -93,7 +93,6 @@ impl Verifier<'_> {
             && Self::slot_load(table, t0, slot::CODE_DIRECTORY)
             && (slot.op, slot.size, slot.mode, slot.rd, slot.rn, slot.rm, slot.amount) == (Op::Ldr, 3, Mode::Extended, t1, t0, t1, 3)
             && Self::slot_load(back, t0, slot::ARG)
-            && Self::imm(tag, Op::And, t1, t1, !1)
             && (null.op, null.rd, null.sf) == (Op::Cbz, t1, true)
             && Self::load(code, t1, t1, i64::from(FUNC_REF_CODE))
             && jump.rn == t1;
@@ -108,11 +107,11 @@ impl Verifier<'_> {
         }
         // Both tests go to the same place, with the address in `t0`.
         let missed = self.target(at.saturating_add(2), test.imm)?;
-        if self.target(at.saturating_add(9), null.imm)? != missed {
+        if self.target(at.saturating_add(8), null.imm)? != missed {
             return refused();
         }
         let falls = (jump.op == Op::Blr).then(|| State::for_record(Record::Framed));
-        Ok(Step { words: 13, falls, edge: Some((missed, State::for_record(state.record))) })
+        Ok(Step { words: 12, falls, edge: Some((missed, State::for_record(state.record))) })
     }
 
     /// The code is entered at its first word by the thunk that made the frame, which is a

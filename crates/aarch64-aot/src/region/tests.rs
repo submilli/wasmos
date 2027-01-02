@@ -221,9 +221,11 @@ fn code_in_two_places_is_two_spans_of_one_region() {
 }
 
 #[test]
-fn the_linkage_module_and_a_region_envelope_are_modules() {
-    assert!(linkage(1 << 14).starts_with(b"\0asm"));
+fn the_linkage_module_and_a_region_are_modules() {
+    assert!(linkage(1 << 14).validate().is_ok());
     assert_eq!((slot(BASE, 16), slot(BASE + 4, 16), slot(BASE + 64, 16)), (0, 1, 0));
-    let target = Target { hart: wasmos_aarch64::Cpu::LAYOUT, shared_memory: false, table_slots: 16 };
-    assert!(translate(region(&[RET], BASE), target).envelope.starts_with(b"\0asm"));
+    let target = Target { hart: wasmos_aarch64::Cpu::LAYOUT, table_slots: 16 };
+    let desc = translate(region(&[RET], BASE), target).desc;
+    assert!(desc.validate().is_ok());
+    assert_eq!((desc.imported_memories, desc.imported_tables, desc.defined_funcs()), (1, 1, 1));
 }

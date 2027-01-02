@@ -1,6 +1,6 @@
 //! One function per instruction that touches memory, each taking the address to touch.
 
-use wasmtime::Trap;
+use wasmos_wasm_engine::TrapCode;
 
 use super::encode::{i32c, i64c, local};
 use super::{PAGE, SCRATCH};
@@ -9,10 +9,10 @@ use super::{PAGE, SCRATCH};
 pub(crate) enum Effect {
     Read,
     Write,
-    /// Validates the address in the host without touching memory, and succeeds.
-    NoTouch,
-    /// Validates the address in the host, then traps for a reason of its own.
-    Traps(Trap),
+    /// Looks at its address first, as a load of its width there would, and then succeeds.
+    Probe,
+    /// Looks at its address first, as a load would, then traps for a reason of its own.
+    Traps(TrapCode),
 }
 
 #[derive(Clone, Copy)]
@@ -111,9 +111,10 @@ pub(crate) fn single_address_ops() -> Vec<(String, Vec<u8>, Effect)> {
             Effect::Write,
         );
     }
-    // On an unshared memory these only validate the address, in the host, and never read it.
-    add("memory.atomic.notify".to_string(), &[&i32c(1), &[0xfe, 0x00, 2, 0, DROP]], Effect::NoTouch);
-    let wait = Effect::Traps(Trap::AtomicWaitNonSharedMemory);
+    // On a memory that is not shared these wake nobody and cannot wait, but each looks at
+    // its address first, as an access of 4 or 8 bytes there would (`docs/wasm-engine.md` §3.4).
+    add("memory.atomic.notify".to_string(), &[&i32c(1), &[0xfe, 0x00, 2, 0, DROP]], Effect::Probe);
+    let wait = Effect::Traps(TrapCode::ExpectedSharedMemory);
     add("memory.atomic.wait32".to_string(), &[&i32c(0), &i64c(0), &[0xfe, 0x01, 2, 0, DROP]], wait);
     add("memory.atomic.wait64".to_string(), &[&i64c(0), &i64c(0), &[0xfe, 0x02, 3, 0, DROP]], wait);
 

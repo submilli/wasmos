@@ -1,24 +1,24 @@
 //! How many of each thing a process's `Store` may hold (`docs/arch.md` §3.7), and what the
-//! translating tier for generated RV64 code may spend of it (§8.13).
+//! translating tier for generated AArch64 code may spend of it (§8.16).
 
 #![forbid(unsafe_code)]
 
-/// Explicit per-process `wasmtime::Store` count caps (`docs/arch.md` §3.7; `docs/arch-plan.md`
-/// M1-11), replacing Wasmtime's default 10,000 caps.
+/// Explicit caps on what one process's store may hold (`docs/arch.md` §3.7; `docs/arch-plan.md`
+/// M1-11).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StoreResourceLimits {
-    /// Maximum Wasm module instances allowed inside one process `Store` (concurrent static thread
-    /// instances or loaded `dylink.0` shared libraries).
+    /// Maximum Wasm module instances allowed inside one process `Store` (the program and the
+    /// `dylink.0` shared libraries it has loaded; a thread is none).
     pub instances: usize,
     /// Maximum defined Wasm tables allowed inside one process `Store`.
     pub tables: usize,
     /// Maximum defined Wasm linear memories allowed inside one process `Store`.
     pub memories: usize,
-    /// Most regions of generated RV64 code a process may have translated (`docs/arch.md`
-    /// §8.13). Each is a module instance that stays until the process ends, on top of
+    /// Most regions of generated AArch64 code a process may have translated (`docs/arch.md`
+    /// §8.16). Each is a module instance that stays until the process ends, on top of
     /// `instances`. Zero turns the translating tier off.
     pub regions: usize,
-    /// How many instructions a block of generated RV64 code runs on the interpreter before
+    /// How many instructions a block of generated AArch64 code runs on the interpreter before
     /// the region around it is translated.
     pub region_heat: u32,
 }

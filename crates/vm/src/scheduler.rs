@@ -24,16 +24,13 @@ use wasmos_kernel::signal::{
     DefaultSignalAction, SIG_DFL, SIGKILL, SIGSTOP, default_action, sig_bit,
 };
 use wasmos_kernel::state::KernelState;
-use wasmtime::FiberStep;
+use wasmos_wasm_engine::Progress;
 
 use crate::crash::build_crash_report_from_error;
 use crate::dylink::dlfcn::{handle_dlfcn_request, handle_dlopen_request};
-use crate::epoch::{IDLE_EPOCH_DEADLINE, prepare_step};
+use crate::epoch::prepare_step;
 use crate::error::KernelBug;
-use crate::fault::{
-    StepControl, VmError, classify_wasm_exec_error, clear_pending_wasm_exception,
-    take_if_kernel_bug,
-};
+use crate::fault::{ExecResult, StepControl, VmError, classify_wasm_exec_error, take_if_kernel_bug};
 use crate::state::take_store_oom_kill;
 use crate::lifecycle::fork::clone_forked_process;
 use crate::lifecycle::threads::spawn_cloned_thread;
@@ -42,9 +39,9 @@ use crate::lifecycle::{
 };
 use crate::os::Os;
 use crate::os_task::{OsTask, join_bug};
-use crate::process_vm::{ChargedFiber, PostStep, ProcessVm};
+use crate::process_vm::{PostStep, ProcessVm};
 use crate::run_queue::{VcpuTaskGuard, VcpuTracker};
-use crate::thread_ctx::{activate_thread_before_step, save_thread_after_step};
+use crate::thread_ctx::activate_thread_before_step;
 
 fn check_preemptive_signal(
     k: &mut KernelState,
@@ -169,13 +166,10 @@ async fn run_process_vm_step(
         return Ok(PostStep::Keep(proc_vm));
     }
 
-    let Some(fiber_id) = proc_vm
-        .get_thread(tid)
-        .and_then(|tv| tv.fiber.as_ref().map(ChargedFiber::id))
-    else {
+    if proc_vm.get_thread(tid).is_none_or(|tv| tv.fiber.is_none()) {
         return Ok(PostStep::Keep(proc_vm));
-    };
-    match activate_thread_before_step(os, &mut proc_vm, tid).await {
+    }
+    match activate_thread_before_step(os, &mut proc_vm, tid) {
         Ok(()) => {}
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::OomKill(diag)) => {
@@ -203,20 +197,20 @@ async fn run_process_vm_step(
             return finish_process(os, proc_vm, i32::from(sig)).await;
         }
     }
-    proc_vm.store.data_mut().set_active_task(pid, tid);
+    proc_vm.store.data().set_active_task(pid, tid);
     let safepoint_guard = prepare_step(os, &mut proc_vm, tid)?;
     if os.sched.is_stopped() {
         drop(safepoint_guard);
-        proc_vm.store.clear_signal_poll();
-        proc_vm.store.set_epoch_deadline(IDLE_EPOCH_DEADLINE);
         drop(proc_vm);
         return Ok(PostStep::ProcessExited { main_exited: true });
     }
-    let step_res = proc_vm.store.step_task_fiber(fiber_id).await;
+    // The thread runs on this host thread until its call returns, a host import suspends it,
+    // or its slice ends at a safepoint.
+    let step_res = match proc_vm.get_thread_mut(tid).and_then(|tv| tv.fiber.as_mut()) {
+        Some(fiber) => fiber.step(),
+        None => Ok(Progress::Suspended),
+    };
     drop(safepoint_guard);
-    proc_vm.store.clear_signal_poll();
-    proc_vm.store.set_epoch_deadline(IDLE_EPOCH_DEADLINE);
-    save_thread_after_step(&mut proc_vm, tid);
     handle_post_step(os, proc_vm, tid, step_res).await
 }
 
@@ -224,14 +218,13 @@ async fn handle_post_step(
     os: &Arc<Os>,
     mut proc_vm: Box<ProcessVm>,
     tid: i32,
-    step_res: wasmtime::Result<FiberStep>,
+    step_res: ExecResult<Progress>,
 ) -> Result<PostStep, KernelBug> {
     let pid = proc_vm.pid;
-    if step_res.is_err() {
-        clear_pending_wasm_exception(&mut proc_vm.store);
-    }
+    // Whether the thread's call has ended, which is all a step's result says here.
     let step_res = match step_res {
-        Ok(step) => Ok(step),
+        Ok(Progress::Returned(_)) => Ok(true),
+        Ok(Progress::Suspended | Progress::Yielded) => Ok(false),
         Err(err) => Err(take_if_kernel_bug(err)?),
     };
     if os.sched.is_stopped() {
@@ -239,14 +232,14 @@ async fn handle_post_step(
         return Ok(PostStep::ProcessExited { main_exited: true });
     }
     if step_res.is_err() {
-        if let Some(diag) = take_store_oom_kill(&mut proc_vm.store) {
+        if let Some(diag) = take_store_oom_kill(proc_vm.store.data()) {
             os.trigger_oom_kill(diag);
             drop(proc_vm);
             return Ok(PostStep::ProcessExited { main_exited: true });
         }
     }
 
-    let mut completed_fiber = if matches!(step_res, Ok(FiberStep::Completed) | Err(_)) {
+    let mut completed_fiber = if matches!(step_res, Ok(true) | Err(_)) {
         proc_vm.get_thread_mut(tid).and_then(|tv| tv.fiber.take())
     } else {
         None
@@ -261,12 +254,12 @@ async fn handle_post_step(
             (None, None, None, None, None, None),
             |t| {
                 let f = match &step_res {
-                    Ok(FiberStep::Completed) => t.fork_requested.take(),
+                    Ok(true) => t.fork_requested.take(),
                     Err(_) => {
                         t.fork_requested = None;
                         None
                     }
-                    Ok(FiberStep::Suspended) => None,
+                    Ok(false) => None,
                 };
                 (
                     t.thread_exit_code.take(),
@@ -327,20 +320,19 @@ async fn handle_post_step(
         }
     }
     if let Some(f_req) = fork_req {
-        let guard = completed_fiber.map(ChargedFiber::into_guard);
-        return clone_forked_process(os, proc_vm, tid, f_req, guard).await;
+        return clone_forked_process(os, proc_vm, tid, f_req, completed_fiber).await;
     }
 
     match step_res {
-        Ok(FiberStep::Suspended) => Ok(PostStep::Keep(proc_vm)),
-        Ok(FiberStep::Completed) => finish_single_thread(os, proc_vm, tid, 0).await,
+        Ok(false) => Ok(PostStep::Keep(proc_vm)),
+        Ok(true) => finish_single_thread(os, proc_vm, tid, 0).await,
         Err(err) => {
             let (diagnosed_sig, diagnosed_addr) = match crate::a64_fault::try_deliver(
                 os,
                 &mut proc_vm,
                 tid,
                 &err,
-                completed_fiber.take().map(ChargedFiber::into_guard),
+                &mut completed_fiber,
             )? {
                 crate::a64_fault::FaultOutcome::Delivered => return Ok(PostStep::Keep(proc_vm)),
                 crate::a64_fault::FaultOutcome::Unhandled { signal, fault_address } => {
@@ -355,7 +347,7 @@ async fn handle_post_step(
                 .unwrap_or_default();
             let modules = os.process_modules(pid);
             let draft = build_crash_report_from_error(pid, tid, exe_path, 0, &err, &modules);
-            let classified_sig = classify_wasm_exec_error(&mut proc_vm.store, err)?;
+            let classified_sig = classify_wasm_exec_error(err)?;
             let sig = diagnosed_sig.unwrap_or(classified_sig);
             let reason = if diagnosed_sig == Some(wasmos_kernel::signal::SIGBUS)
                 && classified_sig != wasmos_kernel::signal::SIGBUS

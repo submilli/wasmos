@@ -12,6 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 
 use wasmos_wasm_compile::layout::builtin;
+use wasmos_wasm_compile::TrampolineKind;
 
 use crate::context::Pair;
 use crate::error::Error;
@@ -37,7 +38,7 @@ pub(crate) fn invoke(thread: &ThreadState, func: &FuncData, slots: &mut [Slot]) 
         // meaningful on the thread's own stack.
         return Err(Error::Internal("a call from outside the thread's stack"));
     }
-    let entry = thread.store().engine().trampolines(&func.ty)?.entry;
+    let entry = thread.store().engine().trampoline(&func.ty, TrampolineKind::Entry)?;
     // An entry inside a host function is one more inside the others, up to the limit.
     thread.enter()?;
     // It leaves the outer entry's frame as it found it.
@@ -88,9 +89,10 @@ pub(crate) fn host_shim_address() -> usize {
 }
 
 /// What a host trampoline calls, with the frame pointer of the trampoline. Returns 0, or 1
-/// when the host function did not return normally; what it raised is then in the thread,
-/// and the trampoline traps. For an exception it does not return: the thread continues in
-/// the handler of whoever called the host function.
+/// when the host function raised a trap; the trap is then in the thread, and the trampoline
+/// traps. For anything else a host function raises it does not return: with an exception
+/// the thread continues in the handler of whoever called the host function, and with an
+/// error or a panic in the entry trampoline it was entered through.
 extern "C" fn host_shim(
     host: *const HostFunc,
     thread: *const ThreadState,
@@ -111,7 +113,7 @@ extern "C" fn host_shim(
     let slots = unsafe { std::slice::from_raw_parts_mut(values, host.slots()) };
     // A panic cannot unwind through compiled code, which has no unwind tables. It is
     // carried past it as a trap and continues where the thread was entered.
-    let failed = match catch_unwind(AssertUnwindSafe(|| host.invoke(thread, slots))) {
+    let failed = match catch_unwind(AssertUnwindSafe(|| host.invoke(thread, slots, fp))) {
         Ok(Ok(())) => return 0,
         // The host function throws, or passes on what the code it called threw.
         Ok(Err(Error::Exception(exception))) => match thread.raise(&exception, fp) {
@@ -127,7 +129,16 @@ extern "C" fn host_shim(
         Ok(Err(error)) => Pending::Error(error),
         Err(panic) => Pending::Panic(panic),
     };
-    thread.fail(failed);
+    // What is not a trap needs nothing of where it happened, so the thread goes straight to
+    // where it was entered; a trap gets there through a fault in the trampoline, which
+    // records it.
+    match thread.failed(failed) {
+        // SAFETY: compiled code called this function on the thread's stack, `to` is the
+        // entry trampoline `failed` just answered for this thread, and nothing is alive
+        // here but references and `to`: what the host function raised is in the thread.
+        Ok(to) => unsafe { land(to) },
+        Err(failed) => thread.fail(failed),
+    }
     1
 }
 
@@ -149,6 +160,7 @@ pub(crate) struct Builtins {
     exception_new: extern "C" fn(*const Pair, *const ThreadState, u64, usize) -> usize,
     exception_hold: extern "C" fn(*const Pair, *const ThreadState, usize, usize, usize, i32),
     exception_unwind: extern "C" fn(*const Pair, *const ThreadState, usize, usize),
+    table_element: extern "C" fn(*const Pair, *const ThreadState, u32, u64) -> u64,
 }
 
 const _: () = assert!(size_of::<Builtins>() == builtin::COUNT * size_of::<usize>());
@@ -167,6 +179,7 @@ const _: () = assert!(offset_of!(Builtins, exception_new) == builtin::EXCEPTION_
 const _: () = assert!(offset_of!(Builtins, exception_hold) == builtin::EXCEPTION_HOLD as usize * 8);
 const _: () =
     assert!(offset_of!(Builtins, exception_unwind) == builtin::EXCEPTION_UNWIND as usize * 8);
+const _: () = assert!(offset_of!(Builtins, table_element) == builtin::TABLE_ELEMENT as usize * 8);
 
 static BUILTINS: Builtins = Builtins {
     memory_grow,
@@ -183,6 +196,7 @@ static BUILTINS: Builtins = Builtins {
     exception_new,
     exception_hold,
     exception_unwind,
+    table_element,
 };
 
 /// The address of the table of builtins.
@@ -278,6 +292,11 @@ extern "C" fn table_grow(
 ) -> u64 {
     // SAFETY: compiled code passes its live instance context.
     unsafe { instance_of(context) }.grow_table(table, delta, init)
+}
+
+extern "C" fn table_element(context: *const Pair, _thread: *const ThreadState, table: u32, index: u64) -> u64 {
+    // SAFETY: compiled code passes its live instance context.
+    unsafe { instance_of(context) }.apply_to(table, index)
 }
 
 extern "C" fn table_fill(

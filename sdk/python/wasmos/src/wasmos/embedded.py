@@ -170,7 +170,7 @@ class EmbeddedOs(OsInstanceBase):
 
 
 class EmbeddedHost(HostBackend):
-    """In-process WasmOS `Host` sharing one Wasmtime `Engine`, `ModuleCache`, worker pool, and
+    """In-process WasmOS `Host` sharing one `Engine`, `ModuleCache`, worker pool, and
     `MemoryAdmission` across isolated guest OSes (`docs/arch.md` §13.1, §13.2)."""
 
     mode: Literal["embedded", "daemon"] = "embedded"

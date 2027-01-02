@@ -125,6 +125,11 @@ pub(crate) struct FuncEnv<'m> {
     /// Where the function lists its references to exceptions for the runtime, and how
     /// many bytes that is.
     roots: Option<(ir::StackSlot, u32)>,
+    /// The thread's word of when it looks next, as the function last read it: what the
+    /// safepoints of its loops compare the clock with (`translate/env/state.rs`).
+    looks_at: Option<cranelift_frontend::Variable>,
+    /// The signature of the slow half of a safepoint.
+    safepoint_sig: Option<SigRef>,
     sigs: HashMap<u32, SigRef>,
     funcs: HashMap<u32, FuncRef>,
     builtin_sigs: HashMap<u32, SigRef>,
@@ -159,6 +164,8 @@ impl<'m> FuncEnv<'m> {
             has_pshufb,
             landing: None,
             roots: None,
+            looks_at: None,
+            safepoint_sig: None,
             sigs: HashMap::new(),
             funcs: HashMap::new(),
             builtin_sigs: HashMap::new(),
@@ -237,8 +244,13 @@ impl<'m> FuncEnv<'m> {
         Ok(ty.ok_or(CompileError::Internal("a memory the module does not have"))?.addr)
     }
 
-    /// The type of the indices of a table.
+    /// The type of the indices of a table, for an instruction that reads or writes the
+    /// table itself. There is none for a table that is filled lazily: its elements are not
+    /// all there, and only an indirect call knows what to do about one that is not.
     pub(crate) fn table_addr(&self, table: u32) -> Result<AddrType, CompileError> {
+        if self.desc.is_lazy_table(table) {
+            return Err(CompileError::Internal("an instruction on a table that is filled lazily"));
+        }
         let ty = usize::try_from(table).ok().and_then(|table| self.desc.tables.get(table));
         Ok(ty.ok_or(CompileError::Internal("a table the module does not have"))?.addr)
     }

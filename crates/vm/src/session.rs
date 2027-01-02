@@ -26,7 +26,7 @@ use wasmos_kernel::tty::Tty;
 use wasmos_kernel::tty::pty::PTY_INPUT_CAP;
 use wasmos_kernel::uts::Uts;
 use wasmos_kernel::vfs::{FsAsyncQueue, Vfs};
-use wasmtime::Module;
+use wasmos_wasm_engine::Module;
 
 use crate::error::{KernelBug, KernelError, OsOutcome, RunOutput};
 use crate::host::Host;

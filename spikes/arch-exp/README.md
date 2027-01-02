@@ -1,8 +1,13 @@
 # Architecture experiments
 
-Small programs that test the Wasmtime behaviour `docs/arch.md` depends on. Results are
-recorded in Appendix A of that document. Needs `../../vendor/wasmtime-49.0.6` (the patched
-Wasmtime).
+Small programs that tested the Wasmtime behaviour `docs/arch.md` depended on while WasmOS ran
+on a patched Wasmtime 49.0.6. Results are recorded in Appendix A of that document.
+
+WasmOS runs on its own engine since SUB-2938, and the patched Wasmtime these programs were
+built against is no longer in the repository, so neither are they: the last commit that has
+them (`Cargo.toml`, `src/main.rs`, `src/e9.rs`) and the patches is `53bbfcd`. What they showed
+of the engine is now tested in `crates/wasm-engine/tests/` and `crates/vm/tests/`. How they
+were run:
 
 ```
 cargo build --release

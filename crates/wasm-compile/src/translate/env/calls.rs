@@ -19,7 +19,7 @@ use super::{
     FUNC_NAMESPACE, LAYOUT,
 };
 use crate::error::CompileError;
-use crate::layout::{func_ref, VALUE_SLOT};
+use crate::layout::{builtin, func_ref, VALUE_SLOT};
 use crate::translate::simd::canonicalize_v128;
 use crate::trap::TrapCode;
 use crate::types::FuncType;
@@ -36,7 +36,7 @@ enum Callee {
 /// What a call of signature `sig` inside a `try_table` needs: where it returns to, a new
 /// block that takes what it returns, and where an exception goes, which is `landing` with
 /// the exception (`translate/exceptions.rs`).
-fn handled(
+pub(super) fn handled(
     b: &mut FunctionBuilder<'_>,
     sig: SigRef,
     landing: ir::Block,
@@ -140,7 +140,12 @@ impl FuncEnv<'_> {
         let scaled = b.ins().ishl_imm_u(index, 3);
         let element = b.ins().iadd(base, scaled);
         let record = b.ins().load(self.ptr, plain(), element, 0);
-        b.ins().trapz(record, TrapCode::UninitializedElement.to_ir());
+        let record = if self.desc.is_lazy_table(table) {
+            self.applied(b, table, index, record)?
+        } else {
+            b.ins().trapz(record, TrapCode::UninitializedElement.to_ir());
+            record
+        };
 
         let wanted_at = self.layout.type_id(ty).ok_or(LAYOUT)?;
         let wanted = b.ins().load(types::I64, fixed(), self.vmctx, wanted_at);
@@ -152,6 +157,34 @@ impl FuncEnv<'_> {
         let code = b.ins().load(self.ptr, readonly, record, func_ref::CODE);
         let context = b.ins().load(self.ptr, readonly, record, func_ref::CONTEXT);
         Ok(Callee::Other { sig: self.sig_ref(b, ty)?, code, context })
+    }
+
+    /// An element of a table that is filled lazily (`Extensions::lazy_tables`). One that is
+    /// null may be one the module's segments have not been applied to yet: the runtime is
+    /// asked, in a cold block, and writes the element. What is null after that is null. The
+    /// path of an element that is there is the one every table has, a test of the element.
+    fn applied(
+        &mut self,
+        b: &mut FunctionBuilder<'_>,
+        table: u32,
+        index: Value,
+        record: Value,
+    ) -> Result<Value, CompileError> {
+        let (ask, known) = (b.create_block(), b.create_block());
+        let found = b.append_block_param(known, self.ptr);
+        b.set_cold_block(ask);
+        b.ins().brif(record, known, &[BlockArg::Value(record)], ask, &[]);
+        b.seal_block(ask);
+        b.switch_to_block(ask);
+        let table = b.ins().iconst(types::I32, i64::from(table));
+        let params = [types::I32, types::I64];
+        let asked = self.call_builtin(b, builtin::TABLE_ELEMENT, &params, &[types::I64], &[table, index])?;
+        let asked = asked.first().copied().ok_or(LAYOUT)?;
+        b.ins().trapz(asked, TrapCode::UninitializedElement.to_ir());
+        b.ins().jump(known, &[BlockArg::Value(asked)]);
+        b.seal_block(known);
+        b.switch_to_block(known);
+        Ok(found)
     }
 
     /// A call that comes back. Either way the callee runs on the caller's thread.

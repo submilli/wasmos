@@ -65,6 +65,11 @@ pub struct Capture {
     pub frames: u32,
     /// The most words of stack a trap records, over all of its frames. Zero for none.
     pub stack_words: u32,
+    /// The most words a trap records from just below the frame pointer of its innermost
+    /// frame, nearest first ([`Trap::frame_top`](crate::Trap::frame_top)): where a body
+    /// of machine code keeps what it has at fixed places from its frame pointer, however
+    /// much it has put on the stack below them. Zero for none. Needs `frames`.
+    pub top_words: u32,
 }
 
 impl Default for Config {

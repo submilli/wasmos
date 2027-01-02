@@ -14,7 +14,9 @@ mod gate;
 mod record;
 mod signals;
 
-use wasmtime::{Caller, FuncType, Val, ValType};
+use wasmos_wasm_engine::{FuncType, Val, ValType};
+
+use crate::proc_store::Caller;
 
 pub(crate) use self::a64::bind_elf as bind_a64_elf;
 pub(crate) use self::a64::bind_resume as bind_a64_resume;
@@ -26,7 +28,6 @@ pub(crate) use self::bus::GuestBus;
 use crate::fault::HostTrap;
 use crate::guest_mem::ProcMem;
 use crate::os::Os;
-use crate::state::StoreData;
 
 /// Instructions the interpreter runs before this module looks at the time slice again. Small
 /// enough that a slice ends on time, large enough that looking costs nothing.
@@ -59,12 +60,11 @@ const fn scalar_of(ty: &ValType) -> Option<Scalar> {
 /// The parameters and the result of a function of type `ty`, if the bridge can carry them:
 /// scalars, and at most one result.
 fn scalars(ty: &FuncType) -> Option<(Vec<Scalar>, Option<Scalar>)> {
-    let params = ty.params().map(|p| scalar_of(&p)).collect::<Option<Vec<_>>>()?;
-    let mut results = ty.results();
-    let result = match (results.next(), results.next()) {
-        (None, _) => None,
-        (Some(only), None) => Some(scalar_of(&only)?),
-        (Some(_), Some(_)) => return None,
+    let params = ty.params().iter().map(scalar_of).collect::<Option<Vec<_>>>()?;
+    let result = match ty.results() {
+        [] => None,
+        [only] => Some(scalar_of(only)?),
+        _ => return None,
     };
     Some((params, result))
 }
@@ -92,7 +92,7 @@ fn val_of(scalar: Scalar, bits: u64) -> Val {
 }
 
 fn proc_mem<'a>(
-    caller: &'a mut Caller<'_, StoreData>,
+    caller: &'a Caller<'_, '_>,
     os: &Os,
     pid: i32,
 ) -> Result<ProcMem<'a>, HostTrap> {
@@ -104,15 +104,13 @@ fn proc_mem<'a>(
 
 #[cfg(test)]
 mod tests {
-    use wasmtime::Engine;
-
     use super::*;
 
     #[test]
     fn a_function_is_bridged_if_it_takes_scalars_and_returns_at_most_one() {
         use ValType::{F32, F64, I32, I64, V128};
         let ty = |params: &[ValType], results: &[ValType]| {
-            FuncType::new(&Engine::default(), params.iter().cloned(), results.iter().cloned())
+            FuncType::new(params.iter().copied(), results.iter().copied())
         };
         assert_eq!(scalars(&ty(&[], &[])), Some((Vec::new(), None)));
         assert_eq!(
@@ -120,7 +118,7 @@ mod tests {
             Some((vec![Scalar::I32, Scalar::F64, Scalar::I64, Scalar::F32], Some(Scalar::F32)))
         );
         assert_eq!(scalars(&ty(&[V128], &[])), None);
-        assert_eq!(scalars(&ty(&[ValType::FUNCREF], &[])), None);
+        assert_eq!(scalars(&ty(&[ValType::FuncRef], &[])), None);
         assert_eq!(scalars(&ty(&[], &[I64, I64])), None);
     }
 }

@@ -1,7 +1,7 @@
 //! Process and thread teardown (`finish_single_thread`, `finish_process`) and lifecycle re-exports.
 //!
 //! Upholds `docs/arch.md` §3.3 & Invariant I8: exiting the last thread of a process drops its
-//! [`ProcessVm`] and `wasmtime::Store` immediately while leaving only the engine-free
+//! [`ProcessVm`] and store immediately while leaving only the engine-free
 //! [`ZombieChild`] record in [`wasmos_kernel::state::KernelState`] until reaped.
 
 #![forbid(unsafe_code)]
@@ -15,7 +15,7 @@ pub(crate) mod threads;
 use wasmos_kernel::mem::GuestMemory;
 use wasmos_kernel::state::{FutexKey, ThreadEntry};
 use wasmos_kernel::syscall::mm::{BindMmapTeardownPlan, take_bind_shared_mmap_teardown};
-use wasmtime::{ExternType, Instance, Module, Mutability, Store, Val};
+use wasmos_wasm_engine::{Extern, ExternType, Instance, Module, Thread, Val};
 
 pub(crate) use self::exec_spawn::{exec_replace_process, spawn_new_process};
 use crate::error::{KernelBug, OsOutcome};
@@ -23,8 +23,8 @@ use crate::memory::{
     FORK_FRAME_BUF_BYTES, WASM_PAGE_SIZE, free_kernel_vma, with_os_kernel_and_mem,
 };
 use crate::os::Os;
+use crate::proc_store::{Store, thread_global};
 use crate::process_vm::{PostStep, ProcessVm};
-use crate::state::StoreData;
 
 /// Store-independent scalar snapshot of a mutable exported Wasm global across `fork()`.
 #[derive(Clone, Copy)]
@@ -43,7 +43,7 @@ impl SavedGlobalVal {
             Val::I64(v) => Some(Self::I64(v)),
             Val::F32(v) => Some(Self::F32(v)),
             Val::F64(v) => Some(Self::F64(v)),
-            Val::V128(v) => Some(Self::V128(v.as_u128())),
+            Val::V128(v) => Some(Self::V128(v)),
             _ => None,
         }
     }
@@ -54,42 +54,43 @@ impl SavedGlobalVal {
             Self::I64(v) => Val::I64(v),
             Self::F32(v) => Val::F32(v),
             Self::F64(v) => Val::F64(v),
-            Self::V128(v) => Val::V128(v.into()),
+            Self::V128(v) => Val::V128(v),
         }
     }
 }
 
+/// The mutable globals `instance` exports, as `thread` has them.
 pub(super) fn snapshot_mutable_globals(
-    store: &mut Store<StoreData>,
+    store: &Store,
+    thread: &Thread,
     module: &Module,
     instance: &Instance,
 ) -> Vec<(String, SavedGlobalVal)> {
     let mut out = Vec::new();
     for exp in module.exports() {
-        let name = exp.name();
-        if matches!(name, "__stack_pointer" | "__tls_base" | "__kernel_block") {
+        if matches!(exp.name.as_str(), "__stack_pointer" | "__tls_base" | "__kernel_block") {
             continue;
         }
-        if matches!(exp.ty(), ExternType::Global(gt) if gt.mutability() == Mutability::Var) {
-            if let Some(g) = instance.get_global(&mut *store, name) {
-                if let Some(saved) = SavedGlobalVal::from_val(g.get(&mut *store)) {
-                    out.push((name.to_string(), saved));
-                }
-            }
+        if !matches!(exp.ty, ExternType::Global(gt) if gt.mutable) {
+            continue;
+        }
+        let Ok(Some(Extern::Global(g))) = instance.export(store, &exp.name) else { continue };
+        if let Some(saved) = thread_global(store, thread, g).ok().and_then(SavedGlobalVal::from_val) {
+            out.push((exp.name.clone(), saved));
         }
     }
     out
 }
 
 pub(super) fn restore_mutable_globals(
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     instance: &Instance,
     globals: &[(String, SavedGlobalVal)],
 ) -> Result<(), KernelBug> {
+    // On the store's own thread, which the child's one thread starts as a copy of.
     for (name, val) in globals {
-        if let Some(g) = instance.get_global(&mut *store, name) {
-            g.set(&mut *store, val.to_val())
-                .map_err(KernelBug::Engine)?;
+        if let Ok(Some(Extern::Global(g))) = instance.export(store, name) {
+            store.set_global(g, val.to_val()).map_err(KernelBug::Engine)?;
         }
     }
     Ok(())
@@ -142,7 +143,7 @@ pub(crate) async fn finish_single_thread(
     exit_code: i32,
 ) -> Result<PostStep, KernelBug> {
     let mem = proc_vm.memory;
-    let exited = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
+    let exited = with_os_kernel_and_mem(os, &proc_vm.store, mem, |kernel, slice_mem| {
         let (pid, mem_id, robust_head) = kernel.threads.get(&tid).and_then(|t| {
             let p = kernel.processes.get(&t.pid)?;
             Some((t.pid, p.mem_id, t.robust_list_head))
@@ -180,16 +181,16 @@ pub(crate) async fn finish_single_thread(
     }
 
     if thread_entry.kb_addr != 0 {
-        free_kernel_vma(os, &mut proc_vm.store, mem, pid, thread_entry.kb_addr, WASM_PAGE_SIZE)?;
+        free_kernel_vma(os, &proc_vm.store, mem, pid, thread_entry.kb_addr, WASM_PAGE_SIZE)?;
     }
     if let Some(fb_addr) = thread_entry.frame_buf_addr {
-        free_kernel_vma(os, &mut proc_vm.store, mem, pid, fb_addr, FORK_FRAME_BUF_BYTES)?;
+        free_kernel_vma(os, &proc_vm.store, mem, pid, fb_addr, FORK_FRAME_BUF_BYTES)?;
     }
     for (vma_addr, vma_len) in thread_entry.tls_vmas {
-        free_kernel_vma(os, &mut proc_vm.store, mem, pid, vma_addr, vma_len)?;
+        free_kernel_vma(os, &proc_vm.store, mem, pid, vma_addr, vma_len)?;
     }
 
-    let post_group_exit = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
+    let post_group_exit = with_os_kernel_and_mem(os, &proc_vm.store, mem, |kernel, slice_mem| {
         let ctid = thread_entry.clear_child_tid;
         if ctid != 0 && slice_mem.write_u32(ctid, 0).is_ok() && (ctid & 3) == 0 {
             let key = kernel
@@ -207,7 +208,7 @@ pub(crate) async fn finish_single_thread(
 }
 
 /// Tears down process `pid`, flushing `MAP_SHARED` mappings (offloading host bind-mount writes),
-/// dropping its [`ProcessVm`] and `wasmtime::Store`, closing open file descriptors, reparenting
+/// dropping its [`ProcessVm`] and store, closing open file descriptors, reparenting
 /// children to the nearest subreaper or PID 1, and waking `wait4` (`docs/arch.md` §3.3).
 pub(crate) async fn finish_process(
     os: &Os,
@@ -217,7 +218,7 @@ pub(crate) async fn finish_process(
     let pid = proc_vm.pid;
     let mem = proc_vm.memory;
     let (final_status, mut teardown) =
-        with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
+        with_os_kernel_and_mem(os, &proc_vm.store, mem, |kernel, slice_mem| {
             let latched = kernel
                 .processes
                 .get_mut(&pid)

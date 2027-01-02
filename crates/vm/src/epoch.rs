@@ -7,10 +7,10 @@
 //!   [`crate::Os`] running on that host; it parks with zero CPU when no OS is running and joins
 //!   cleanly on [`crate::Host`] drop.
 //! - Every engine epoch increment flows through [`EpochTicker`] so [`crate::Host::current_epoch`]
-//!   stays in lockstep with Wasmtime's internal `Engine` epoch counter.
-//! - Before every vCPU step, [`prepare_step`] arms the `Store`'s epoch deadline and release delta
-//!   to `os.slice_ticks()` and records the matching slice deadline on [`StoreData`], so both
-//!   Cranelift-compiled Wasm loops and long-running host code cooperate on the same schedule.
+//!   stays in lockstep with the engine's epoch counter.
+//! - Before every vCPU step, [`prepare_step`] gives the thread a deadline of `os.slice_ticks()`
+//!   and records the matching slice deadline for the process, so both compiled loops, which
+//!   yield at a safepoint, and long-running host code cooperate on the same schedule.
 
 #![forbid(unsafe_code)]
 
@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use wasmos_kernel::signal::delivery::publish_pending_mem;
-use wasmtime::Engine;
+use wasmos_wasm_engine::Engine;
 
 use crate::error::{KernelBug, KernelError};
 use crate::host::Host;
@@ -38,10 +38,6 @@ pub const DEFAULT_SLICE_TICKS: u64 = 1;
 /// Upper bound on configurable per-OS time-slice length in ticks (prevents deadline arithmetic
 /// overflow, bit-63 signal-poll collisions, and unbounded shutdown bumps).
 pub const MAX_SLICE_TICKS: u64 = 10_000;
-
-/// High epoch deadline installed on a `Store` while it is outside a guest `step_task_fiber`
-/// (e.g., during module instantiation, `__wasm_init_tls`, or `dylink.0` relocations).
-pub(crate) const IDLE_EPOCH_DEADLINE: u64 = 1_000_000;
 
 /// Converts a requested time-slice [`Duration`] into whole Host epoch ticks using
 /// `tick_interval`.
@@ -155,11 +151,6 @@ impl EpochTicker {
     }
 
     #[must_use]
-    pub(crate) fn ticker_inner(&self) -> Arc<EpochTickerInner> {
-        Arc::clone(&self.inner)
-    }
-
-    #[must_use]
     pub(crate) fn ticker_ticks(&self) -> u64 {
         self.inner.ticker_ticks.load(Ordering::Acquire)
     }
@@ -191,7 +182,7 @@ impl EpochTicker {
         }
     }
 
-    /// Advances Wasmtime's `Engine` epoch and the Host's mirrored counter by `ticks` ticks so
+    /// Advances the engine's epoch and the Host's mirrored counter by `ticks` ticks so
     /// spinning vCPUs in a shutting-down OS observe their slice deadline immediately.
     pub(crate) fn bump_epoch(&self, ticks: u64) {
         let capped = ticks.min(MAX_SLICE_TICKS);
@@ -271,11 +262,6 @@ fn epoch_ticker_loop(engine: Engine, inner: Arc<EpochTickerInner>) {
     }
 }
 
-impl EpochTickerInner {
-    pub(crate) fn epoch_counter(&self) -> &AtomicU64 {
-        &self.epoch
-    }
-}
 
 /// RAII guard keeping a [`Host`]'s epoch ticker active while an [`Os`] (or host-yield test) is
 /// running; parks the ticker automatically when the last guard drops.
@@ -417,14 +403,25 @@ impl HostYieldHook {
 pub(crate) struct ActiveSliceState {
     deadline_epoch: AtomicU64,
     signal_pending: AtomicBool,
+    /// The page native code reads at its safepoints, in a process that has such code.
+    safepoint: Option<Arc<ActiveSafepoint>>,
 }
 
 impl ActiveSliceState {
     #[must_use]
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(safepoint: Option<Arc<ActiveSafepoint>>) -> Self {
         Self {
             deadline_epoch: AtomicU64::new(u64::MAX),
             signal_pending: AtomicBool::new(false),
+            safepoint,
+        }
+    }
+
+    /// A thread of the process took the poll it was asked for and goes on
+    /// ([`ActiveSafepoint::poll_taken`]).
+    pub(crate) fn poll_taken(&self, os: &Os) {
+        if let Some(safepoint) = &self.safepoint {
+            safepoint.poll_taken(os.host.current_epoch());
         }
     }
 
@@ -443,9 +440,9 @@ impl ActiveSliceState {
     }
 }
 
-/// Publishes `signal_pending` before stepping `tid`'s fiber, arms `proc_vm.store`'s epoch deadline
-/// and release delta to `os.slice_ticks()`, updates `proc_vm.slice_state` for host yield hooks,
-/// and requests an engine-safepoint signal poll when an unmasked handled signal is deliverable
+/// Publishes `signal_pending` before stepping `tid`, gives its thread a deadline of
+/// `os.slice_ticks()` at which it yields at a safepoint, updates `proc_vm.slice_state` for host
+/// yield hooks, and asks the thread for a poll when an unmasked handled signal is deliverable
 /// while `STATE_RUNNING` (`M0-20`, `M1-08`, `M2-06`).
 pub(crate) fn prepare_step(
     os: &Os,
@@ -453,7 +450,7 @@ pub(crate) fn prepare_step(
     tid: i32,
 ) -> Result<Option<SafepointStepGuard>, KernelBug> {
     let mem = proc_vm.memory;
-    let want_poll = with_os_kernel_and_mem(os, &mut proc_vm.store, mem, |kernel, slice_mem| {
+    let want_poll = with_os_kernel_and_mem(os, &proc_vm.store, mem, |kernel, slice_mem| {
         kernel.begin_thread_cpu_slice(tid);
         publish_pending_mem(kernel, slice_mem, tid)
     })?;
@@ -461,16 +458,15 @@ pub(crate) fn prepare_step(
     let slice_ticks = os.slice_ticks();
     let deadline_epoch = os.host.current_epoch().saturating_add(slice_ticks);
     proc_vm.slice_state.begin(deadline_epoch, want_poll);
-    proc_vm.store.epoch_deadline_release_task_fiber(slice_ticks);
-    if want_poll {
-        proc_vm.store.set_epoch_deadline(slice_ticks);
-        proc_vm.store.request_signal_poll();
-    } else {
-        proc_vm.store.clear_signal_poll();
-        proc_vm.store.set_epoch_deadline(slice_ticks);
+    if let Some(thread) = proc_vm.engine_thread(tid) {
+        // A deadline is for once, so each step sets its own. A poll that was asked for and
+        // not taken stays asked: the function it runs finds nothing to deliver.
+        thread.yield_after(Some(slice_ticks));
+        if want_poll {
+            thread.handle().request_poll();
+        }
     }
-    let store_deadline = proc_vm.store.epoch_deadline();
-    Ok(proc_vm.enter_safepoint_step(os, store_deadline, want_poll))
+    Ok(proc_vm.enter_safepoint_step(os, deadline_epoch, want_poll))
 }
 
 #[cfg(test)]

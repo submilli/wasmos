@@ -5,8 +5,8 @@ use wasmos_aarch64::decode::SP as SP_REG;
 use wasmos_abi::syscalls::nr;
 
 use super::tests::{
-    engine, host, regs, run, slot_at, vm, End, Memory, Thread, GUEST_FPCR, HOST, HOST_FPCR, MEMORY,
-    STACK, VMCTX,
+    engine, entered, host, regs, run, slot_at, vm, End, Memory, Thread, GUEST_FPCR, HOST, HOST_FPCR, MEMORY,
+    STACK, THREAD, VMCTX,
 };
 use super::{helper, FRAME};
 use crate::native::buffer::{Callee, Helper};
@@ -93,7 +93,7 @@ fn fast_clock_gettime_preserves_all_guest_state_across_plans_and_clock_ids() {
             cpu.set_x(29, frame);
             cpu.set_x(SP_REG, stack);
             cpu.set_fpcr(GUEST_FPCR);
-            memory.write(slot_at(frame, slot::VMCTX), VMCTX);
+            entered(&vm, frame, &mut memory);
             memory.write(slot_at(frame, slot::MEM), MEMORY);
             memory.write(slot_at(frame, slot::HOST_FPCR), HOST_FPCR);
             cpu.set_x(plan.mem, MEMORY);
@@ -112,7 +112,7 @@ fn fast_clock_gettime_preserves_all_guest_state_across_plans_and_clock_ids() {
             let end = run(&blob, &mut cpu, &mut memory, |callee, cpu, _memory| {
                 calls += 1;
                 assert_eq!(callee, Callee::ClockGettime, "{name} clk={raw_x0:#x}");
-                assert_eq!((cpu.x(2), cpu.x(3), cpu.x(4), cpu.x(5)), (VMCTX, VMCTX, expected_clk, tp_ptr), "{name}");
+                assert_eq!((cpu.x(2), cpu.x(3), cpu.x(4), cpu.x(5)), (VMCTX, THREAD, expected_clk, tp_ptr), "{name}");
                 assert_eq!(cpu.fpcr(), GUEST_FPCR, "{name}");
                 clobber_caller_saved(cpu);
                 cpu.set_x(2, ret_val);
@@ -160,7 +160,7 @@ fn non_clock_and_cpu_clock_syscalls_fall_back_to_regular_syscall_helper() {
         cpu.set_x(29, frame);
         cpu.set_x(SP_REG, stack);
         cpu.set_fpcr(GUEST_FPCR);
-        memory.write(slot_at(frame, slot::VMCTX), VMCTX);
+        entered(&vm, frame, &mut memory);
         memory.write(slot_at(frame, slot::MEM), MEMORY);
         memory.write(slot_at(frame, slot::HOST_FPCR), HOST_FPCR);
         cpu.set_x(plan.mem, MEMORY);
@@ -172,7 +172,7 @@ fn non_clock_and_cpu_clock_syscalls_fall_back_to_regular_syscall_helper() {
         let mut called_slow = false;
         let end = run(&blob, &mut cpu, &mut memory, |callee, cpu, _memory| {
             assert_eq!(callee, Callee::Compiled(Helper::Syscall), "nr={sys_nr} clk={clk_id:#x}");
-            assert_eq!((cpu.x(2), cpu.x(3), cpu.x(4), cpu.fpcr()), (VMCTX, VMCTX, 0x40_1000, GUEST_FPCR));
+            assert_eq!((cpu.x(2), cpu.x(3), cpu.x(4), cpu.fpcr()), (VMCTX, THREAD, 0x40_1000, GUEST_FPCR));
             assert_eq!(cpu.x(SP_REG), stack - 16);
             called_slow = true;
             cpu.set_x(2, 0x40_1004);

@@ -250,11 +250,11 @@ fn an_instruction_may_name_more_frame_registers_than_there_are_stand_ins() {
 #[test]
 fn a_dynamically_linked_program_and_its_objects_are_built() {
     use wasmos_aarch64_aot::{native_object_code, translate_object_with, translate_with, Options};
-    let has_native = |envelope: &[u8]| envelope.windows(12).any(|bytes| bytes == b"__a64_native");
-    let native = Options { native: true };
+    let has_native = |names: &[String]| names.iter().any(|name| name.starts_with("__a64_native"));
+    let native = Options { native: true, ..Options::default() };
     for name in ["torture", "process", "dyn/dynamic", "alpine/busybox"] {
         let translation = translate_with(&fixture(name), native).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(has_native(&translation.envelope), "{name}");
+        assert!(has_native(&translation.names), "{name}");
     }
     let at = 0x7f00_0000_0000 >> 10;
     for name in ["dyn/dynamic", "alpine/busybox"] {
@@ -263,14 +263,14 @@ fn a_dynamically_linked_program_and_its_objects_are_built() {
     }
     for name in ["dyn/libgreet", "dyn/plugin", "alpine/ld-musl-aarch64"] {
         let translation = translate_object_with(&fixture(name), native, at).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(has_native(&translation.envelope), "{name}");
+        assert!(has_native(&translation.names), "{name}");
         let code = native_object_code(&fixture(name), at, HOST).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(code.stats.functions > 0 && code.stats.skipped * 100 < code.stats.blocks, "{name}: {:?}", code.stats);
         assert_eq!(verify(&code.blob, owned(&code), HOST), Ok(()), "{name}");
     }
     // Without an address, an object is compiled.
     let translation = translate_object_with(&fixture("dyn/libgreet"), Options::default(), at).unwrap_or_else(|e| panic!("{e}"));
-    assert!(!has_native(&translation.envelope));
+    assert!(!has_native(&translation.names));
 }
 
 /// Real benchmark programs (`tests/bench/aarch64/`) must build own code and pass the verifier
@@ -521,10 +521,11 @@ fn pair_load_into_base_and_frame_verifies() {
         let add = 0x9100_0400 | (r << 5) | r; // add xr, xr, #1 -> keeps x0..x26 hotter than x27
         words.extend([add; 5]);
     }
-    words.push(0x6943_6c1c); // ldpsw x28, x27, [x0, #24]  (low=Base, high=Frame)
-    words.push(0xa941_f01b); // ldp   x27, x28, [x0, #24]  (low=Frame, high=Base)
-    words.push(0xb400_0061); // cbz   x1, +12              (isolate conflicting pair in own block)
-    words.push(0x6943_6f7c); // ldpsw x28, x27, [x27, #24] (low=Base, high=rn -> skipped cleanly)
+    // Whole registers: one a narrower load is written to is never the base (`weigh.rs`).
+    words.push(0xa941_ec1c); // ldp x28, x27, [x0, #24]  (low=Base, high=Frame)
+    words.push(0xa941_f01b); // ldp x27, x28, [x0, #24]  (low=Frame, high=Base)
+    words.push(0xb400_0061); // cbz x1, +12              (isolate conflicting pair in own block)
+    words.push(0xa941_ef7c); // ldp x28, x27, [x27, #24] (low=Base, high=rn -> skipped cleanly)
     words.push(0xd65f_03c0); // ret
     words.push(0xd65f_03c0); // ret
     let built = native_code(&executable(&words), HOST).unwrap_or_else(|e| panic!("build: {e}"));

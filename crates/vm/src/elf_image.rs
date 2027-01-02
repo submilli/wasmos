@@ -11,7 +11,7 @@
 use sha2::Sha256;
 use wasmos_abi::image::ImageFormat;
 use wasmos_abi::TargetHeader;
-use wasmtime::{Engine, Module, Val};
+use wasmos_wasm_engine::{Engine, Module, Val};
 
 use crate::aarch64;
 use crate::aarch64_report::A64NativeInfo;
@@ -38,14 +38,14 @@ impl RegisterKind {
     pub(crate) fn val(self, bits: u128) -> Val {
         match self {
             Self::I64 => Val::I64(bits as i64),
-            Self::V128 => Val::V128(bits.into()),
+            Self::V128 => Val::V128(bits),
         }
     }
 
     pub(crate) fn bits(value: &Val) -> u128 {
         match value {
             Val::I64(value) => u128::from(value.cast_unsigned()),
-            Val::V128(value) => value.as_u128(),
+            Val::V128(value) => *value,
             _ => 0,
         }
     }
@@ -73,7 +73,6 @@ pub(crate) struct LinkAbi {
     /// The globals of the register file, by index. Global 0 is the kernel block pointer.
     pub(crate) registers: core::ops::Range<u32>,
     pub(crate) register_name: fn(u32) -> String,
-    pub(crate) register_kind: fn(u32) -> RegisterKind,
     pub(crate) sp: u32,
     pub(crate) pc: u32,
     /// The page a thread keeps register state in that is not in globals, or zero.
@@ -105,7 +104,6 @@ static AARCH64: LinkAbi = {
         svc: Some(link::SVC),
         registers: link::REGISTERS,
         register_name: link::register_name,
-        register_kind: |global| if link::is_vector(global) { RegisterKind::V128 } else { RegisterKind::I64 },
         sp: link::SP,
         pc: link::PC,
         vstate: link::VSTATE,
@@ -221,7 +219,7 @@ impl ElfArch {
         }
     }
 
-    /// Recomputes the native-code report for `elf` without compiling with Wasmtime.
+    /// Recomputes the native-code report for `elf` without compiling it.
     pub(crate) fn analyze_native(
         self,
         elf: &[u8],

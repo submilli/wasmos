@@ -1,12 +1,15 @@
 //! Safepoints: what is asked of a thread, and what it does when compiled code gets to one
 //! (`docs/wasm-engine.md` §3.7).
 //!
-//! Compiled code compares the engine's epoch with the deadline word of its thread context.
-//! The word holds the thread's deadline, or zero while something is asked of the thread,
-//! so that one comparison finds both. Whoever asks sets a flag and then zeroes the word;
-//! the thread, at a safepoint, puts the deadline back and then takes the flags. In either
-//! order of the two a request is seen: at worst a safepoint finds the word zero and no
-//! flag, and goes on.
+//! Compiled code compares the engine's clock with the word of its thread context that says
+//! when the thread looks next. The clock advances at every tick of the epoch and at every
+//! request, and the word holds the clock's next value, or zero while something is asked of
+//! the thread, so that one comparison finds a tick, a request of this thread, and nothing
+//! else. Compiled code may keep the word in a register: whatever it last read there, the
+//! clock has passed it once there is something to find. Whoever asks sets a flag, zeroes
+//! the word and advances the clock; the thread, at a safepoint, writes the word for the
+//! clock it read and then takes the flags. In any order of the two a request is seen: at
+//! worst a safepoint finds nothing to do, and goes on.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Weak;
@@ -72,17 +75,17 @@ impl Safepoint {
 impl ThreadState {
     /// Asks something of the thread, from any host thread.
     fn request(&self, what: u8) {
+        self.ask(what);
+        // Code that kept the word in a register compares the clock with what it kept.
+        self.store().engine().advance_clock();
+    }
+
+    /// Notes what is asked, for the thread's next safepoint that reads the word: all of
+    /// them once the clock advances, and until then the ones at the start of a function.
+    fn ask(&self, what: u8) {
         self.safepoint.requests.fetch_or(what, Ordering::AcqRel);
         self.set(ctx::DEADLINE, 0);
         self.safepoint.set_page(false);
-    }
-
-    /// Writes the deadline word for the thread's deadline, unless something is asked.
-    fn arm(&self) {
-        self.set(ctx::DEADLINE, self.safepoint.deadline.load(Ordering::Acquire));
-        if self.safepoint.requests.load(Ordering::Acquire) != 0 {
-            self.set(ctx::DEADLINE, 0);
-        }
     }
 
     /// See [`Thread::yield_after`](crate::Thread::yield_after).
@@ -90,7 +93,11 @@ impl ThreadState {
         let epoch = self.store().engine().epoch();
         let deadline = ticks.map_or(u64::MAX, |ticks| epoch.saturating_add(ticks));
         self.safepoint.deadline.store(deadline, Ordering::Release);
-        self.arm();
+        // A later deadline is found when the epoch, and with it the clock, gets there.
+        if deadline <= epoch {
+            self.set(ctx::DEADLINE, 0);
+            self.store().engine().advance_clock();
+        }
     }
 
     /// Whether the thread's last switch off its stack was a yield at a safepoint. Asked
@@ -99,46 +106,55 @@ impl ThreadState {
         self.safepoint.yielded.swap(false, Ordering::AcqRel)
     }
 
-    fn stop(&self, error: Error) -> i32 {
-        self.fail(Pending::Error(error));
-        answer::TRAP
+    /// The slow half of a safepoint, on the thread's stack: what compiled code calls when
+    /// the clock has reached the thread's word. Answers one of `layout::safepoint`.
+    pub(crate) fn at_safepoint(&self, can_poll: bool) -> i32 {
+        match self.look(can_poll) {
+            Ok(true) => answer::POLL,
+            Ok(false) => answer::CONTINUE,
+            Err(error) => {
+                self.fail(Pending::Error(error));
+                answer::TRAP
+            }
+        }
     }
 
-    /// The slow half of a safepoint, on the thread's stack: what compiled code calls when
-    /// the epoch has reached its deadline word. Answers one of `layout::safepoint`.
-    pub(crate) fn at_safepoint(&self, can_poll: bool) -> i32 {
+    /// What a thread does at a safepoint: it says that it looked, stops if that was asked,
+    /// yields if a yield is due or was asked, and returns whether a poll was asked that
+    /// whoever called can run (`can_poll`); one that it cannot stays asked.
+    pub(crate) fn look(&self, can_poll: bool) -> Result<bool, Error> {
         // The word and the page first, so that what is asked from here on is seen at the
-        // next safepoint; then what was asked before.
+        // next safepoint; then what was asked before. The word is for the clock as it is
+        // read here: a tick or a request after this moves the clock past it.
         self.safepoint.set_page(true);
-        let deadline = self.safepoint.deadline.load(Ordering::Acquire);
-        self.set(ctx::DEADLINE, deadline);
+        let engine = self.store().engine();
+        self.set(ctx::DEADLINE, engine.clock().saturating_add(1));
         let requests = self.safepoint.requests.swap(0, Ordering::AcqRel);
         if self.cancelled() {
-            return self.stop(Error::Cancelled);
+            return Err(Error::Cancelled);
         }
         if requests & TRAP != 0 {
-            return self.stop(Error::Trap(Trap::new(TrapCode::Interrupted)));
+            return Err(Error::Trap(Trap::new(TrapCode::Interrupted)));
         }
-        let due = self.store().engine().epoch() >= deadline;
+        let due = engine.epoch() >= self.safepoint.deadline.load(Ordering::Acquire);
         if due {
             // A deadline is for once: the embedder sets the next before it resumes.
             self.safepoint.deadline.store(u64::MAX, Ordering::Release);
-            self.arm();
         }
         if due || requests & YIELD != 0 {
             self.safepoint.yielded.store(true, Ordering::Release);
-            if let Err(error) = self.switch_away() {
-                return self.stop(error);
-            }
+            self.switch_away()?;
         }
         if requests & POLL != 0 {
             if can_poll {
-                return answer::POLL;
+                return Ok(true);
             }
-            // Nothing here can run it: it waits for a safepoint that can.
-            self.request(POLL);
+            // Nothing here can run it: it waits for a safepoint that can. The clock
+            // stays: every other thread would look for nothing, and the code that can
+            // run it reads the word, or kept one from before the poll was asked for.
+            self.ask(POLL);
         }
-        answer::CONTINUE
+        Ok(false)
     }
 }
 

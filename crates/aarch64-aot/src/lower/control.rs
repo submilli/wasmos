@@ -2,7 +2,9 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value};
-use wasmtime_environ::WasmResult;
+use wasmos_wasm_compile::CompileError;
+
+use crate::Build;
 
 use super::{indirect, Lower};
 use crate::decode::{Inst, Op, RegSet, LR};
@@ -12,7 +14,7 @@ use crate::program::Term;
 impl Lower<'_, '_, '_, '_> {
     /// Continues at the constant address `target`: a jump inside the function, a tail call
     /// outside it.
-    pub(super) fn goto(&mut self, target: u64, dirty: RegSet) -> WasmResult<()> {
+    pub(super) fn goto(&mut self, target: u64, dirty: RegSet) -> Build<()> {
         match self.ir_blocks.get(&target) {
             Some(&(_, block)) => {
                 self.cx.builder.ins().jump(block, &[]);
@@ -33,7 +35,7 @@ impl Lower<'_, '_, '_, '_> {
         }
     }
 
-    fn leave_to(&mut self, target: u64, dirty: RegSet) -> WasmResult<()> {
+    fn leave_to(&mut self, target: u64, dirty: RegSet) -> Build<()> {
         self.flush(dirty)?;
         if self.hart.is_some() {
             // A region goes on wherever the table of regions says (`region`).
@@ -64,7 +66,7 @@ impl Lower<'_, '_, '_, '_> {
         }
     }
 
-    pub(super) fn terminator(&mut self, pc: u64, inst: &Inst, term: Term, dirty: RegSet, flow: &Flow) -> WasmResult<()> {
+    pub(super) fn terminator(&mut self, pc: u64, inst: &Inst, term: Term, dirty: RegSet, flow: &Flow) -> Build<()> {
         if self.hart.is_some() {
             match term {
                 Term::Ret | Term::IndirectJump | Term::Call { target: None, .. } => {
@@ -112,12 +114,13 @@ impl Lower<'_, '_, '_, '_> {
                 let ret_value = self.addr(ret);
                 self.set_x(LR, ret_value);
                 self.flush(dirty)?;
-                let results = match target {
-                    Some(target) => self.cx.call(self.direct_callee(target), &[callee_pc])?,
-                    None => indirect::call_at(self.cx, self.layout, self.bias, callee_pc)?,
+                let resumed_at = match target {
+                    Some(target) => self.cx.call(self.direct_callee(target), &[callee_pc])?.first().copied(),
+                    None => Some(indirect::call_at(self.cx, self.layout, self.bias, callee_pc)?),
                 };
-                // `None`: the call was lowered to a trap, which ended the block.
-                let Some(&resumed_at) = results.as_ref().and_then(|results| results.first()) else { return Ok(()) };
+                let Some(resumed_at) = resumed_at else {
+                    return Err(CompileError::Body("a guest function without its result".to_string()));
+                };
                 self.drop_reservation()?;
                 let Some(&(ret_index, ret_block)) = self.ir_blocks.get(&ret) else {
                     self.exit(resumed_at);

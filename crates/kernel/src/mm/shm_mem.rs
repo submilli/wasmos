@@ -1,4 +1,4 @@
-//! Pure-Rust in-memory [`SharedObjectBacking`] and [`SharedMemProvider`] for Wasmtime-free
+//! Pure-Rust in-memory [`SharedObjectBacking`] and [`SharedMemProvider`] for engine-free
 //! `wasmos-kernel` unit tests (`docs/arch-plan.md` M6-03, M6-05).
 
 #![forbid(unsafe_code)]
@@ -11,7 +11,7 @@ use wasmos_abi::Errno;
 use super::{SharedMemProvider, SharedObjectBacking};
 use crate::mm::is_page_aligned;
 
-/// Pure-Rust in-memory [`SharedObjectBacking`] for Wasmtime-free `wasmos-kernel` unit tests.
+/// Pure-Rust in-memory [`SharedObjectBacking`] for engine-free `wasmos-kernel` unit tests.
 #[derive(Debug)]
 pub struct InMemorySharedBacking {
     data: Mutex<Vec<u8>>,

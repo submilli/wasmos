@@ -14,102 +14,88 @@ use wasmos_aarch64::Cpu;
 use wasmos_aarch64::decode::SP;
 use wasmos_aarch64_aot::link;
 use wasmos_kernel::signal::SIGILL;
-use wasmtime::{Caller, Extern, Func, Global, ModuleExport};
+use wasmos_wasm_engine::{Extern, Global, ThreadCell};
 
 use super::fault;
 use crate::dyn_code::elf_of;
-use crate::elf_dyn::{ElfDynamic, Frames};
+use crate::elf_dyn::cells_of;
 use crate::elf_image::RegisterKind;
 use crate::fault::HostTrap;
-use crate::state::StoreData;
+use crate::proc_store::{Caller, Cx};
 
-/// The calling thread's AArch64 register-file globals.
-pub(super) enum RegisterFile {
-    /// The process's one register file: global `i` of the executable is register `i`.
-    Shared(Arc<[Global]>),
-    /// The calling instance's: global `link::REGISTERS.start + i` is register `i`.
-    Own(Vec<Global>),
+/// The register file of the calling thread: global `i` of the executable for each `i` the
+/// file has. The globals are the process's; their values are the thread's.
+pub(super) struct RegisterFile {
+    globals: Arc<[Global]>,
+    /// The cell of each global that is thread-scoped, which is read and written directly.
+    cells: Arc<[Option<ThreadCell>]>,
+}
+
+fn low(bits: u128) -> u64 {
+    u64::try_from(bits & u128::from(u64::MAX)).unwrap_or(0)
 }
 
 fn missing(what: &str) -> HostTrap {
     fault(SIGILL, None, format!("translated AArch64 code: missing {what}"))
 }
 
-/// The global the calling instance exports as `export`.
-fn exported_global(caller: &mut Caller<'_, StoreData>, export: &ModuleExport) -> Result<Global, HostTrap> {
-    match caller.get_module_export(export) {
-        Some(Extern::Global(global)) => Ok(global),
-        _ => Err(missing("a register export")),
-    }
-}
-
-/// The `__a64_signal` that delivers a signal with the registers of the calling thread.
-pub(super) fn signal_of(caller: &mut Caller<'_, StoreData>, elf: &ElfDynamic) -> Result<Func, HostTrap> {
-    match &elf.frames {
-        Frames::Shared { signal, .. } => Ok(*signal),
-        Frames::Own { signal, .. } => match caller.get_module_export(signal) {
-            Some(Extern::Func(signal)) => Ok(signal),
-            _ => Err(missing("`a64.signal`")),
-        },
-    }
-}
-
-/// The address the executable of the calling thread makes an `svc` of generated code at
-/// (`link::SVC`).
-pub(super) fn svc_of(caller: &mut Caller<'_, StoreData>, elf: &ElfDynamic) -> Result<u64, HostTrap> {
-    match &elf.frames {
-        Frames::Shared { svc, .. } => Ok(*svc),
-        Frames::Own { svc, .. } => match caller.get_module_export(svc) {
-            Some(Extern::Global(global)) => {
-                global.get(&mut *caller).i64().map(i64::cast_unsigned).ok_or_else(|| missing("`a64.svc` of its type"))
-            }
-            _ => Err(missing("`a64.svc`")),
-        },
-    }
-}
-
 impl RegisterFile {
-    /// The register file of the thread that is `caller`.
-    pub(super) fn of(caller: &mut Caller<'_, StoreData>) -> Result<Self, HostTrap> {
-        match elf_of(&*caller).map(|elf| elf.frames.clone()) {
-            Some(Frames::Shared { registers, .. }) => Ok(Self::Shared(registers)),
-            Some(Frames::Own { registers, .. }) => {
-                registers.iter().map(|export| exported_global(caller, export)).collect::<Result<_, _>>().map(Self::Own)
+    pub(super) fn of(caller: &Caller<'_, '_>) -> Result<Self, HostTrap> {
+        let kept = elf_of(caller, |elf| (Arc::clone(&elf.frames.registers), Arc::clone(&elf.frames.cells)));
+        if let Some((globals, cells)) = kept {
+            return Ok(Self { globals, cells });
+        }
+        // An executable that runs no generated code: its registers by name. Nothing reads
+        // global 0, the kernel block, through the file, so any global stands for it.
+        let mut regs = Vec::with_capacity(link::REGISTERS.end as usize);
+        for global in link::REGISTERS {
+            let name = format!("{}.{}", link::MODULE, link::register_name(global));
+            let Some(Extern::Global(reg)) = caller.get_export(&name) else {
+                return Err(missing(&format!("register export `{name}`")));
+            };
+            if regs.is_empty() {
+                regs.resize(link::REGISTERS.start as usize, reg);
             }
-            // An executable that runs no generated code: its registers by name.
-            None => {
-                let mut regs = Vec::with_capacity(link::REGISTERS.len());
-                for global in link::REGISTERS {
-                    let name = format!("{}.{}", link::MODULE, link::register_name(global));
-                    let Some(Extern::Global(reg)) = caller.get_export(&name) else {
-                        return Err(missing(&format!("register export `{name}`")));
-                    };
-                    regs.push(reg);
-                }
-                Ok(Self::Own(regs))
+            regs.push(reg);
+        }
+        Ok(Self { cells: cells_of(caller.engine_store(), &regs), globals: regs.into() })
+    }
+
+    fn get(&self, global: u32) -> Result<Global, HostTrap> {
+        let found = usize::try_from(global).ok().and_then(|i| self.globals.get(i)).copied();
+        found.ok_or_else(|| missing(&format!("register global {global}")))
+    }
+
+    fn cell(&self, global: u32) -> Option<ThreadCell> {
+        usize::try_from(global).ok().and_then(|i| self.cells.get(i)).copied().flatten()
+    }
+
+    fn value(&self, caller: &Caller<'_, '_>, global: u32) -> Result<u128, HostTrap> {
+        if let Some([lo, hi]) = self.cell(global).and_then(|cell| caller.cell(cell).ok()) {
+            return Ok(u128::from(lo) | u128::from(hi).wrapping_shl(64));
+        }
+        let value = caller.global(self.get(global)?);
+        Ok(RegisterKind::bits(&value.map_err(|_| missing(&format!("register global {global}")))?))
+    }
+
+    fn set_value(&self, caller: &mut Caller<'_, '_>, global: u32, kind: RegisterKind, bits: u128) -> Result<(), HostTrap> {
+        if let Some(cell) = self.cell(global) {
+            let high = match kind {
+                RegisterKind::I64 => 0,
+                RegisterKind::V128 => low(bits.wrapping_shr(64)),
+            };
+            if caller.set_cell(cell, [low(bits), high]).is_ok() {
+                return Ok(());
             }
         }
-    }
-
-    fn get(&self, global: u32) -> Result<&Global, HostTrap> {
-        let found = match self {
-            Self::Shared(regs) => usize::try_from(global).ok().and_then(|i| regs.get(i)),
-            Self::Own(regs) => global
-                .checked_sub(link::REGISTERS.start)
-                .and_then(|i| usize::try_from(i).ok())
-                .and_then(|i| regs.get(i)),
-        };
-        found.ok_or_else(|| missing(&format!("register global {global}")))
+        let reg = self.get(global)?;
+        caller.set_global(reg, kind.val(bits)).map_err(|_| missing(&format!("register global {global} of its type")))
     }
 
     /// The registers, in `cpu`. Its `pc`, its count of instructions and its code base are left
     /// as they are.
-    pub(super) fn load(&self, caller: &mut Caller<'_, StoreData>, cpu: &mut Cpu) -> Result<(), HostTrap> {
-        let mut read = |global: u32| -> Result<u128, HostTrap> {
-            let reg = self.get(global)?;
-            Ok(RegisterKind::bits(&reg.get(&mut *caller)))
-        };
-        let low = |bits: u128| u64::try_from(bits & u128::from(u64::MAX)).unwrap_or(0);
+    pub(super) fn load(&self, caller: &Caller<'_, '_>, cpu: &mut Cpu) -> Result<(), HostTrap> {
+        let read = |global: u32| self.value(caller, global);
         for reg in (0..31_u8).chain([SP]) {
             cpu.set_x(reg, low(read(link::x(reg))?));
         }
@@ -125,11 +111,8 @@ impl RegisterFile {
 
     /// The registers of `cpu`, for translated code to go on with. The exclusive monitor is
     /// cleared, as it is by any return from an exception.
-    pub(super) fn store(&self, caller: &mut Caller<'_, StoreData>, cpu: &Cpu) -> Result<(), HostTrap> {
-        let mut write = |global: u32, kind: RegisterKind, bits: u128| -> Result<(), HostTrap> {
-            let reg = self.get(global)?;
-            reg.set(&mut *caller, kind.val(bits)).map_err(|_| missing(&format!("register global {global} of its type")))
-        };
+    pub(super) fn store(&self, caller: &mut Caller<'_, '_>, cpu: &Cpu) -> Result<(), HostTrap> {
+        let mut write = |global: u32, kind: RegisterKind, bits: u128| self.set_value(caller, global, kind, bits);
         for reg in (0..31_u8).chain([SP]) {
             write(link::x(reg), RegisterKind::I64, u128::from(cpu.x(reg)))?;
         }
@@ -145,8 +128,7 @@ impl RegisterFile {
     }
 
     /// Sets `a64.pc`.
-    pub(super) fn set_pc(&self, caller: &mut Caller<'_, StoreData>, pc: u64) -> Result<(), HostTrap> {
-        let reg = self.get(link::PC)?;
-        reg.set(&mut *caller, RegisterKind::I64.val(u128::from(pc))).map_err(|_| missing("`a64.pc` of its type"))
+    pub(super) fn set_pc(&self, caller: &mut Caller<'_, '_>, pc: u64) -> Result<(), HostTrap> {
+        self.set_value(caller, link::PC, RegisterKind::I64, u128::from(pc))
     }
 }

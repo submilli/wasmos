@@ -7,7 +7,7 @@
 
 use std::io;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 mod unix;
@@ -87,6 +87,25 @@ impl Mapping {
         let base = imp::reserve(len)?;
         let (accessible, readable) = (AtomicUsize::new(floor), AtomicUsize::new(floor));
         Ok(Self { base, len, floor, accessible, readable })
+    }
+
+    /// A mapping of `len` bytes that can all be read and written, and read as zero, but
+    /// the first `floor`, which never can be: a stack above its guard, or with no floor
+    /// something that is used whole. Both are multiples of the page size. One call to the
+    /// system where [`Mapping::reserve_above`] and [`Mapping::grow_accessible`] are two,
+    /// and the second of those costs more the more threads the process has.
+    pub(crate) fn accessible_above(len: usize, floor: usize) -> io::Result<Self> {
+        let page = page_size();
+        if len == 0 || !len.is_multiple_of(page) || !floor.is_multiple_of(page) || floor > len {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a whole number of pages"));
+        }
+        let base = imp::map_accessible(len)?;
+        // The mapping exists from here on, so a failure below releases it.
+        let mapping = Self { base, len, floor, accessible: AtomicUsize::new(len), readable: AtomicUsize::new(len) };
+        if floor > 0 {
+            imp::protect_page(base, floor, false)?;
+        }
+        Ok(mapping)
     }
 
     /// Maps `len` bytes of `file` from `offset`, privately: what is written to the mapping
@@ -255,10 +274,65 @@ impl Mapping {
         atom.store(value, Ordering::Release);
         Some(())
     }
+
+    /// Atomically writes an aligned 64-bit word for each of `items` from `offset` on, the
+    /// one of an item being `word(item)`, and stops at the first that is `None`. Refused,
+    /// with nothing written, unless the whole range is accessible: a table is filled with
+    /// one check.
+    pub(crate) fn store_words<T: Copy>(
+        &self,
+        offset: usize,
+        items: &[T],
+        word: impl Fn(T) -> Option<u64>,
+    ) -> Option<()> {
+        if !offset.is_multiple_of(8) {
+            return None;
+        }
+        let first = self.range(offset, items.len().checked_mul(8)?)?.cast::<u64>();
+        for (at, item) in items.iter().enumerate() {
+            let value = word(*item)?;
+            // SAFETY: `at < items.len()`, and `range` found that many words from `first`
+            // inside this mapping.
+            let place = unsafe { first.add(at) };
+            // SAFETY: `base` is page-aligned and `offset` is a multiple of 8, so `place` is
+            // 8-byte aligned, and it points to accessible writable memory of this mapping,
+            // which stays so while `self` is borrowed, for the duration of the atomic store.
+            let atom = unsafe { AtomicU64::from_ptr(place.as_ptr()) };
+            atom.store(value, Ordering::Relaxed);
+        }
+        // One release for them all: what is stored after this is after every word.
+        fence(Ordering::Release);
+        Some(())
+    }
 }
 
 impl Drop for Mapping {
     fn drop(&mut self) {
         imp::release(self.base, self.len);
+    }
+}
+
+/// A part of a file, mapped to be read: what a loaded module leaves in its file. Unlike a
+/// [`Mapping`] it lends its bytes, which nothing in the process can change while it lives:
+/// the mapping is private, and this type has nothing that writes to it. The file is the
+/// embedder's to keep whole, as it is for the code that is mapped from it
+/// ([`Module::load`](crate::Module::load)).
+pub(crate) struct FileBytes {
+    mapping: Mapping,
+    len: usize,
+}
+
+impl FileBytes {
+    /// Maps `len` bytes of `file` from `offset`, which is a multiple of the page size.
+    /// `None` on a host where the engine does not map files.
+    pub(crate) fn map(file: &std::fs::File, offset: u64, len: usize) -> io::Result<Option<Self>> {
+        Ok(Mapping::map_file(file, offset, len)?.map(|mapping| Self { mapping, len }))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: the mapping is `len` bytes or more, all readable, and stays mapped while
+        // `self` lives, which the slice does not outlive. Nothing writes to it: the
+        // mapping never leaves this value, which only reads.
+        unsafe { std::slice::from_raw_parts(self.mapping.base.as_ptr(), self.len) }
     }
 }

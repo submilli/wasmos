@@ -37,34 +37,35 @@ use wasmos_abi::RESTART_SYSCALL;
 use wasmos_kernel::dyncall_counts::DyncallCounts;
 use wasmos_kernel::signal::{SIGILL, SIGSEGV, SIGTRAP};
 use wasmos_kernel::syscall::dispatch::lookup_nr_handler;
-use wasmtime::{Caller, Func, FuncType, Ref, Store, Val, ValType};
+use wasmos_wasm_engine::{Func, FuncType, Val, ValType};
 
 use super::super::signals::signal_pending;
 use super::super::{EXIT_COST, SLICE_BUDGET, Task, fork};
 use super::bridge::{X0, X8};
-use super::regfile::{RegisterFile, signal_of, svc_of};
+use super::regfile::RegisterFile;
 use super::{fault, stop, tier, trap};
-use crate::dyn_code::{a64_tier_of_mut, elf_of};
+use crate::dyn_code::{elf_of, with_a64_tier};
 use crate::elf_dyn::ElfDynamic;
 use crate::elf_image::DIRECTORY_SHIFT;
 use crate::epoch::HostYieldOutcome;
-use crate::fault::HostTrap;
+use crate::fault::{ExecResult, HostTrap, VmResult, classify_resource_error};
 use crate::linker::{host_yield_if_expired, lock_caller_kernel, run_syscall};
 use crate::os::Os;
-use crate::process_vm::MAX_HOST_TO_WASM_ENTRY_DEPTH;
-use crate::state::{StoreData, caller_task};
+use crate::host::MAX_HOST_TO_WASM_ENTRY_DEPTH;
+use crate::proc_store::{Caller, Store, caller_task, host_func_raw, raw_words};
 
 /// The function the directory of a process holds for generated code.
-pub(crate) fn bind(store: &mut Store<StoreData>) -> Func {
-    let ty = FuncType::new(store.engine(), [ValType::I64], [ValType::I64]);
-    Func::new(store, ty, |mut caller, args, results| {
-        let pc = args.first().and_then(Val::i64).map_or(0, i64::cast_unsigned);
-        let next = enter(&mut caller, pc)?;
-        if let Some(slot) = results.first_mut() {
-            *slot = Val::I64(next.cast_signed());
+pub(crate) fn bind(store: &Store) -> VmResult<Func> {
+    let ty = FuncType::new([ValType::I64], [ValType::I64]);
+    host_func_raw(store, ty, |caller, slots| {
+        let [pc] = raw_words(slots);
+        let next = enter(caller, pc)?;
+        if let Some(slot) = slots.first_mut() {
+            slot.set_u64(next);
         }
         Ok(())
     })
+    .map_err(classify_resource_error)
 }
 
 fn lost(what: &str) -> HostTrap {
@@ -82,10 +83,9 @@ struct Thread {
 /// Has the executable deliver a signal that waits for the thread, with the hart as the
 /// interrupted state: afterwards the hart is at the handler with the registers a handler
 /// starts with, or unchanged if no signal was waiting.
-fn deliver(caller: &mut Caller<'_, StoreData>, thread: &Thread, cpu: &mut Cpu) -> wasmtime::Result<()> {
+fn deliver(caller: &mut Caller<'_, '_>, thread: &Thread, cpu: &mut Cpu) -> ExecResult<()> {
     thread.registers.store(caller, cpu)?;
-    let mut next = [Val::I64(0)];
-    thread.signal.call_on_fiber(&mut *caller, &[Val::I64(cpu.pc().cast_signed())], &mut next)?;
+    let next = caller.call(thread.signal, &[Val::I64(cpu.pc().cast_signed())])?;
     thread.registers.load(caller, cpu)?;
     cpu.set_pc(next.first().and_then(Val::i64).map_or(0, i64::cast_unsigned));
     Ok(())
@@ -94,13 +94,13 @@ fn deliver(caller: &mut Caller<'_, StoreData>, thread: &Thread, cpu: &mut Cpu) -
 /// Raises `sig` at `addr` for the instruction the hart stopped at. With a handler the hart
 /// is at it afterwards; without one the fault ends the process, which is the error.
 fn raise(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     os: &Os,
     task: Task,
     thread: &Thread,
     cpu: &mut Cpu,
     event: Event,
-) -> wasmtime::Result<()> {
+) -> ExecResult<()> {
     let (sig, addr) = match event {
         Event::Fault(why) => trap::signal_of(why, cpu.pc()),
         _ => (SIGTRAP, cpu.pc()),
@@ -124,12 +124,12 @@ fn raise(
 /// own frames, and the executable makes them: the hart is stored for it and the address to go
 /// on at is returned.
 fn svc(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     os: &Os,
     task: Task,
     thread: &Thread,
     cpu: &mut Cpu,
-) -> wasmtime::Result<Option<u64>> {
+) -> ExecResult<Option<u64>> {
     let number = u32::try_from(cpu.x(X8)).unwrap_or(u32::MAX);
     if matches!(number, nr::CLONE | nr::CLONE3 | nr::RT_SIGRETURN) {
         thread.registers.store(caller, cpu)?;
@@ -159,24 +159,24 @@ fn svc(
 /// with a directory, its slot holds a function, which is that module's entry. A statically
 /// linked executable is the only module of its process, and its tables reach as far as its
 /// code.
-fn translated(caller: &mut Caller<'_, StoreData>, elf: &ElfDynamic, addr: u64) -> bool {
-    let module = elf_of(&*caller).is_some_and(|now| now.code().in_module(addr));
+fn translated(caller: &Caller<'_, '_>, elf: &ElfDynamic, addr: u64) -> bool {
+    let module = elf_of(caller, |now| now.code().in_module(addr)).unwrap_or(false);
     module
         && elf.directory.is_none_or(|directory| {
-            matches!(directory.get(&mut *caller, addr >> DIRECTORY_SHIFT), Some(Ref::Func(Some(_))))
+            matches!(directory.get(caller.store(), addr >> DIRECTORY_SHIFT), Ok(Val::FuncRef(Some(_))))
         })
 }
 
 /// Runs the generated code at `pc` until it goes to translated code, and returns where.
 fn run(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     os: &Os,
     task: Task,
     elf: &ElfDynamic,
     pc: u64,
     counts: &mut DyncallCounts,
-) -> wasmtime::Result<u64> {
-    let thread = Thread { registers: RegisterFile::of(caller)?, signal: signal_of(caller, elf)?, svc: svc_of(caller, elf)? };
+) -> ExecResult<u64> {
+    let thread = Thread { registers: RegisterFile::of(caller)?, signal: elf.frames.signal, svc: elf.frames.svc };
     let thread = &thread;
     // Every address is the code's own: where it may run is decided by where it is fetched.
     let mut cpu = Cpu::new(0);
@@ -197,6 +197,7 @@ fn run(
         budget = budget.saturating_sub(executed);
         match stopped {
             tier::Stop::Poll => {
+                caller.safepoint()?;
                 host_yield_if_expired(caller)?;
                 deliver(caller, thread, &mut cpu)?;
                 budget = SLICE_BUDGET;
@@ -232,9 +233,9 @@ fn run(
 /// One entry from translated code: counted as an interpreter frame of the thread that a module
 /// without `DYNCALL_MAY_FORK` called, so the kernel knows the thread cannot fork from in here,
 /// and with what the code did added to the counts of the process (`/proc/<pid>/dyncall`).
-fn enter(caller: &mut Caller<'_, StoreData>, pc: u64) -> wasmtime::Result<u64> {
+fn enter(caller: &mut Caller<'_, '_>, pc: u64) -> ExecResult<u64> {
     let (os, pid, tid) = caller_task(caller);
-    let Some(elf) = elf_of(&*caller).cloned() else {
+    let Some(elf) = elf_of(caller, ElfDynamic::clone) else {
         // An executable that runs no generated code asked for an address it has no code for:
         // a jump to no code.
         return Err(fault(SIGSEGV, Some(pc), format!("no code at {pc:#x}")).into());
@@ -245,12 +246,12 @@ fn enter(caller: &mut Caller<'_, StoreData>, pc: u64) -> wasmtime::Result<u64> {
         (depth, kernel.threads.get(&tid).map_or(0, |thread| thread.kb_addr))
     };
     let mut counts = DyncallCounts { entries: 1, ..DyncallCounts::default() };
-    let outcome = if usize::try_from(depth).is_ok_and(|d| d <= MAX_HOST_TO_WASM_ENTRY_DEPTH) {
+    let outcome = if depth <= MAX_HOST_TO_WASM_ENTRY_DEPTH {
         run(caller, &os, Task { pid, tid, kb }, &elf, pc, &mut counts)
     } else {
         Err(fault(SIGSEGV, None, format!("{depth} nested entries into generated code")).into())
     };
-    let tier = a64_tier_of_mut(caller).take_counts();
+    let tier = with_a64_tier(caller, |tier| tier.take_counts());
     counts.regions = tier.compiled.saturating_add(tier.shared);
     counts.translate_us = tier.compile_micros;
     let _ = lock_caller_kernel(&os)?.leave_dyncall_frame(pid, tid, false, &counts);

@@ -3,8 +3,8 @@
 //! (`docs/arch.md` §11.1, Appendix A `[S1]`; `docs/arch-plan.md` M6-01).
 //!
 //! Hardware-faulting trap cases live in `shared_aliasing_traps.rs` so this suite runs cleanly
-//! under LLVM ThreadSanitizer (Wasmtime's `SIGSEGV` handler `siglongjmp`s without returning
-//! through `sigreturn`, which leaves TSan's per-thread signal counter non-zero).
+//! under LLVM ThreadSanitizer, which a fault handler that does not return the way it came
+//! confuses.
 
 #![allow(
     clippy::panic,
@@ -14,13 +14,18 @@
 )]
 
 #[cfg(unix)]
+mod engine_rig;
+
+#[cfg(unix)]
 mod unix_tests {
     use std::sync::{Arc, Barrier};
 
-    use wasmos_hostmem::{Access, HostMemoryCreator, PageState, SharedObject};
-    use wasmtime::{
-        Config, Engine, Extern, Instance, Memory, MemoryCreator, MemoryType, Module, Store,
+    use wasmos_hostmem::{
+        Access, HostMemoryProvider, PageState, Reservation, ReservationRegistry, SharedObject,
     };
+    use wasmos_wasm_engine::{Engine, Extern, Instance, Module};
+
+    use crate::engine_rig::{self, Proc};
 
     const PAGE: usize = 65_536;
     const PAGES: u64 = 16;
@@ -152,37 +157,28 @@ mod unix_tests {
         wasm
     }
 
-    fn engine(creator: &Arc<HostMemoryCreator>) -> Engine {
-        let mut cfg = Config::new();
-        cfg.wasm_memory64(true);
-        cfg.wasm_bulk_memory(true);
-        cfg.wasm_threads(true);
-        cfg.memory_reservation((32 * PAGE) as u64);
-        cfg.memory_guard_size((4 * PAGE) as u64);
-        cfg.memory_may_move(false);
-        cfg.with_host_memory(Arc::clone(creator) as Arc<dyn MemoryCreator>);
-        Engine::new(&cfg).unwrap_or_else(|e| panic!("engine: {e:?}"))
+    fn engine() -> Engine {
+        engine_rig::engine((32 * PAGE) as u64, (4 * PAGE) as u64, false)
     }
 
-    fn spawn_proc(engine: &Engine, module: &Module) -> (Store<()>, Memory, Instance) {
-        let mut store = Store::new(engine, ());
-        let mem = Memory::new(&mut store, MemoryType::new64(PAGES, None))
-            .unwrap_or_else(|e| panic!("Memory::new: {e:?}"));
-        let inst = Instance::new(&mut store, module, &[Extern::Memory(mem)])
-            .unwrap_or_else(|e| panic!("Instance::new: {e:?}"));
-        (store, mem, inst)
+    /// A store whose one memory is a reservation the kernel commits nothing of, recorded in
+    /// `registry`: the memory of a process. Returns the reservation and the instance.
+    fn spawn_proc(engine: &Engine, module: &Module, registry: &Arc<ReservationRegistry>) -> (Proc, Arc<Reservation>, Instance) {
+        let mut proc = Proc::on(engine, HostMemoryProvider::kernel_managed_in(Arc::clone(registry)));
+        let mem = proc.memory64(PAGES);
+        let reservation = proc.reservation();
+        let inst = proc.instantiate(module, &[Extern::Memory(mem)]);
+        (proc, reservation, inst)
     }
 
     #[test]
     fn wasm_loads_stores_and_bulk_ops_alias_across_two_process_memories() {
-        let creator = Arc::new(HostMemoryCreator::kernel_managed());
-        let eng = engine(&creator);
-        let module = Module::new(&eng, build_wasm_module()).unwrap_or_else(|e| panic!("mod: {e:?}"));
+        let registry = Arc::new(ReservationRegistry::new());
+        let eng = engine();
+        let module = engine_rig::module(&eng, &build_wasm_module());
 
-        let (mut store_a, mem_a, inst_a) = spawn_proc(&eng, &module);
-        let (mut store_b, mem_b, inst_b) = spawn_proc(&eng, &module);
-        let res_a = creator.registry().lookup(mem_a.data_ptr(&store_a)).unwrap();
-        let res_b = creator.registry().lookup(mem_b.data_ptr(&store_b)).unwrap();
+        let (mut a, res_a, inst_a) = spawn_proc(&eng, &module, &registry);
+        let (mut b, res_b, inst_b) = spawn_proc(&eng, &module, &registry);
 
         res_a.commit(PAGE, PAGE, Access::ReadWrite).unwrap();
         res_b.commit(PAGE, PAGE, Access::ReadWrite).unwrap();
@@ -191,40 +187,33 @@ mod unix_tests {
         res_a.map_shared(2 * PAGE, 2 * PAGE, &shm, 0, Access::ReadWrite).unwrap();
         res_b.map_shared(6 * PAGE, 2 * PAGE, &shm, 0, Access::Read).unwrap();
 
-        let load_a = inst_a.get_typed_func::<i64, i64>(&mut store_a, "load64").unwrap();
-        let store_a_fn = inst_a.get_typed_func::<(i64, i64), ()>(&mut store_a, "store64").unwrap();
-        let fill_a = inst_a.get_typed_func::<(i64, i64, i64), ()>(&mut store_a, "fill").unwrap();
-
-        let load_b = inst_b.get_typed_func::<i64, i64>(&mut store_b, "load64").unwrap();
-        let copy_b = inst_b.get_typed_func::<(i64, i64, i64), ()>(&mut store_b, "copy").unwrap();
-
         let magic = 0x0102_0304_0506_0708_u64.cast_signed();
-        store_a_fn.call(&mut store_a, ((2 * PAGE + 64) as i64, magic)).unwrap();
-        assert_eq!(load_b.call(&mut store_b, (6 * PAGE + 64) as i64).unwrap(), magic);
+        a.ok_i64(inst_a, "store64", &[(2 * PAGE + 64) as i64, magic]);
+        assert_eq!(b.ok_i64(inst_b, "load64", &[(6 * PAGE + 64) as i64]), magic);
 
-        fill_a.call(&mut store_a, ((3 * PAGE) as i64, 0x5A, 512)).unwrap();
+        a.ok_i64(inst_a, "fill", &[(3 * PAGE) as i64, 0x5A, 512]);
         assert_eq!(
-            load_b.call(&mut store_b, (7 * PAGE + 256) as i64).unwrap(),
+            b.ok_i64(inst_b, "load64", &[(7 * PAGE + 256) as i64]),
             0x5A5A_5A5A_5A5A_5A5A_u64.cast_signed()
         );
-        copy_b.call(&mut store_b, (PAGE as i64, (7 * PAGE) as i64, 512)).unwrap();
+        b.ok_i64(inst_b, "copy", &[PAGE as i64, (7 * PAGE) as i64, 512]);
         assert_eq!(
-            load_b.call(&mut store_b, (PAGE + 8) as i64).unwrap(),
+            b.ok_i64(inst_b, "load64", &[(PAGE + 8) as i64]),
             0x5A5A_5A5A_5A5A_5A5A_u64.cast_signed()
         );
 
         // Unmapping in B leaves A's view intact.
         res_b.unmap_shared(6 * PAGE, 2 * PAGE).unwrap();
         assert_eq!(res_b.page_state(6 * PAGE).ok(), Some(PageState::Reserved));
-        assert_eq!(load_a.call(&mut store_a, (2 * PAGE + 64) as i64).unwrap(), magic);
+        assert_eq!(a.ok_i64(inst_a, "load64", &[(2 * PAGE + 64) as i64]), magic);
     }
 
     #[test]
     fn parallel_wasm_atomics_across_two_stores_on_aliased_pages_lose_no_updates() {
         const ITERS: i64 = 50_000;
-        let creator = Arc::new(HostMemoryCreator::kernel_managed());
-        let eng = engine(&creator);
-        let module = Module::new(&eng, build_wasm_module()).unwrap_or_else(|e| panic!("mod: {e:?}"));
+        let registry = Arc::new(ReservationRegistry::new());
+        let eng = engine();
+        let module = engine_rig::module(&eng, &build_wasm_module());
         let shm = Arc::new(SharedObject::new(PAGE).unwrap());
         let barrier = Arc::new(Barrier::new(2));
 
@@ -232,26 +221,18 @@ mod unix_tests {
             .into_iter()
             .map(|guest_base| {
                 let (eng, module) = (eng.clone(), module.clone());
-                let (creator, shm, barrier) =
-                    (Arc::clone(&creator), Arc::clone(&shm), Arc::clone(&barrier));
+                let (registry, shm, barrier) =
+                    (Arc::clone(&registry), Arc::clone(&shm), Arc::clone(&barrier));
                 std::thread::spawn(move || {
-                    let (mut store, mem, inst) = spawn_proc(&eng, &module);
-                    let res = creator.registry().lookup(mem.data_ptr(&store)).unwrap();
+                    let (mut proc, res, inst) = spawn_proc(&eng, &module, &registry);
                     res.map_shared(guest_base as usize, PAGE, &shm, 0, Access::ReadWrite)
                         .unwrap();
-                    let add64 = inst
-                        .get_typed_func::<(i64, i64), ()>(&mut store, "atomic_add64_loop")
-                        .unwrap();
-                    let cas32 = inst
-                        .get_typed_func::<(i64, i64), ()>(&mut store, "cas_inc32_loop")
-                        .unwrap();
                     barrier.wait();
-                    add64.call(&mut store, (guest_base + 64, ITERS)).unwrap();
-                    cas32.call(&mut store, (guest_base + 128, ITERS)).unwrap();
+                    proc.ok_i64(inst, "atomic_add64_loop", &[guest_base + 64, ITERS]);
+                    proc.ok_i64(inst, "cas_inc32_loop", &[guest_base + 128, ITERS]);
                     barrier.wait();
-                    let load64 = inst.get_typed_func::<i64, i64>(&mut store, "load64").unwrap();
-                    let sum64 = load64.call(&mut store, guest_base + 64).unwrap();
-                    let sum32 = load64.call(&mut store, guest_base + 128).unwrap();
+                    let sum64 = proc.ok_i64(inst, "load64", &[guest_base + 64]);
+                    let sum32 = proc.ok_i64(inst, "load64", &[guest_base + 128]);
                     (sum64, sum32)
                 })
             })
@@ -262,7 +243,7 @@ mod unix_tests {
             assert_eq!(sum64, 2 * ITERS, "i64.atomic.rmw.add lost updates");
             assert_eq!(sum32, 2 * ITERS, "i32.atomic.rmw.cmpxchg lost updates");
         }
-        assert_eq!(creator.registry().live_count(), 0);
+        assert_eq!(registry.live_count(), 0);
         assert_eq!(shm.mapped_bytes(), 0);
     }
 
@@ -273,45 +254,32 @@ mod unix_tests {
     #[test]
     fn hostmem_copies_and_atomics_interoperate_with_compiled_wasm_on_aliased_pages() {
         const ITERS: u64 = 25_000;
-        let creator = Arc::new(HostMemoryCreator::kernel_managed());
-        let eng = engine(&creator);
-        let module = Module::new(&eng, build_wasm_module()).unwrap_or_else(|e| panic!("mod: {e:?}"));
+        let registry = Arc::new(ReservationRegistry::new());
+        let eng = engine();
+        let module = engine_rig::module(&eng, &build_wasm_module());
         let shm = Arc::new(SharedObject::new(PAGE).unwrap());
         let barrier = Arc::new(Barrier::new(2));
 
         // Worker 1: compiled Wasm in Store A mapped at `2 * PAGE`.
         let wasm_worker = {
             let (eng, module) = (eng.clone(), module.clone());
-            let (creator, shm, barrier) =
-                (Arc::clone(&creator), Arc::clone(&shm), Arc::clone(&barrier));
+            let (registry, shm, barrier) =
+                (Arc::clone(&registry), Arc::clone(&shm), Arc::clone(&barrier));
             std::thread::spawn(move || {
-                let (mut store, mem, inst) = spawn_proc(&eng, &module);
-                let res = creator.registry().lookup(mem.data_ptr(&store)).unwrap();
+                let (mut proc, res, inst) = spawn_proc(&eng, &module, &registry);
                 let base = (2 * PAGE) as i64;
                 res.map_shared(2 * PAGE, PAGE, &shm, 0, Access::ReadWrite).unwrap();
-                let add64 = inst
-                    .get_typed_func::<(i64, i64), ()>(&mut store, "atomic_add64_loop")
-                    .unwrap();
-                let cas32 = inst
-                    .get_typed_func::<(i64, i64), ()>(&mut store, "cas_inc32_loop")
-                    .unwrap();
-                let store64 = inst
-                    .get_typed_func::<(i64, i64), ()>(&mut store, "store64")
-                    .unwrap();
-                let fill = inst
-                    .get_typed_func::<(i64, i64, i64), ()>(&mut store, "fill")
-                    .unwrap();
                 barrier.wait();
-                add64.call(&mut store, (base + 64, ITERS as i64)).unwrap();
-                cas32.call(&mut store, (base + 128, ITERS as i64)).unwrap();
+                proc.ok_i64(inst, "atomic_add64_loop", &[base + 64, ITERS as i64]);
+                proc.ok_i64(inst, "cas_inc32_loop", &[base + 128, ITERS as i64]);
                 for i in 0..1_000_u64 {
                     let pat = if i % 2 == 0 {
                         0x1111_1111_1111_1111_u64.cast_signed()
                     } else {
                         0xEEEE_EEEE_EEEE_EEEE_u64.cast_signed()
                     };
-                    store64.call(&mut store, (base + 192, pat)).unwrap();
-                    fill.call(&mut store, (base + 256, (i & 0xFF) as i64, 97)).unwrap();
+                    proc.ok_i64(inst, "store64", &[base + 192, pat]);
+                    proc.ok_i64(inst, "fill", &[base + 256, (i & 0xFF) as i64, 97]);
                 }
                 barrier.wait();
             })
@@ -320,11 +288,10 @@ mod unix_tests {
         // Worker 2: host-side `Reservation` copies & atomics in Store B mapped at `9 * PAGE`.
         let host_worker = {
             let (eng, module) = (eng.clone(), module.clone());
-            let (creator, shm, barrier) =
-                (Arc::clone(&creator), Arc::clone(&shm), Arc::clone(&barrier));
+            let (registry, shm, barrier) =
+                (Arc::clone(&registry), Arc::clone(&shm), Arc::clone(&barrier));
             std::thread::spawn(move || {
-                let (store, mem, _inst) = spawn_proc(&eng, &module);
-                let res = creator.registry().lookup(mem.data_ptr(&store)).unwrap();
+                let (proc, res, _inst) = spawn_proc(&eng, &module, &registry);
                 let base = 9 * PAGE;
                 res.map_shared(base, PAGE, &shm, 0, Access::ReadWrite).unwrap();
                 let pat_a = 0x1111_1111_1111_1111_u64.to_le_bytes();
@@ -364,7 +331,7 @@ mod unix_tests {
                 barrier.wait();
                 let final64 = res.atomic_load_u64(base + 64).unwrap();
                 let final32 = res.atomic_load_u32(base + 128).unwrap();
-                drop(store);
+                drop((res, proc));
                 (final64, final32)
             })
         };
@@ -374,7 +341,7 @@ mod unix_tests {
             host_worker.join().unwrap_or_else(|_| panic!("host_worker panicked"));
         assert_eq!(final64, 2 * ITERS, "hostmem <-> Wasm u64 atomics lost updates");
         assert_eq!(final32, (2 * ITERS) as u32, "hostmem <-> Wasm u32 atomics lost updates");
-        assert_eq!(creator.registry().live_count(), 0);
+        assert_eq!(registry.live_count(), 0);
         assert_eq!(shm.mapped_bytes(), 0);
     }
 }

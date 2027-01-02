@@ -63,7 +63,7 @@ mod thunks_tests;
 
 pub use self::regions::verify_region;
 pub use self::thunks::{verify_tail_stub, verify_thunk};
-pub use self::thunks_state::{ThunkKind, ThunkTable, ThunkVm};
+pub use self::thunks_state::{ThunkKind, ThunkVm};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;

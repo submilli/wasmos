@@ -1,56 +1,34 @@
+//! M0-20: safepoints in compiled code, as a `Host` compiles it (`docs/arch.md` §10.1, §15;
+//! `docs/wasm-engine.md` §3.7). Each module is compiled by `Host::compile`, which names
+//! `__submilli_signal_poll` to the engine as the function a requested poll calls, and run on
+//! a store of the Host's engine one time slice at a time. The engine's own tests of the
+//! mechanism, with names of its own, are `crates/wasm-engine/tests/safepoints.rs` and
+//! `exceptions.rs`.
+
 #![allow(clippy::panic)]
 
+mod safepoint_rig;
 mod wasm_builders;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-
 use wasmos_abi::EXPORT_SIGNAL_POLL;
-use wasmtime::{Engine, FiberStep, Global, Linker, Module, Store};
+use wasmos_wasm_engine::{Instance, Progress, Store, Thread, Val};
 
-use wasm_builders::{
-    op_call, op_i32, op_i64, push_uleb, run_async, safepoint_engine, TestResult, WasmMod,
-};
+use safepoint_rig::{Sliced, Ticker, compile, func, global, host};
+use wasm_builders::{TestResult, WasmMod, op_call, op_i32, op_i64, push_uleb};
 
-fn step_fiber_until_global_eq(
-    engine: &Engine,
-    store: &mut Store<()>,
-    fid: u64,
-    flag_global: &Global,
-    expected: i32,
-) -> TestResult {
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop);
-    let eng_bg = engine.clone();
-    let handle = std::thread::spawn(move || {
-        while !stop_bg.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(1));
-            eng_bg.increment_epoch();
-        }
-    });
-    let res = (|| -> TestResult {
-        loop {
-            let step = run_async(store.step_task_fiber(fid))?;
-            assert_eq!(step, FiberStep::Suspended);
-            if flag_global.get(&mut *store).i32() == Some(expected) {
-                return Ok(());
-            }
-        }
-    })();
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
-    res
+/// A module of the ABI with nothing imported.
+fn module() -> WasmMod {
+    WasmMod { target_flags: Some(0), ..WasmMod::default() }
 }
 
 // M0-20 Test 1: Fast-path loop execution has no spurious polls across normal epoch ticks,
 // and runs the poll only when requested on the Store.
 #[test]
 fn safepoint_fast_path_loop_matches_unpolled_module_without_spurious_polls() -> TestResult {
-    let engine = safepoint_engine()?;
+    let host = host()?;
 
     let build_sum_mod = |with_poll: bool| -> Vec<u8> {
-        let mut m = WasmMod::default();
+        let mut m = module();
         let ty_sum = m.add_type(&[0x7e], &[]); // (i64) -> () (writes result to global 0)
         let ty_poll = m.add_type(&[], &[]); // () -> ()
         m.globals.push((0x7e, true, 0)); // global 0: result_sum
@@ -83,67 +61,52 @@ fn safepoint_fast_path_loop_matches_unpolled_module_without_spurious_polls() -> 
         m.encode()
     };
 
-    let mod_unpolled = Module::new(&engine, build_sum_mod(false))?;
-    let mod_polled = Module::new(&engine, build_sum_mod(true))?;
-    assert!(!mod_unpolled.serialize()?.is_empty());
-    assert!(!mod_polled.serialize()?.is_empty());
+    let mod_unpolled = compile(&host, &build_sum_mod(false))?;
+    let mod_polled = compile(&host, &build_sum_mod(true))?;
+    assert!(mod_unpolled.code_len() > 0 && mod_polled.code_len() > 0);
+    let engine = mod_polled.engine().clone();
+    let instantiate = |module| -> Result<(Store, Instance), wasm_builders::TestError> {
+        let store = Store::new(&engine);
+        let instance = Instance::new(&store, module, &[], &mut Thread::new(&store)?)?;
+        Ok((store, instance))
+    };
 
-    let mut store_u = Store::new(&engine, ());
-    store_u.epoch_deadline_release_task_fiber(1);
-    store_u.set_epoch_deadline(1);
-    let inst_u = run_async(Linker::new(&engine).instantiate_async(&mut store_u, &mod_unpolled))?;
-    let sum_u = inst_u.get_typed_func::<i64, ()>(&mut store_u, "sum")?;
-    let res_u_g = inst_u
-        .get_global(&mut store_u, "result_sum")
-        .ok_or_else(|| wasmtime::Error::msg("missing result_sum"))?;
-    let fid_u = store_u.spawn_task_fiber(sum_u, 5_000_000_i64)?;
-    loop {
-        match run_async(store_u.step_task_fiber(fid_u))? {
-            FiberStep::Completed => break,
-            FiberStep::Suspended => {}
-        }
-    }
+    // Nobody advances the epoch: the loop runs to its end in one slice.
+    let (store_u, inst_u) = instantiate(&mod_unpolled)?;
+    let mut run_u = Sliced::new(&store_u, func(&store_u, inst_u, "sum")?, &[Val::I64(5_000_000)])?;
+    assert_eq!(run_u.finish()?, 0);
 
-    let mut store_p = Store::new(&engine, ());
-    store_p.epoch_deadline_release_task_fiber(1);
-    store_p.set_epoch_deadline(1);
-    let inst_p = run_async(Linker::new(&engine).instantiate_async(&mut store_p, &mod_polled))?;
-    let sum_p = inst_p.get_typed_func::<i64, ()>(&mut store_p, "sum")?;
-    let res_p_g = inst_p
-        .get_global(&mut store_p, "result_sum")
-        .ok_or_else(|| wasmtime::Error::msg("missing result_sum"))?;
-    let poll_calls_g = inst_p
-        .get_global(&mut store_p, "poll_calls")
-        .ok_or_else(|| wasmtime::Error::msg("missing poll_calls"))?;
+    let (store_p, inst_p) = instantiate(&mod_polled)?;
+    let sum_p = func(&store_p, inst_p, "sum")?;
+    let res_p_g = global(&store_p, inst_p, "result_sum")?;
+    let poll_calls_g = global(&store_p, inst_p, "poll_calls")?;
 
     // Run across forced epoch ticks WITHOUT requesting a signal poll: zero polls may fire.
+    let mut run_p = Sliced::new(&store_p, sum_p, &[Val::I64(5_000_000)])?;
     engine.increment_epoch();
-    let fid_p = store_p.spawn_task_fiber(sum_p.clone(), 5_000_000_i64)?;
-    let mut ticks = 0_u32;
-    loop {
-        match run_async(store_p.step_task_fiber(fid_p))? {
-            FiberStep::Completed => break,
-            FiberStep::Suspended => {
-                ticks = ticks.saturating_add(1);
-            }
-        }
-    }
+    let ticks = run_p.finish()?;
     assert!(ticks >= 1, "expected at least one epoch yield");
-    assert_eq!(res_u_g.get(&mut store_u).i64(), Some(12_500_002_500_000));
-    assert_eq!(res_p_g.get(&mut store_p).i64(), Some(12_500_002_500_000));
-    assert_eq!(poll_calls_g.get(&mut store_p).i32(), Some(0));
+    let res_u_g = global(&store_u, inst_u, "result_sum")?;
+    assert_eq!(run_u.global(res_u_g)?.i64(), Some(12_500_002_500_000));
+    assert_eq!(run_p.global(res_p_g)?.i64(), Some(12_500_002_500_000));
+    assert_eq!(run_p.global(poll_calls_g)?.i32(), Some(0));
 
-    // Now request a signal poll and step across one epoch tick: exactly 1 poll fires.
-    store_p.set_epoch_deadline(1);
+    // Now request a signal poll and step across one epoch tick: exactly 1 poll fires. The
+    // tick is a yield of its own first, and the poll is run by the safepoint it yielded at.
+    let mut run_p2 = Sliced::new(&store_p, sum_p, &[Val::I64(1000)])?;
     engine.increment_epoch();
-    store_p.request_signal_poll();
-    let fid_p2 = store_p.spawn_task_fiber(sum_p, 1000_i64)?;
-    assert_eq!(
-        run_async(store_p.step_task_fiber(fid_p2))?,
-        FiberStep::Completed
-    );
-    assert_eq!(res_p_g.get(&mut store_p).i64(), Some(500_500));
-    assert_eq!(poll_calls_g.get(&mut store_p).i32(), Some(1));
+    run_p2.request_poll();
+    assert_eq!(run_p2.step()?, Progress::Yielded);
+    assert_eq!(run_p2.global(poll_calls_g)?.i32(), Some(0));
+    assert_eq!(run_p2.step()?, Progress::Returned(Vec::new()));
+    assert_eq!(run_p2.global(res_p_g)?.i64(), Some(500_500));
+    assert_eq!(run_p2.global(poll_calls_g)?.i32(), Some(1));
+
+    // With no tick in the way the poll is all that happens: once, at the entry.
+    let mut run_p3 = Sliced::new(&store_p, sum_p, &[Val::I64(1000)])?;
+    run_p3.request_poll();
+    assert_eq!(run_p3.step()?, Progress::Returned(Vec::new()));
+    assert_eq!(run_p3.global(poll_calls_g)?.i32(), Some(1));
     Ok(())
 }
 
@@ -151,8 +114,8 @@ fn safepoint_fast_path_loop_matches_unpolled_module_without_spurious_polls() -> 
 // be made, and must not stop that module from being preempted.
 #[test]
 fn requested_poll_in_a_module_without_one_keeps_it_preemptible() -> TestResult {
-    let engine = safepoint_engine()?;
-    let mut m = WasmMod::default();
+    let host = host()?;
+    let mut m = module();
     let ty_sum = m.add_type(&[0x7e], &[]); // (i64) -> ()
     m.globals.push((0x7e, true, 0)); // global 0: result
                                      // param 0 = n, local 1 = i, local 2 = acc; no call inside the loop
@@ -168,47 +131,27 @@ fn requested_poll_in_a_module_without_one_keeps_it_preemptible() -> TestResult {
     m.defined_funcs.push((ty_sum, vec![(2, 0x7e)], ops));
     m.exports.push(("sum", 0x00, 0));
     m.exports.push(("result", 0x03, 0));
-    let module = Module::new(&engine, m.encode())?;
+    let module = compile(&host, &m.encode())?;
+    let engine = module.engine().clone();
 
-    let mut store = Store::new(&engine, ());
-    store.epoch_deadline_release_task_fiber(1);
-    store.set_epoch_deadline(1);
-    let inst = run_async(Linker::new(&engine).instantiate_async(&mut store, &module))?;
-    let sum = inst.get_typed_func::<i64, ()>(&mut store, "sum")?;
-    let result = inst
-        .get_global(&mut store, "result")
-        .ok_or_else(|| wasmtime::Error::msg("missing result"))?;
+    let store = Store::new(&engine);
+    let inst = Instance::new(&store, &module, &[], &mut Thread::new(&store)?)?;
+    let result = global(&store, inst, "result")?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let ticker = {
-        let (engine, stop) = (engine.clone(), Arc::clone(&stop));
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(1));
-                engine.increment_epoch();
-            }
-        })
-    };
-    // Long enough to span many ticks.
-    let n: i64 = 400_000_000;
-    store.request_signal_poll();
-    let fid = store.spawn_task_fiber(sum, n)?;
-    let mut suspensions = 0_u32;
-    let outcome = loop {
-        match run_async(store.step_task_fiber(fid)) {
-            Ok(FiberStep::Completed) => break Ok(()),
-            Ok(FiberStep::Suspended) => suspensions = suspensions.saturating_add(1),
-            Err(e) => break Err(e),
-        }
-    };
-    stop.store(true, Ordering::Relaxed);
-    let _ = ticker.join();
-    outcome?;
+    // Long enough to span many ticks. Every safepoint of the loop takes its slow half while
+    // the poll waits for something that can run it, which is what makes this long.
+    let n: i64 = 40_000_000;
+    let mut run = Sliced::new(&store, func(&store, inst, "sum")?, &[Val::I64(n)])?;
+    run.request_poll();
+    let ticker = Ticker::new(&engine);
+    let outcome = run.finish();
+    drop(ticker);
+    let suspensions = outcome?;
 
     let expected = n
         .checked_mul(n.saturating_add(1))
         .and_then(|x| x.checked_div(2));
-    assert_eq!(result.get(&mut store).i64(), expected);
+    assert_eq!(run.global(result)?.i64(), expected);
     assert!(
         suspensions >= 2,
         "the loop was preempted {suspensions} times after the poll request"
@@ -220,10 +163,10 @@ fn requested_poll_in_a_module_without_one_keeps_it_preemptible() -> TestResult {
 // unwinds out of an uninstrumented `for(;;){}` callee and reaches `sigsetjmp` in its caller.
 #[test]
 fn siglongjmp_from_safepoint_handler_reaches_caller_sigsetjmp() -> TestResult {
-    let engine = safepoint_engine()?;
+    let host = host()?;
     let mut m = WasmMod {
         table64_min: Some(4),
-        ..WasmMod::default()
+        ..module()
     };
     let ty_void = m.add_type(&[], &[]); // 0
     let ty_jmp = m.add_type(&[0x7e], &[]); // 1: tag (param i64)
@@ -282,37 +225,31 @@ fn siglongjmp_from_safepoint_handler_reaches_caller_sigsetjmp() -> TestResult {
         ("in_spin", 0x03, 2),
     ];
 
-    let module = Module::new(&engine, m.encode())?;
-    let mut store = Store::new(&engine, ());
-    let inst = run_async(Linker::new(&engine).instantiate_async(&mut store, &module))?;
-    let caller_fn = inst.get_typed_func::<(), ()>(&mut store, "caller")?;
-    let sig_depth_g = inst
-        .get_global(&mut store, "sig_depth")
-        .ok_or_else(|| wasmtime::Error::msg("missing sig_depth"))?;
-    let jumped_val_g = inst
-        .get_global(&mut store, "jumped_val")
-        .ok_or_else(|| wasmtime::Error::msg("missing jumped_val"))?;
-    let in_spin_g = inst
-        .get_global(&mut store, "in_spin")
-        .ok_or_else(|| wasmtime::Error::msg("missing in_spin"))?;
+    let module = compile(&host, &m.encode())?;
+    let store = Store::new(module.engine());
+    let inst = Instance::new(&store, &module, &[], &mut Thread::new(&store)?)?;
+    let sig_depth_g = global(&store, inst, "sig_depth")?;
+    let jumped_val_g = global(&store, inst, "jumped_val")?;
+    let in_spin_g = global(&store, inst, "in_spin")?;
 
-    store.epoch_deadline_release_task_fiber(1);
-    store.set_epoch_deadline(1);
-    let fid = store.spawn_task_fiber(caller_fn, ())?;
-    step_fiber_until_global_eq(&engine, &mut store, fid, &in_spin_g, 1)?;
-    store.request_signal_poll();
-    assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Completed);
-    assert_eq!(jumped_val_g.get(&mut store).i64(), Some(0x5afe_c0de));
-    assert_eq!(sig_depth_g.get(&mut store).i32(), Some(0));
+    let mut run = Sliced::new(&store, func(&store, inst, "caller")?, &[])?;
+    run.step_until_global_eq(in_spin_g, 1)?;
+    run.request_poll();
+    // Nothing advances the epoch any more, so at most the tick that was on its way yields
+    // once more; the loop has no other way out than the handler's jump.
+    assert!(run.finish()? <= 1);
+    assert_eq!(run.global(jumped_val_g)?.i64(), Some(0x5afe_c0de));
+    assert_eq!(run.global(sig_depth_g)?.i32(), Some(0));
     Ok(())
 }
 
 // M0-20 Test 4: A safepoint poll inside a `try_table` region with zero explicit calls is
-// covered by that `try_table`'s catch clauses, and leaves `epoch_deadline_var` valid on catch.
+// covered by that `try_table`'s catch clauses, and the loop after the catch still reaches
+// its safepoints.
 #[test]
 fn safepoint_poll_inside_try_table_is_caught_by_enclosing_catch_clause() -> TestResult {
-    let engine = safepoint_engine()?;
-    let mut m = WasmMod::default();
+    let host = host()?;
+    let mut m = module();
     let ty_void = m.add_type(&[], &[]); // 0
     let ty_tag = m.add_type(&[0x7e], &[]); // 1
     m.tags.push(ty_tag); // tag 0
@@ -354,29 +291,18 @@ fn safepoint_poll_inside_try_table_is_caught_by_enclosing_catch_clause() -> Test
         ("in_try_loop", 0x03, 1),
     ];
 
-    let module = Module::new(&engine, m.encode())?;
-    let mut store = Store::new(&engine, ());
-    let inst = run_async(Linker::new(&engine).instantiate_async(&mut store, &module))?;
-    let run_fn = inst.get_typed_func::<(), ()>(&mut store, "run")?;
-    let out_g = inst
-        .get_global(&mut store, "out_val")
-        .ok_or_else(|| wasmtime::Error::msg("missing out_val"))?;
-    let in_try_g = inst
-        .get_global(&mut store, "in_try_loop")
-        .ok_or_else(|| wasmtime::Error::msg("missing in_try_loop"))?;
+    let module = compile(&host, &m.encode())?;
+    let store = Store::new(module.engine());
+    let inst = Instance::new(&store, &module, &[], &mut Thread::new(&store)?)?;
+    let out_g = global(&store, inst, "out_val")?;
+    let in_try_g = global(&store, inst, "in_try_loop")?;
 
-    store.epoch_deadline_release_task_fiber(1);
-    store.set_epoch_deadline(1);
-    let fid = store.spawn_task_fiber(run_fn, ())?;
-    step_fiber_until_global_eq(&engine, &mut store, fid, &in_try_g, 1)?;
+    let mut run = Sliced::new(&store, func(&store, inst, "run")?, &[])?;
+    run.step_until_global_eq(in_try_g, 1)?;
 
-    store.request_signal_poll();
-    loop {
-        match run_async(store.step_task_fiber(fid))? {
-            FiberStep::Completed => break,
-            FiberStep::Suspended => {}
-        }
-    }
-    assert_eq!(out_g.get(&mut store).i64(), Some(5827));
+    run.request_poll();
+    let _ticker = Ticker::new(module.engine());
+    run.finish()?;
+    assert_eq!(run.global(out_g)?.i64(), Some(5827));
     Ok(())
 }

@@ -7,32 +7,31 @@
 use wasmos_aarch64::Cpu;
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::SIGILL;
-use wasmtime::Caller;
+use crate::proc_store::Caller;
 
 use super::super::fork::frame_buffer;
 use super::super::record::Pending;
 use super::super::{Task, proc_mem};
 use super::{fault, record};
 use crate::os::Os;
-use crate::state::StoreData;
 
 const RECORD_BYTES: u64 = record::BYTES as u64;
 
 /// What ends the process when a record cannot be pushed or popped: the signal an instrumented
 /// function ends it with when its frame does not fit (`docs/abi.md` §8.1).
-fn out_of_step(what: &str) -> wasmtime::Error {
+fn out_of_step(what: &str) -> crate::fault::ExecError {
     fault(SIGILL, None, format!("fork under AArch64 code: {what}")).into()
 }
 
 /// Pushes the record of `cpu`, stopped for `pending`, on the frame buffer of the thread, above
 /// the frames of what the code called and below those of what called the code.
 pub(super) fn save(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     os: &Os,
     task: Task,
     cpu: &Cpu,
     pending: Pending,
-) -> wasmtime::Result<()> {
+) -> crate::fault::ExecResult<()> {
     let (start, end, top_addr) = frame_buffer(os, task)?;
     let mut mem = proc_mem(caller, os, task.pid)?;
     let top = mem.read_u64(top_addr).map_err(|_| out_of_step("no kernel block"))?;
@@ -47,7 +46,7 @@ pub(super) fn save(
 
 /// Pops the record a rewinding thread finds on top of its frame buffer: the hart of the
 /// interpreter frame it is entering again, and what that hart was waiting for.
-pub(super) fn restore(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task) -> wasmtime::Result<(Cpu, Pending)> {
+pub(super) fn restore(caller: &mut Caller<'_, '_>, os: &Os, task: Task) -> crate::fault::ExecResult<(Cpu, Pending)> {
     let (start, end, top_addr) = frame_buffer(os, task)?;
     let mut mem = proc_mem(caller, os, task.pid)?;
     let top = mem.read_u64(top_addr).map_err(|_| out_of_step("no kernel block"))?;

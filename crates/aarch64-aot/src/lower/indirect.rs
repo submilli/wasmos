@@ -30,21 +30,21 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::I64;
 use cranelift_codegen::ir::{InstBuilder, Value};
-use wasmtime_environ::WasmResult;
-use wasmtime_internal_cranelift::{ForeignCx, ForeignRets};
+use crate::Build;
+use wasmos_wasm_compile::{BodyCx, CompileError};
 
 use super::Layout;
 use crate::tables::{TableSpan, DIRECTORY_SHIFT, SLOT_SHIFT};
 
 /// The value of the module's bias global, for a function that is not guest code and so has
 /// not read it at its entry. `None` in an executable.
-fn bias(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<Option<Value>> {
+fn bias(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<Option<Value>> {
     layout.bias_global.map(|global| cx.global_get(global)).transpose()
 }
 
 /// The slot of `span` that stands for the address `pc`. Past the table's end for an address
 /// outside it, below the table's start included: the subtraction wraps.
-fn slot(cx: &mut ForeignCx<'_, '_, '_>, span: TableSpan, bias: Option<Value>, pc: Value) -> Value {
+fn slot(cx: &mut BodyCx<'_, '_, '_>, span: TableSpan, bias: Option<Value>, pc: Value) -> Value {
     let offset = match bias {
         Some(bias) => {
             let base = cx.builder.ins().iadd_imm_s(bias, span.base as i64);
@@ -56,22 +56,20 @@ fn slot(cx: &mut ForeignCx<'_, '_, '_>, span: TableSpan, bias: Option<Value>, pc
 }
 
 /// Whether `slot` is one of `span`'s.
-fn has_slot(cx: &mut ForeignCx<'_, '_, '_>, span: TableSpan, slot: Value) -> Value {
+fn has_slot(cx: &mut BodyCx<'_, '_, '_>, span: TableSpan, slot: Value) -> Value {
     let slots = cx.builder.ins().iconst(I64, span.slots as i64);
     cx.builder.ins().icmp(IntCC::UnsignedLessThan, slot, slots)
 }
 
 /// Calls the function that contains the address `pc`, with `pc` as its argument. An address
 /// that is no code is the host's, which runs generated code there or raises the fault.
-/// `None`: the call was lowered to a trap.
-pub(super) fn call_at(
-    cx: &mut ForeignCx<'_, '_, '_>,
-    layout: &Layout,
-    bias: Option<Value>,
-    pc: Value,
-) -> WasmResult<Option<ForeignRets>> {
+/// Gives the address the function returned.
+pub(super) fn call_at(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout, bias: Option<Value>, pc: Value) -> Build<Value> {
+    let first = |results: Vec<Value>| {
+        results.first().copied().ok_or_else(|| CompileError::Body("a guest function without its result".to_string()))
+    };
     if let Some(native) = layout.native {
-        return cx.call(native.enter(), &[pc]);
+        return first(cx.call(native.enter(), &[pc])?);
     }
     match layout.tables.as_slice() {
         &[span] => {
@@ -84,23 +82,20 @@ pub(super) fn call_at(
             cx.builder.append_block_param(after, I64);
             cx.builder.ins().brif(near, here, &[], elsewhere, &[]);
             cx.builder.switch_to_block(here);
-            let first = |results: Option<ForeignRets>| results.and_then(|results| results.first().copied());
-            if let Some(resumed_at) = first(cx.call_indirect(layout.first_table, layout.guest_type, slot, &[pc])?) {
-                cx.builder.ins().jump(after, &[resumed_at.into()]);
-            }
+            let resumed_at = first(cx.call_indirect(layout.first_table, layout.guest_type, slot, &[pc])?)?;
+            cx.builder.ins().jump(after, &[resumed_at.into()]);
             cx.builder.switch_to_block(elsewhere);
-            if let Some(resumed_at) = first(cx.call(layout.route_func, &[pc])?) {
-                cx.builder.ins().jump(after, &[resumed_at.into()]);
-            }
+            let resumed_at = first(cx.call(layout.route_func, &[pc])?)?;
+            cx.builder.ins().jump(after, &[resumed_at.into()]);
             cx.builder.switch_to_block(after);
-            Ok(cx.builder.block_params(after).first().map(|&resumed_at| ForeignRets::from_slice(&[resumed_at])))
+            first(cx.builder.block_params(after).to_vec())
         }
-        _ => cx.call(layout.route_func, &[pc]),
+        _ => first(cx.call(layout.route_func, &[pc])?),
     }
 }
 
 /// The tail-call form of [`call_at`]. Ends the block.
-pub(super) fn jump_at(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, bias: Option<Value>, pc: Value) -> WasmResult<()> {
+pub(super) fn jump_at(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout, bias: Option<Value>, pc: Value) -> Build<()> {
     if let Some(native) = layout.native {
         return cx.return_call(native.enter(), &[pc]);
     }
@@ -122,7 +117,7 @@ pub(super) fn jump_at(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, bias: Opt
 
 /// Continues in the function this module's tables hold for `pc`, if one of the first
 /// `tested` tables stands for it; otherwise falls through, in a new block.
-fn own_tables(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, bias: Option<Value>, pc: Value, tested: usize) -> WasmResult<()> {
+fn own_tables(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout, bias: Option<Value>, pc: Value, tested: usize) -> Build<()> {
     for (table, &span) in (layout.first_table..).zip(layout.tables.iter().take(tested)) {
         let slot = slot(cx, span, bias, pc);
         let here = has_slot(cx, span, slot);
@@ -140,7 +135,7 @@ fn own_tables(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, bias: Option<Valu
 /// generated code for an address outside them. What the directory holds for the module's
 /// code, and what a module with more than one table and no directory calls where one with a
 /// single table uses the table directly.
-pub fn arrive_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn arrive_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     match layout.native {
         Some(native) => to_native(cx, native),
         None => arrive(cx, layout),
@@ -149,7 +144,7 @@ pub fn arrive_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmR
 
 /// With native code: the address is looked up there first, and comes back to
 /// [`fallback_function`] if that code has nothing for it.
-fn to_native(cx: &mut ForeignCx<'_, '_, '_>, native: crate::native::Funcs) -> WasmResult<()> {
+fn to_native(cx: &mut BodyCx<'_, '_, '_>, native: crate::native::Funcs) -> Build<()> {
     match cx.params().first() {
         Some(&pc) => cx.return_call(native.enter(), &[pc])?,
         None => cx.trap_unreachable(),
@@ -165,7 +160,7 @@ fn to_native(cx: &mut ForeignCx<'_, '_, '_>, native: crate::native::Funcs) -> Wa
 /// (`Native::runs_compiled`): an address that reaches one of those is no instruction the
 /// program can be entered at, and the saved address says which it was. Not of the `svc` slot:
 /// `a64.pc` holds the address of the `svc` its function makes (`syscall::svc_function`).
-pub fn fallback_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn fallback_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     if let Some(&pc) = cx.params().first() {
         let saved = cx.global_get(Layout::PC)?;
         let is_svc = cx.builder.ins().icmp_imm_u(IntCC::Equal, pc, layout.svc_addr as i64);
@@ -175,7 +170,7 @@ pub fn fallback_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Was
     route(cx, layout)
 }
 
-fn arrive(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+fn arrive(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     let Some(&pc) = cx.params().first() else {
         cx.trap_unreachable();
         return Ok(());
@@ -193,14 +188,14 @@ fn arrive(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
 /// `__a64_route(pc)`: continues in the function that contains `pc`: one of this module's,
 /// or, through the directory, another module's. An address the directory has no module for
 /// traps, as a call of an empty table slot does.
-pub fn route_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn route_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     match layout.native {
         Some(native) => to_native(cx, native),
         None => route(cx, layout),
     }
 }
 
-fn route(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+fn route(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     let Some(directory) = layout.directory else {
         return arrive(cx, layout);
     };
@@ -224,7 +219,7 @@ fn route(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
 /// address in a slot of the directory that the module's code is in, and in none of its
 /// tables, is generated code's. The directory would send it to `__a64_arrive` here, which
 /// gives it to the native code, which comes back here.
-fn own_slots(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout, page: Value, pc: Value) -> WasmResult<()> {
+fn own_slots(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout, page: Value, pc: Value) -> Build<()> {
     for span in &layout.tables {
         let first = span.base >> DIRECTORY_SHIFT;
         let last = span.end().saturating_sub(1) >> DIRECTORY_SHIFT;

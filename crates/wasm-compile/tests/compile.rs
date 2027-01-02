@@ -5,7 +5,7 @@
 
 use wasmos_wasm_compile::layout::{self, GlobalPlace, MemoryPlan};
 use wasmos_wasm_compile::{
-    AddrType, CompileError, Compiler, FuncType, Options, TrapCode, ValType,
+    AddrType, CompileError, Compiler, FuncType, Options, TrampolineKind, TrapCode, ValType,
 };
 
 fn compiler() -> Compiler {
@@ -44,7 +44,8 @@ fn the_thread_context_is_the_documented_one() {
     assert_eq!(layout::thread::ENTRY_PC, 32);
     assert_eq!((layout::thread::EPOCH, layout::thread::DEADLINE), (40, 48));
     assert_eq!((layout::thread::GLOBALS, layout::thread::SAFEPOINT_PAGE), (56, 64));
-    assert_eq!(layout::thread::WORDS, 9);
+    assert_eq!((layout::thread::SAFEPOINT_CALL, layout::thread::SAFEPOINT_ANSWER), (72, 80));
+    assert_eq!(layout::thread::WORDS, 11);
     assert_eq!((layout::func_ref::CODE, layout::func_ref::CONTEXT), (0, 8));
     assert_eq!((layout::func_ref::TYPE_ID, layout::func_ref::SIZE), (16, 32));
     assert_eq!(layout::VALUE_SLOT, 16);
@@ -94,6 +95,10 @@ fn an_instance_context_is_laid_out_in_the_documented_order() {
     assert_eq!(layout.escaping_funcs(), [1, 3, 4]);
     assert_eq!((layout.func_ref(1), layout.func_ref(3), layout.func_ref(4)), (Some(128), Some(160), Some(192)));
     assert_eq!((layout.func_ref(0), layout.func_ref(2)), (None, None));
+    // And back: only the first byte of a record is a record's place.
+    assert_eq!((layout.func_of_record(128), layout.func_of_record(160), layout.func_of_record(192)), (Some(1), Some(3), Some(4)));
+    assert_eq!((layout.func_of_record(112), layout.func_of_record(136), layout.func_of_record(224)), (None, None, None));
+    assert_eq!(layout.func_of_record(-8), None);
     assert_eq!(layout.size(), 224);
 }
 
@@ -272,7 +277,8 @@ fn simd_compiles_and_v128_trampolines_build() {
     );
     compiler().compile(&module).unwrap();
     let ty = FuncType::new([ValType::V128, ValType::I32], [ValType::V128, ValType::V128]);
-    compiler().trampolines(&ty).unwrap();
+    compiler().trampoline(&ty, TrampolineKind::Entry).unwrap();
+    compiler().trampoline(&ty, TrampolineKind::Host).unwrap();
 }
 
 /// A call inside a `try_table` has a handler, a call outside one has none, and a throw of
@@ -369,12 +375,16 @@ fn broken_input_is_an_error_and_never_a_panic() {
 #[test]
 fn a_type_gets_its_two_trampolines() {
     let ty = FuncType::new([ValType::I32, ValType::I64, ValType::F32, ValType::F64], [ValType::F64]);
-    let trampolines = compiler().trampolines(&ty).unwrap();
-    let text = u32::try_from(trampolines.code.text.len()).unwrap();
-    assert!(trampolines.entry < text && trampolines.host < text);
-    assert_ne!(trampolines.entry, trampolines.host);
+    let entry = compiler().trampoline(&ty, TrampolineKind::Entry).unwrap();
+    let host = compiler().trampoline(&ty, TrampolineKind::Host).unwrap();
+    for trampoline in [&entry, &host] {
+        assert!(trampoline.at < u32::try_from(trampoline.code.text.len()).unwrap());
+    }
+    assert_ne!(entry.code.text, host.code.text);
     // A host function that does not return normally ends in a trap the trampoline raises.
-    assert!(trampolines.code.traps.iter().any(|site| site.code == TrapCode::Host));
+    assert!(host.code.traps.iter().any(|site| site.code == TrapCode::Host));
     // And for a type of no values at all.
-    compiler().trampolines(&FuncType::new([], [])).unwrap();
+    for kind in [TrampolineKind::Entry, TrampolineKind::Host] {
+        compiler().trampoline(&FuncType::new([], []), kind).unwrap();
+    }
 }

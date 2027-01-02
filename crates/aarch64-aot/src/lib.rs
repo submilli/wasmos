@@ -4,21 +4,21 @@
 //! [`translate`] and [`translate_object`] turn an ELF file into the two things the engine
 //! compiles a module from:
 //!
-//! - an **envelope**: a WebAssembly binary that describes the module (its imports, exports,
-//!   table, globals and data) and is an ordinary ABI v2 module in every respect except that its
-//!   function bodies are placeholders;
-//! - the **code**: a source of Cranelift IR for each of those functions, produced directly from
-//!   the A64 instructions. No guest instruction is ever expressed as WebAssembly.
+//! - a **description**: what the module declares (its imports, exports, tables, globals and
+//!   data), an ordinary ABI v2 module in every respect;
+//! - the **code**: a source of the body of each of its functions, as Cranelift IR produced
+//!   directly from the A64 instructions, or as machine code made of them (`native`). No guest
+//!   instruction is ever expressed as WebAssembly.
 //!
-//! The caller hands both to the engine (`CodeBuilder::compile_module_with_foreign_code`) and
-//! gets a module that loads, caches and runs like one compiled from WebAssembly. See
-//! `docs/arch.md` §8.12 for the design and §8.15 for what is particular to AArch64.
+//! The caller hands both to the engine (`Module::from_desc`) and gets a module that loads,
+//! caches and runs like one compiled from WebAssembly. See `docs/arch.md` §8.12 for the
+//! design and §8.15 for what is particular to AArch64.
 
 #![forbid(unsafe_code)]
 
 mod compile;
+mod describe;
 mod elf;
-mod envelope;
 mod flow;
 mod jumptable;
 mod lower;
@@ -37,8 +37,12 @@ pub use compile::{
     translate_with, Options, Translation, FINGERPRINT,
 };
 pub use elf::{object_layout, Kind, Load, ObjectLayout};
-pub use envelope::TARGET_HEADER;
+pub use describe::TARGET_HEADER;
 pub use tables::{DIRECTORY_BYTES, DIRECTORY_SHIFT};
+
+/// What building a function body gives: the engine's error, which a body can also raise
+/// itself (`CompileError::Body`).
+pub(crate) type Build<T> = Result<T, wasmos_wasm_compile::CompileError>;
 
 /// Why an executable was not translated.
 #[derive(Clone, Debug, PartialEq, Eq)]

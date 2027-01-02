@@ -7,12 +7,17 @@
 //! - When disarmed (`PROT_READ`), the load hits L1D cache with zero branches or register pressure.
 //! - When armed (`PROT_NONE`) — either upfront because a signal poll was requested or by the epoch
 //!   ticker when the current time slice reaches its exact `Store` deadline — the load faults and
-//!   the trap handler redirects PC straight to the site's `Stub::Poll`, which calls `Helper::Poll`
-//!   (`__a64_poll` -> `new_epoch`).
-//! - Whenever `new_epoch` updates the `Store`'s epoch deadline (e.g. after a requested signal poll
-//!   continues without suspending), the Store's deadline hook disarms the safepoint page and
-//!   installs the new deadline under the per-process safepoint lock, serializing against the ticker
-//!   so a stale `PROT_NONE` never persists past a deadline refresh.
+//!   the engine's fault handler continues at the site's `Stub::Poll`, which calls `Helper::Poll`
+//!   (`__a64_poll`, whose entry is a safepoint of the engine's: the thread yields there if its
+//!   slice is over, and takes the poll if one was asked for).
+//! - A poll that was taken asks the kernel for the signal (`SYS_sigdeliver`) and the thread goes
+//!   on: the page is given back there ([`ActiveSafepoint::poll_taken`]), under the per-process
+//!   safepoint lock, unless the slice is over as well. Without that every check of the rest of
+//!   the slice would fault.
+//!
+//! The page is the process's, not the thread's, which is enough while the threads of a process
+//! run one at a time. The engine also has a page per thread (`Config::safepoint_page`), which
+//! is what threads that run at the same time will need.
 
 #![forbid(unsafe_code)]
 
@@ -47,6 +52,13 @@ impl ActiveSafepoint {
         }
     }
 
+    /// Takes the page away or gives it back. Every process memory has the page
+    /// (`crate::memory`), so what can fail is the host's call, and then the thread is
+    /// preempted where it next calls the kernel.
+    fn set(&self, armed: bool) {
+        let _ = self.reservation.set_safepoint(armed);
+    }
+
     fn begin_step(&self, deadline: u64, want_poll: bool, epoch_counter: &AtomicU64) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.active = true;
@@ -54,13 +66,13 @@ impl ActiveSafepoint {
         self.deadline_hint.store(deadline, Ordering::Release);
         let now = epoch_counter.load(Ordering::Acquire);
         let arm = want_poll || now >= deadline;
-        let _ = self.reservation.set_safepoint(arm);
+        self.set(arm);
     }
 
     fn arm_if_expired(&self, current_epoch: u64) {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.active && current_epoch >= st.deadline {
-            let _ = self.reservation.set_safepoint(true);
+            self.set(true);
         }
     }
 
@@ -71,16 +83,13 @@ impl ActiveSafepoint {
         self.deadline_hint.store(u64::MAX, Ordering::Release);
     }
 
-    /// Invoked from Wasmtime's `new_epoch` hook immediately after `store.set_epoch_deadline(delta)`.
-    pub(crate) fn on_deadline_updated(&self, new_deadline: u64, epoch_counter: &AtomicU64) {
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !st.active {
-            return;
+    /// The poll the page was taken away for has been taken, and the thread goes on: gives the
+    /// page back, unless the slice ended meanwhile (`now` is the epoch).
+    pub(crate) fn poll_taken(&self, now: u64) {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.active {
+            self.set(now >= st.deadline);
         }
-        st.deadline = new_deadline;
-        self.deadline_hint.store(new_deadline, Ordering::Release);
-        let now = epoch_counter.load(Ordering::Acquire);
-        let _ = self.reservation.set_safepoint(now >= new_deadline);
     }
 }
 

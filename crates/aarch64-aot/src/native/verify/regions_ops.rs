@@ -133,11 +133,8 @@ impl RegionChecker<'_> {
         }
         let val = if inst.sf && inst.mode == Mode::Imm && inst.rd < 29 {
             let mask = inst.imm as u64;
-            let rn = if inst.rn < 31 { state.get_x(inst.rn) } else { RVal::Any };
             let slot_mask = u64::from(self.vm.table_slots.saturating_sub(1));
-            if rn == RVal::RawFuncRef && mask == !1 {
-                RVal::MaybeFuncRef
-            } else if mask == slot_mask {
+            if mask == slot_mask {
                 RVal::TableSlot
             } else if mask & !self.host.space() == 0 {
                 RVal::MemCut
@@ -219,7 +216,7 @@ impl RegionChecker<'_> {
             if !valid {
                 return Self::refuse(at, Why::Access);
             }
-            state.set_x(inst.rd, RVal::RawFuncRef);
+            state.set_x(inst.rd, RVal::MaybeFuncRef);
             return Ok(Out { falls: Some(state), edge: None });
         }
 
@@ -262,23 +259,21 @@ impl RegionChecker<'_> {
             }
         }
 
-        // 5. Wasmtime VM structures (read-only 64-bit loads).
+        // 5. What the engine keeps: the two contexts and a function record (read-only
+        //    64-bit loads).
         if inst.op != Op::Ldr || inst.size != 3 || inst.rd >= 29 {
             return Self::refuse(at, Why::Access);
         }
         let off32 = u32::try_from(off).map_err(|_| Refused { at, why: Why::Access })?;
         let loaded = match base {
-            RVal::VmCtx if off32 == self.vm.memory => RVal::MemDef,
-            RVal::VmCtx if off32 == self.vm.store => RVal::StoreCtx,
-            RVal::VmCtx if off32 == self.vm.epoch => RVal::EpochPtr,
-            RVal::VmCtx if off32 == self.vm.table => RVal::TableDef,
-            RVal::StoreCtx if off32 == self.vm.deadline => RVal::Any,
-            RVal::StoreCtx if off32 == self.vm.stack_limit => RVal::StackLimit,
-            RVal::MemDef if off32 == self.vm.memory_base => RVal::MemBase,
+            RVal::VmCtx if off32 == self.vm.memory => RVal::MemBase,
+            RVal::VmCtx if off32 == self.vm.table => RVal::TableBase,
+            RVal::Thread if off32 == self.vm.epoch => RVal::EpochPtr,
+            RVal::Thread if off32 == self.vm.deadline => RVal::Any,
+            RVal::Thread if off32 == self.vm.stack_limit => RVal::StackLimit,
             RVal::EpochPtr if off32 == 0 => RVal::Any,
-            RVal::TableDef if off32 == self.vm.table_base => RVal::TableBase,
             RVal::FuncRef if off32 == self.vm.func_ref_code => RVal::MaybeFuncCode,
-            RVal::FuncRef if off32 == self.vm.func_ref_vmctx => RVal::FuncVmCtx,
+            RVal::FuncRef if off32 == self.vm.func_ref_context => RVal::FuncVmCtx,
             _ => return Self::refuse(at, Why::Access),
         };
         state.set_x(inst.rd, loaded);

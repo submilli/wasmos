@@ -8,11 +8,11 @@ mod passive_data;
 use std::path::PathBuf;
 
 use wasmos_abi::TargetHeader;
-use wasmtime::{Config, Engine};
 
 pub use passive_data::passive_data;
 
-pub type TestResult = wasmtime::Result<()>;
+pub type TestError = Box<dyn std::error::Error + Send + Sync>;
+pub type TestResult = Result<(), TestError>;
 pub type DefinedFunc = (u32, Vec<(u32, u8)>, Vec<u8>);
 
 pub fn fixture_bin(name: &str) -> PathBuf {
@@ -312,13 +312,4 @@ pub fn op_mem(b: &mut Vec<u8>, opcode: u8, align: u8, off: u64) {
 pub fn op_call(b: &mut Vec<u8>, func_idx: u32) {
     b.push(0x10);
     push_uleb(b, u64::from(func_idx));
-}
-
-pub fn safepoint_engine() -> wasmtime::Result<Engine> {
-    let mut cfg = Config::new();
-    cfg.epoch_interruption(true);
-    cfg.wasm_memory64(true);
-    cfg.wasm_exceptions(true);
-    cfg.wasm_tail_call(true);
-    Engine::new(&cfg)
 }

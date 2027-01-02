@@ -14,7 +14,7 @@ use wasmos_kernel::mm::{
     AddressSpace, ForkCopyVma, ForkSharedObjectVma, ForkZeroVma, KernelVmaKind, VmaBacking,
 };
 use wasmos_kernel::signal::SignalActions;
-use wasmtime::Module;
+use wasmos_wasm_engine::{Module, Thread};
 
 use super::{SavedGlobalVal, snapshot_mutable_globals};
 use crate::dylink::fork::{ParentDynSnapshot, snapshot_parent_dyn_state};
@@ -64,10 +64,13 @@ pub(super) struct ParentForkSnapshot {
     pub(super) generated: Option<Arc<CodeMap>>,
 }
 
+/// `thread` is the engine's thread of `calling_tid`, whose call has ended: what a thread has
+/// of its own (its stack pointer, its registers) is read from it.
 pub(super) fn snapshot_parent_for_fork(
     os: &Os,
-    parent_vm: &mut ProcessVm,
+    parent_vm: &ProcessVm,
     calling_tid: i32,
+    thread: &Thread,
 ) -> Result<ParentForkSnapshot, KernelBug> {
     let parent_pid = parent_vm.pid;
     let (sp_i64, tls_i64, extra_globals, dso_tls_bases, entry_boot_ptr, is_dynamic) = {
@@ -75,6 +78,7 @@ pub(super) fn snapshot_parent_for_fork(
             store,
             module,
             threads,
+            dyn_state,
             ..
         } = parent_vm;
         let tv = threads
@@ -82,13 +86,13 @@ pub(super) fn snapshot_parent_for_fork(
             .ok_or(KernelBug::Invariant("missing calling thread VM on fork"))?;
         match &tv.ctx {
             ThreadContext::Static(sctx) => {
-                let sp = sctx.read_sp(store);
-                let tls = sctx.read_tls_base(store);
-                let extra = snapshot_mutable_globals(store, module, &sctx.instance);
+                let sp = sctx.read_sp(thread);
+                let tls = sctx.read_tls_base(thread);
+                let extra = snapshot_mutable_globals(store, thread, module, &sctx.instance);
                 (sp, Some(tls), extra, Vec::new(), tv.entry_boot_ptr, false)
             }
             ThreadContext::Dynamic(dctx) => (
-                dctx.saved_sp,
+                tv.ctx.current_sp(thread, dyn_state.as_ref()),
                 None,
                 Vec::new(),
                 dctx.dso_tls_bases.clone(),
@@ -98,7 +102,7 @@ pub(super) fn snapshot_parent_for_fork(
         }
     };
     let dyn_snap = if is_dynamic {
-        Some(snapshot_parent_dyn_state(parent_vm)?)
+        Some(snapshot_parent_dyn_state(parent_vm, thread)?)
     } else {
         None
     };

@@ -31,7 +31,8 @@ mod validate;
 pub use {cranelift_codegen, cranelift_frontend};
 
 pub use artifact::{
-    Artifact, Code, Handler, Libcall, LibcallSite, Location, Redirect, Trampolines, TrapSite,
+    Artifact, Code, Handler, Libcall, LibcallSite, Location, Redirect, Trampoline, TrampolineKind,
+    TrampolineOf, TrapSite,
 };
 pub use body::{BodyCx, FunctionSource, MachineCode, MachineCx, MachineReloc, RelocKind};
 pub use compiler::{Compiler, Options};

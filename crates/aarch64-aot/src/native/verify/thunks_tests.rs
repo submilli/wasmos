@@ -4,14 +4,22 @@
 use wasmos_aarch64::decode::{decode_word, Op};
 use wasmos_aarch64::encode::asm;
 
-use super::{verify_tail_stub, verify_thunk, Owned, ThunkKind, ThunkTable, ThunkVm, Why};
+use super::{verify_tail_stub, verify_thunk, Owned, ThunkKind, ThunkVm, Why};
 use crate::lower::Layout;
 use crate::native::buffer::{Blob, Callee, Helper};
 use crate::native::plan::Regs;
-use crate::native::thunk::{self, Table, Vm};
+use crate::native::thunk::{self, Vm};
 use crate::native::Host;
 
+/// What the verifier is newly asked of the engine's two contexts.
+#[path = "thunks_contexts_tests.rs"]
+mod contexts_tests;
+
 const HOST: Host = Host { address_bits: 38, lse: true };
+
+/// The code directory in a context that has it, in one place or another.
+const DIRECTORY: u32 = 0x90;
+const OTHER_DIRECTORY: u32 = 0x300;
 
 fn regs() -> Regs {
     Regs::assign(&std::array::from_fn(|reg| 1000 - reg as u64))
@@ -21,23 +29,20 @@ fn owned(regs: &Regs) -> Owned {
     Owned { mem: regs.mem, stack: regs.stack(), base: regs.base().map(|(_, host)| host), t0: regs.t0, t1: regs.t1 }
 }
 
-fn vm(imported: bool, code_directory: Option<bool>) -> Vm {
-    let globals = if imported {
-        (0..Layout::GLOBAL_END).map(|i| 16 * i.saturating_sub(Layout::FIRST_DEFINED_GLOBAL)).collect()
-    } else {
-        (0..Layout::GLOBAL_END).map(|i| 0x400 + 16 * i).collect()
-    };
-    let code_directory = code_directory.map(|imp| Table { at: if imp { 0x90 } else { 0x300 }, imported: imp, base: 0, length: 8 });
+/// An executable's contexts or an object's, which says where the register file is in
+/// another word. No offset of the instance's context is one of the thread's, so that what
+/// is read from the wrong one of them is read from nowhere.
+fn vm(object: bool, code_directory: Option<u32>) -> Vm {
+    let globals = (0..Layout::GLOBAL_END).map(|i| 16 * i.saturating_sub(Layout::FIRST_DEFINED_GLOBAL)).collect();
     Vm {
         globals,
-        imported: imported.then_some(0x80),
+        first_global: if object { 0x80 } else { 0x60 },
+        block: 0x38,
         code_directory,
         memory: 0x40,
-        memory_base: 8,
-        store: 0x48,
-        epoch: 0x50,
-        deadline: 0x10,
-        stack_limit: 0x18,
+        epoch: 0x28,
+        deadline: 0x30,
+        stack_limit: 0,
     }
 }
 
@@ -48,11 +53,10 @@ fn thunk_vm(vm: &Vm) -> ThunkVm<'_> {
 fn thunk_vm_base(vm: &Vm, base_reg: Option<u8>) -> ThunkVm<'_> {
     ThunkVm {
         globals: &vm.globals,
-        imported: vm.imported,
-        code_directory: vm.code_directory.map(|t| ThunkTable { at: t.at, imported: t.imported, base: t.base, length: t.length }),
+        first_global: vm.first_global,
+        block: vm.block,
+        code_directory: vm.code_directory,
         memory: vm.memory,
-        memory_base: vm.memory_base,
-        store: vm.store,
         epoch: vm.epoch,
         deadline: vm.deadline,
         stack_limit: vm.stack_limit,
@@ -66,7 +70,7 @@ fn all_generated_thunks_and_stubs_are_accepted() {
     let regs_with_base = Regs::assign_with_base(&std::array::from_fn(|reg| 1000 - reg as u64), Some(28));
     for r in [regs(), regs_with_base, Regs::linked()] {
         let own = owned(&r);
-        for (imported, dir) in [(false, None), (false, Some(false)), (true, Some(true)), (true, Some(false))] {
+        for (imported, dir) in [(false, None), (false, Some(OTHER_DIRECTORY)), (true, Some(DIRECTORY)), (true, Some(OTHER_DIRECTORY))] {
             let layout = vm(imported, dir);
             let tvm = thunk_vm_base(&layout, r.base().map(|(reg, _)| reg));
             let enter_blob = thunk::enter(&r, &layout, HOST).unwrap_or_else(|| panic!("enter"));
@@ -111,7 +115,7 @@ fn find_op(blob: &Blob, pred: impl Fn(&wasmos_aarch64::decode::Inst) -> bool) ->
 fn entry_thunk_mutations_are_refused() {
     let r = regs();
     let own = owned(&r);
-    let layout = vm(false, Some(false));
+    let layout = vm(false, Some(OTHER_DIRECTORY));
     let tvm = thunk_vm(&layout);
     let base = thunk::run(&r, &layout, HOST).unwrap_or_else(|| panic!("run"));
     let nop = asm::add_imm(0, 0, 0, false);
@@ -188,10 +192,10 @@ fn entry_thunk_mutations_are_refused() {
     svc.words[idx] = 0xd400_0001;
     assert_eq!(verify_thunk(&svc, ThunkKind::Run, own, &tvm, HOST).map_err(|r| r.why), Err(Why::Instruction));
 
-    // 10. Reading an out-of-bounds offset from `VMContext`.
+    // 10. Reading a word of the instance's context that the thunks have no business with.
     let mut bad_off = base;
-    let idx = find_op(&bad_off, |i| i.op == Op::Ldr && i.imm == i64::from(layout.epoch));
-    bad_off.words[idx] = asm::ldr(11, 2, 0x120);
+    let idx = find_op(&bad_off, |i| i.op == Op::Ldr && i.rn == 2 && i.imm == i64::from(layout.memory));
+    bad_off.words[idx] = asm::ldr(decode_word(bad_off.words[idx]).rd, 2, 0x120);
     assert_eq!(verify_thunk(&bad_off, ThunkKind::Run, own, &tvm, HOST).map_err(|r| r.why), Err(Why::Access));
 }
 
@@ -199,7 +203,7 @@ fn entry_thunk_mutations_are_refused() {
 fn helper_thunk_mutations_are_refused() {
     let r = regs();
     let own = owned(&r);
-    let layout = vm(true, Some(true));
+    let layout = vm(true, Some(DIRECTORY));
     let tvm = thunk_vm(&layout);
     let base = thunk::helper(&r, &layout, HOST, Helper::Poll).unwrap_or_else(|| panic!("helper"));
     let nop = asm::add_imm(0, 0, 0, false);
@@ -219,8 +223,10 @@ fn helper_thunk_mutations_are_refused() {
     no_pop.words[idx] = nop;
     assert_eq!(verify_thunk(&no_pop, ThunkKind::Helper(Helper::Poll), own, &tvm, HOST).map_err(|r| r.why), Err(Why::Record));
 
-    // 4. Overwriting a read-only engine slot (`slot::RETURN`, `slot::BAIL`) inside a helper thunk.
-    for ro in [crate::native::slot::RETURN, crate::native::slot::BAIL] {
+    // 4. Overwriting a read-only engine slot inside a helper thunk: where the code goes
+    // back to, and what every later thunk takes the two contexts and the register file from.
+    use crate::native::slot;
+    for ro in [slot::RETURN, slot::BAIL, slot::VMCTX, slot::THREAD, slot::GLOBALS, slot::LIMIT, slot::MEM, slot::HOST_FPCR] {
         let mut clobber = base.clone();
         let idx = find_op(&base, |i| i.op == Op::Str && i.rn == 29);
         clobber.words[idx] = asm::stur(own.t0, 29, crate::native::slot::offset(ro));
@@ -286,7 +292,7 @@ fn syscall_fast_clock_mutations_are_refused() {
 
     let r = regs();
     let own = owned(&r);
-    let layout = vm(true, Some(true));
+    let layout = vm(true, Some(DIRECTORY));
     let tvm = thunk_vm(&layout);
     let base = thunk::helper(&r, &layout, HOST, Helper::Syscall).unwrap_or_else(|| panic!("syscall helper"));
     let nop = asm::add_imm(0, 0, 0, false);
@@ -336,7 +342,7 @@ fn syscall_thunk_emits_no_fpcr_writes_and_refuses_host_fpcr_switch() {
 
     let regs_with_base = Regs::assign_with_base(&std::array::from_fn(|reg| 1000 - reg as u64), Some(28));
     for r in [regs(), regs_with_base, Regs::linked()] {
-        for (imported, dir) in [(false, None), (false, Some(false)), (true, Some(true))] {
+        for (imported, dir) in [(false, None), (false, Some(OTHER_DIRECTORY)), (true, Some(DIRECTORY))] {
             let layout = vm(imported, dir);
             let blob = thunk::helper(&r, &layout, HOST, Helper::Syscall).unwrap_or_else(|| panic!("syscall helper"));
             let fpcr_writes = blob
@@ -354,7 +360,7 @@ fn syscall_thunk_emits_no_fpcr_writes_and_refuses_host_fpcr_switch() {
     // Mutating `Helper::Syscall` to restore host `FPCR` before calling `Callee::Compiled(Syscall)` is refused.
     let r = regs();
     let own = owned(&r);
-    let layout = vm(true, Some(true));
+    let layout = vm(true, Some(DIRECTORY));
     let tvm = thunk_vm(&layout);
     let mut switched = thunk::helper(&r, &layout, HOST, Helper::Syscall).unwrap_or_else(|| panic!("syscall helper"));
     let sys_word = switched

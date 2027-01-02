@@ -57,8 +57,8 @@ use cranelift_codegen::ir::types::{I64, I8X16};
 use cranelift_codegen::ir::{self, InstBuilder, Value};
 use cranelift_frontend::Variable;
 use wasmos_abi::syscalls::WasmScalar;
-use wasmtime_environ::WasmResult;
-use wasmtime_internal_cranelift::ForeignCx;
+use crate::Build;
+use wasmos_wasm_compile::BodyCx;
 
 use crate::decode::{vbit, xbit, Op, Reg, RegSet, FLAGS, SP, ZR};
 use crate::elf::ProgramHeaders;
@@ -221,10 +221,10 @@ impl Layout {
 
     /// The source location recorded for the instruction at `pc`.
     ///
-    /// Wasmtime keeps one 32-bit "offset in the Wasm file" per machine instruction and resolves
-    /// it against the module's DWARF as `offset - code_section_offset`. Recording
-    /// `code_section_offset + link-time address` therefore makes that lookup land on the
-    /// address the AArch64 compiler wrote into the DWARF, which is carried over untouched.
+    /// The engine keeps one 32-bit location per machine instruction, for a WebAssembly module
+    /// an offset in its file, which a backtrace resolves against the module's DWARF as
+    /// `offset - code_section_offset`. Recording `code_section_offset + link-time address`
+    /// makes that lookup land on the address the AArch64 compiler wrote into the DWARF.
     pub fn srcloc(&self, pc: u64) -> u32 {
         self.srcloc_bias
             .and_then(|bias| pc.checked_sub(self.load_bias)?.checked_add(bias))
@@ -235,7 +235,7 @@ impl Layout {
 }
 
 pub(crate) struct Lower<'l, 'a, 'f, 'e> {
-    cx: &'l mut ForeignCx<'a, 'f, 'e>,
+    cx: &'l mut BodyCx<'a, 'f, 'e>,
     /// The executable or object the function is of; `None` for a region of generated code.
     prog: Option<&'l Program>,
     layout: &'l Layout,
@@ -280,12 +280,12 @@ pub(crate) struct Lower<'l, 'a, 'f, 'e> {
 
 /// Builds guest function `index`, or with `twin` its enter-anywhere copy.
 pub fn guest_function(
-    cx: &mut ForeignCx<'_, '_, '_>,
+    cx: &mut BodyCx<'_, '_, '_>,
     prog: &Program,
     layout: &Layout,
     index: usize,
     twin: bool,
-) -> WasmResult<()> {
+) -> Build<()> {
     let Some(func) = prog.functions.get(index) else {
         cx.trap_unreachable();
         return Ok(());
@@ -386,7 +386,7 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
 
     /// Stores the registers in `set` to the register file. Changes nothing the lowering
     /// knows, so it may be done on a cold path.
-    fn flush(&mut self, set: RegSet) -> WasmResult<()> {
+    fn flush(&mut self, set: RegSet) -> Build<()> {
         if let Some(hart) = self.hart {
             self.region_flush(hart, set);
             return Ok(());
@@ -407,7 +407,7 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
     }
 
     /// Loads the registers in `set` from the register file.
-    fn reload(&mut self, set: RegSet) -> WasmResult<()> {
+    fn reload(&mut self, set: RegSet) -> Build<()> {
         if let Some(hart) = self.hart {
             self.region_reload(hart, set);
             return Ok(());
@@ -438,7 +438,7 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
     /// before control last arrived in that function is forgotten on arrival. In the
     /// sequences compilers emit, nothing between the load and the store is such a place, so
     /// they are not slowed down and never fail for this.
-    pub(super) fn drop_reservation(&mut self) -> WasmResult<()> {
+    pub(super) fn drop_reservation(&mut self) -> Build<()> {
         if !self.has_store_exclusive {
             return Ok(());
         }
@@ -446,7 +446,7 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
         self.cx.global_set(Layout::RESERVED_ADDR, none)
     }
 
-    fn block(&mut self, index: usize, block: &Block, flow: &Flow) -> WasmResult<()> {
+    fn block(&mut self, index: usize, block: &Block, flow: &Flow) -> Build<()> {
         let Some(ir_block) = self.ir_block(block.start) else { return Ok(()) };
         self.cx.builder.switch_to_block(ir_block);
         if block.loop_header {
@@ -454,7 +454,7 @@ impl<'l, 'a, 'f, 'e> Lower<'l, 'a, 'f, 'e> {
             // branches to a block that `polls` fills.
             let poll = self.cx.builder.create_block();
             self.cx.builder.set_cold_block(poll);
-            self.cx.loop_header_with_poll(poll);
+            self.cx.loop_header_with_poll(poll)?;
             self.polls.push((poll, block.start, flow.dirty_in(index)));
             self.drop_reservation()?;
         }

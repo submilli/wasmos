@@ -7,47 +7,34 @@
 mod unix_tests {
     use std::sync::Arc;
 
-    use wasmos_hostmem::{Access, HostMemError, HostMemoryCreator, PageState, SharedObject};
-    use wasmtime::{Config, Engine, Memory, MemoryType, Store};
+    use wasmos_hostmem::{Access, HostMemError, HostMemoryProvider, PageState, Reservation, SharedObject};
+    use wasmos_wasm_engine::{Config, Engine, Memory, MemoryType, Store, StoreOptions};
 
     const PAGE: usize = 65_536;
     const RESERVATION: usize = 32 * PAGE;
     const GUARD: usize = 2 * PAGE;
 
-    fn kernel_managed_engine(creator: &Arc<HostMemoryCreator>) -> Engine {
-        let mut cfg = Config::new();
-        cfg.wasm_memory64(true);
-        cfg.memory_reservation(RESERVATION as u64);
-        cfg.memory_guard_size(GUARD as u64);
-        cfg.memory_may_move(false);
-        cfg.with_host_memory(Arc::clone(creator) as Arc<dyn wasmtime::MemoryCreator>);
-        Engine::new(&cfg).unwrap_or_else(|e| panic!("engine: {e}"))
-    }
-
-    fn process_memory(store: &mut Store<()>, pages: u64) -> Memory {
-        Memory::new(&mut *store, MemoryType::new64(pages, None))
-            .unwrap_or_else(|e| panic!("Memory::new: {e}"))
+    /// A store of its own provider, and the reservation of a process memory made in it.
+    fn process(engine: &Engine, registry: &Arc<wasmos_hostmem::ReservationRegistry>, pages: u64) -> (Store, Arc<Reservation>) {
+        let provider = Arc::new(HostMemoryProvider::kernel_managed_in(Arc::clone(registry)));
+        let options = StoreOptions { memory: Some(Arc::clone(&provider) as _), limiter: None, data: None };
+        let store = Store::with(engine, options);
+        Memory::new(&store, MemoryType::new64(pages, None)).unwrap_or_else(|e| panic!("Memory::new: {e}"));
+        let reservation = provider
+            .reservations()
+            .pop()
+            .unwrap_or_else(|| panic!("the process memory is not a reservation"));
+        (store, reservation)
     }
 
     #[test]
     fn two_process_memories_alias_one_shared_object_at_distinct_guest_offsets() {
-        let creator = Arc::new(HostMemoryCreator::kernel_managed());
-        let engine = kernel_managed_engine(&creator);
-
-        let mut store_a = Store::new(&engine, ());
-        let mut store_b = Store::new(&engine, ());
-        let mem_a = process_memory(&mut store_a, 16);
-        let mem_b = process_memory(&mut store_b, 16);
-        assert_ne!(mem_a.data_ptr(&store_a), mem_b.data_ptr(&store_b));
-
-        let res_a = creator
-            .registry()
-            .lookup(mem_a.data_ptr(&store_a))
-            .unwrap_or_else(|| panic!("process A memory is not a reservation"));
-        let res_b = creator
-            .registry()
-            .lookup(mem_b.data_ptr(&store_b))
-            .unwrap_or_else(|| panic!("process B memory is not a reservation"));
+        let config = Config { memory_guard: GUARD as u64, memory64_reservation: RESERVATION as u64, ..Config::default() };
+        let engine = Engine::new(&config).unwrap_or_else(|e| panic!("engine: {e}"));
+        let registry = Arc::new(wasmos_hostmem::ReservationRegistry::new());
+        let (store_a, res_a) = process(&engine, &registry, 16);
+        let (store_b, res_b) = process(&engine, &registry, 16);
+        assert_ne!(res_a.base_addr(), res_b.base_addr());
 
         // Private pages at PAGE in each process stay isolated.
         res_a
@@ -70,7 +57,7 @@ mod unix_tests {
         assert_eq!(res_b.committed_bytes(), PAGE);
         assert_eq!(res_a.shared_bytes(), 2 * PAGE);
         assert_eq!(res_b.shared_bytes(), 2 * PAGE);
-        assert_eq!(creator.registry().committed_bytes(), (2 * PAGE) as u64);
+        assert_eq!(registry.committed_bytes(), (2 * PAGE) as u64);
         assert_eq!(shm.mapped_bytes(), 4 * PAGE);
 
         // Writes in A's shared mapping appear immediately in B's shared mapping, and vice versa.
@@ -143,7 +130,7 @@ mod unix_tests {
         assert_eq!(still_in_b, msg_a);
 
         drop((res_a, res_b, store_a, store_b));
-        assert_eq!(creator.registry().live_count(), 0);
+        assert_eq!(registry.live_count(), 0);
         assert_eq!(shm.mapped_bytes(), 0);
         assert!(!shm.is_mapped());
     }

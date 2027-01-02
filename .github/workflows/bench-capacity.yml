@@ -44,9 +44,6 @@ jobs:
         with:
           key: bench-capacity-${{ matrix.target }}
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Build release wasmos CLI and capacity_bench harness
         run: cargo build --release -p wasmos-cli --bin wasmos --example capacity_bench
 

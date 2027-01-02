@@ -4,7 +4,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{F32, F64, I16, I32, I64, I64X2, I8, I8X16};
 use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, MemFlagsData, Type, Value};
 use wasmos_abi::PAGE_SIZE;
-use wasmtime_environ::WasmResult;
+use crate::Build;
 
 use super::{Layout, Lower};
 use crate::decode::{Extend, Inst, Mode, Op};
@@ -52,23 +52,15 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// Native address and access flags for `size` bytes at `place`.
-    pub(super) fn access(&mut self, _inst: &Inst, place: &Place, size: u8) -> WasmResult<(Value, MemFlagsData)> {
-        Ok(self.native(place.index, place.offset, size))
+    pub(super) fn access(&mut self, _inst: &Inst, place: &Place, size: u8) -> Build<(Value, MemFlagsData)> {
+        self.native(place.index, place.offset, size)
     }
 
     /// Native address and access flags for `size` bytes at guest address `index + offset`.
     /// The only difference from A64 is an address that wraps past 2^64, which traps here
     /// instead of wrapping.
-    pub(super) fn native(&mut self, index: Value, offset: u32, size: u8) -> (Value, MemFlagsData) {
-        match self.cx.heap_addr(Layout::MEMORY, index, offset, size) {
-            Some(access) => access,
-            None => {
-                // Statically out of bounds: a trap ended the block. What follows is dead.
-                let dead = self.cx.builder.create_block();
-                self.cx.builder.switch_to_block(dead);
-                (self.iconst(0), MemFlagsData::new())
-            }
-        }
+    pub(super) fn native(&mut self, index: Value, offset: u32, size: u8) -> Build<(Value, MemFlagsData)> {
+        self.cx.heap_addr(Layout::MEMORY, index, u64::from(offset), size)
     }
 
     /// Before a store of `size` bytes at `place`, whose native address is `addr`, that is made
@@ -213,7 +205,7 @@ impl Lower<'_, '_, '_, '_> {
 
     /// A load or store. Memory is accessed first, the base register is written back next and
     /// a loaded register last, as the reference executor does.
-    pub(super) fn load_store(&mut self, pc: u64, inst: &Inst) -> WasmResult<()> {
+    pub(super) fn load_store(&mut self, pc: u64, inst: &Inst) -> Build<()> {
         let place = self.place(pc, inst);
         let bytes = 1_u8.wrapping_shl(inst.size.into());
         let second = i32::from(bytes);

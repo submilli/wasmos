@@ -48,9 +48,6 @@ jobs:
           print(f"Verified tag {tag} matches crates/abi version {crate_ver}")
           PY
 
-      - name: Vendor and patch Wasmtime (for workspace resolution)
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Test wasmos-abi crate
         run: cargo test -p wasmos-abi
 

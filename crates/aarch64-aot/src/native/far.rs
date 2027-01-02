@@ -117,8 +117,7 @@ impl Emit<'_> {
         self.code.emit(asm::ldur(t0, 29, slot::offset(slot::CODE_DIRECTORY)));
         self.code.emit(asm::ldr_index(t1, t0, t1));
         self.code.emit(asm::ldur(t0, 29, slot::offset(slot::ARG)));
-        // A function reference with the bit that says it was set, or none.
-        self.code.emit(asm::and_imm(t1, t1, !1).unwrap_or(asm::UDF));
+        // The address of a function's record, or none.
         self.code.cbz(false, true, t1, miss);
         self.code.emit(asm::ldr(t1, t1, u16::from(FUNC_REF_CODE)));
         self.code.emit(asm::add_imm(t1, t1, from.offset() as u16, false));

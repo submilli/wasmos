@@ -9,8 +9,8 @@ use cranelift_codegen::ir::types::{I32, I64, I8X16};
 use cranelift_codegen::ir::{AliasRegionData, InstBuilder, MemFlagsData, Type, Value};
 use cranelift_frontend::{Switch, Variable};
 use wasmos_aarch64::HartLayout;
-use wasmtime_environ::WasmResult;
-use wasmtime_internal_cranelift::ForeignCx;
+use crate::Build;
+use wasmos_wasm_compile::BodyCx;
 
 use super::thread::ThreadLayout;
 use super::{exits, flags, Layout, Lower, SignalLayout};
@@ -93,7 +93,7 @@ impl Layout {
 }
 
 /// Builds the function of `region`: `(hart, pc) -> pc`.
-pub fn region_function(cx: &mut ForeignCx<'_, '_, '_>, region: &Region, target: &Target) -> WasmResult<()> {
+pub fn region_function(cx: &mut BodyCx<'_, '_, '_>, region: &Region, target: &Target) -> Build<()> {
     let (Some(&cpu), Some(&pc)) = (cx.params().first(), cx.params().get(1)) else {
         cx.trap_unreachable();
         return Ok(());
@@ -163,11 +163,11 @@ pub fn region_function(cx: &mut ForeignCx<'_, '_, '_>, region: &Region, target: 
 }
 
 impl Hart {
-    fn load(self, cx: &mut ForeignCx<'_, '_, '_>, ty: Type, offset: usize) -> Value {
+    fn load(self, cx: &mut BodyCx<'_, '_, '_>, ty: Type, offset: usize) -> Value {
         cx.builder.ins().load(ty, self.flags, self.cpu, i32::try_from(offset).unwrap_or(0))
     }
 
-    fn store(self, cx: &mut ForeignCx<'_, '_, '_>, value: Value, offset: usize) {
+    fn store(self, cx: &mut BodyCx<'_, '_, '_>, value: Value, offset: usize) {
         cx.builder.ins().store(self.flags, value, self.cpu, i32::try_from(offset).unwrap_or(0));
     }
 
@@ -190,7 +190,7 @@ impl Hart {
         }
     }
 
-    pub(super) fn thread_register(self, cx: &mut ForeignCx<'_, '_, '_>, global: u32) -> Value {
+    pub(super) fn thread_register(self, cx: &mut BodyCx<'_, '_, '_>, global: u32) -> Value {
         match self.thread_field(global) {
             (offset, true) => {
                 let narrow = self.load(cx, I32, offset);
@@ -200,7 +200,7 @@ impl Hart {
         }
     }
 
-    pub(super) fn set_thread_register(self, cx: &mut ForeignCx<'_, '_, '_>, global: u32, value: Value) {
+    pub(super) fn set_thread_register(self, cx: &mut BodyCx<'_, '_, '_>, global: u32, value: Value) {
         match self.thread_field(global) {
             (offset, true) => {
                 let narrow = cx.builder.ins().ireduce(I32, value);
@@ -249,7 +249,7 @@ impl Lower<'_, '_, '_, '_> {
     /// Entry: at the region's head, at another of its entries, or somewhere else, which is
     /// refused before anything runs: the table of regions holds one function per slot, and
     /// two addresses can share a slot.
-    fn region_entry(&mut self, region: &Region, flow: &Flow, pc: Value) -> WasmResult<()> {
+    fn region_entry(&mut self, region: &Region, flow: &Flow, pc: Value) -> Build<()> {
         let Some(hart) = self.hart else { return Ok(()) };
         let Some(&(head_index, head_block)) = self.ir_blocks.get(&region.head) else {
             self.cx.trap_unreachable();
@@ -311,7 +311,7 @@ impl Lower<'_, '_, '_, '_> {
 
     /// Fills the blocks the engine's preemption checks branch to when a signal poll is
     /// requested. Each stores what the region changed and where it is, and returns [`POLL`].
-    fn region_polls(&mut self, pc: Value) -> WasmResult<()> {
+    fn region_polls(&mut self, pc: Value) -> Build<()> {
         let Some(hart) = self.hart else { return Ok(()) };
         if let Some(poll) = self.cx.entry_poll() {
             self.cx.builder.set_cold_block(poll);
@@ -359,7 +359,7 @@ impl Lower<'_, '_, '_, '_> {
     ///
     /// The address is left in the hart's `pc` too: it may be the value that stands for a stop
     /// ([`POLL`]), which no instruction is at, and whoever gets that looks there.
-    pub(super) fn region_leave(&mut self, pc: u64, inst: &Inst, term: Term, dirty: RegSet) -> WasmResult<()> {
+    pub(super) fn region_leave(&mut self, pc: u64, inst: &Inst, term: Term, dirty: RegSet) -> Build<()> {
         let Some(hart) = self.hart else { return Ok(()) };
         let target = self.x(inst.rn);
         let local: Vec<u64> = match term {
@@ -393,17 +393,17 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// Returns `value` to the loop that runs regions.
-    pub(super) fn region_return(&mut self, value: Value) {
-        let Some(hart) = self.hart else { return };
+    pub(super) fn region_return(&mut self, value: Value) -> Build<()> {
+        let Some(hart) = self.hart else { return Ok(()) };
         self.region_count(hart);
-        self.cx.return_(&[value]);
+        self.cx.return_(&[value])
     }
 
     /// Goes on at `pc`, in whatever the table of regions holds for it: the region that starts
     /// there, another whose address shares the slot, or the function that only returns its
     /// argument. Each returns, in the end, the address to continue at to the loop that called
     /// the first region. A tail call, so a chain of regions is as deep as one.
-    pub(super) fn region_continue(&mut self, pc: Value) -> WasmResult<()> {
+    pub(super) fn region_continue(&mut self, pc: Value) -> Build<()> {
         let Some(hart) = self.hart else { return Ok(()) };
         self.region_count(hart);
         // `region::slot`.

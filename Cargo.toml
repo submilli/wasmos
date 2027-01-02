@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/aarch64", "crates/aarch64-aot", "crates/abi", "crates/cli", "crates/cwasm", "crates/daemon", "crates/ffi", "crates/hostmem", "crates/kernel", "crates/oci", "crates/vm", "crates/wasm-compile", "crates/wasm-engine"]
+members = ["crates/aarch64", "crates/aarch64-aot", "crates/abi", "crates/cli", "crates/daemon", "crates/ffi", "crates/hostmem", "crates/kernel", "crates/oci", "crates/vm", "crates/wasm-compile", "crates/wasm-engine"]
 exclude = ["crates/wpkg", "fuzz"]
 resolver = "2"
 
@@ -22,11 +22,6 @@ indexing_slicing = "deny"
 arithmetic_side_effects = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
-
-[patch.crates-io]
-wasmtime = { path = "vendor/wasmtime-49.0.6" }
-wasmtime-environ = { path = "vendor/wasmtime-environ-49.0.6" }
-wasmtime-internal-cranelift = { path = "vendor/wasmtime-internal-cranelift-49.0.6" }
 
 # Debug info is off for `dev` and `test` builds: it made up most of a `target/` directory that
 # grew past 100 GB. Panics still name functions; for line numbers or a debugger, build with

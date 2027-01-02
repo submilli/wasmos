@@ -10,8 +10,8 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64, I8};
 use cranelift_codegen::ir::InstBuilder;
 use wasmos_abi::signal::{ILL_ILLOPC, SEGV_MAPERR, SIGILL, SIGSEGV, SIGTRAP, TRAP_BRKPT};
-use wasmtime_environ::WasmResult;
-use wasmtime_internal_cranelift::ForeignCx;
+use crate::Build;
+use wasmos_wasm_compile::BodyCx;
 
 use super::{Layout, Lower};
 use crate::decode::{Inst, Op, RegSet};
@@ -20,7 +20,7 @@ impl Lower<'_, '_, '_, '_> {
     /// Raises `SIGTRAP` (`TRAP_BRKPT`) for `brk` or `SIGILL` (`ILL_ILLOPC`) for an undefined
     /// instruction, with `si_addr` and `pc` at the instruction (`docs/abi.md` §18.6). If a
     /// handler can take it, delivers the signal; otherwise ends the process with that signal.
-    pub(super) fn trap_fault(&mut self, pc: u64, inst: &Inst, dirty: RegSet) -> WasmResult<()> {
+    pub(super) fn trap_fault(&mut self, pc: u64, inst: &Inst, dirty: RegSet) -> Build<()> {
         self.flush(dirty)?;
         let at = self.addr(pc);
         let is_brk = inst.op == Op::Brk;
@@ -28,7 +28,7 @@ impl Lower<'_, '_, '_, '_> {
             let (sig, code) = if is_brk { (SIGTRAP, TRAP_BRKPT) } else { (SIGILL, ILL_ILLOPC) };
             let signo = self.cx.builder.ins().iconst(I32, i64::from(sig));
             let si_code = self.cx.builder.ins().iconst(I32, i64::from(code));
-            let handled = self.cx.call(sigfault, &[signo, si_code, at])?.and_then(|results| results.first().copied());
+            let handled = self.cx.call(sigfault, &[signo, si_code, at])?.first().copied();
             let deliver = self.cx.builder.create_block();
             let unhandled = self.cx.builder.create_block();
             self.cx.builder.set_cold_block(deliver);
@@ -50,9 +50,7 @@ impl Lower<'_, '_, '_, '_> {
         if is_brk {
             let zero = self.iconst(0);
             let word = self.cx.builder.ins().iconst(I32, i64::from(inst.word));
-            if self.cx.call(self.layout.exec_func, &[zero, word, at, zero])?.is_none() {
-                return Ok(());
-            }
+            self.cx.call(self.layout.exec_func, &[zero, word, at, zero])?;
         }
         self.cx.trap_unreachable();
         Ok(())
@@ -63,7 +61,7 @@ impl Lower<'_, '_, '_, '_> {
 /// the process's, `(pc, address)`. The registers are in the register file, as at a fault
 /// in compiled code, and what happens is the same: the handler's address comes back, or
 /// the access is made and ends the process.
-pub fn fault_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn fault_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     let (pc, addr) = match *cx.params() {
         [pc, addr] => (pc, addr),
         _ => {
@@ -77,7 +75,7 @@ pub fn fault_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
         Some(sigfault) => {
             let signo = cx.builder.ins().iconst(I32, i64::from(SIGSEGV));
             let code = cx.builder.ins().iconst(I32, i64::from(SEGV_MAPERR));
-            cx.call(sigfault, &[signo, code, addr])?.and_then(|results| results.first().copied())
+            cx.call(sigfault, &[signo, code, addr])?.first().copied()
         }
         None => None,
     };
@@ -93,9 +91,8 @@ pub fn fault_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
     cx.builder.switch_to_block(deliver);
     cx.return_call(layout.signals.deliver_func, &[pc])?;
     cx.builder.switch_to_block(unhandled);
-    if let Some((address, flags)) = cx.heap_addr(Layout::MEMORY, addr, 0, 1) {
-        cx.builder.ins().load(I8, flags, address, 0);
-    }
+    let (address, flags) = cx.heap_addr(Layout::MEMORY, addr, 0, 1)?;
+    cx.builder.ins().load(I8, flags, address, 0);
     cx.trap_unreachable();
     cx.builder.seal_all_blocks();
     Ok(())
@@ -105,7 +102,7 @@ pub fn fault_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRe
 /// where `word` is the 32-bit `brk` encoding or 0 for an illegal instruction. If a handler
 /// takes the signal its address comes back; otherwise the process ends with `SIGTRAP` or
 /// `SIGILL`.
-pub fn trap_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn trap_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     let (pc, brk_word) = match *cx.params() {
         [pc, brk_word] => (pc, brk_word),
         _ => {
@@ -124,7 +121,7 @@ pub fn trap_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRes
             let code_trap = cx.builder.ins().iconst(I32, i64::from(TRAP_BRKPT));
             let code_ill = cx.builder.ins().iconst(I32, i64::from(ILL_ILLOPC));
             let code = cx.builder.ins().select(is_brk, code_trap, code_ill);
-            cx.call(sigfault, &[signo, code, pc])?.and_then(|results| results.first().copied())
+            cx.call(sigfault, &[signo, code, pc])?.first().copied()
         }
         None => None,
     };
@@ -147,9 +144,8 @@ pub fn trap_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRes
     cx.builder.switch_to_block(brk_block);
     let zero = cx.builder.ins().iconst(I64, 0);
     let word = cx.builder.ins().ireduce(I32, brk_word);
-    if cx.call(layout.exec_func, &[zero, word, pc, zero])?.is_some() {
-        cx.trap_unreachable();
-    }
+    cx.call(layout.exec_func, &[zero, word, pc, zero])?;
+    cx.trap_unreachable();
     cx.builder.switch_to_block(ill_block);
     cx.trap_unreachable();
     cx.builder.seal_all_blocks();
@@ -163,12 +159,12 @@ pub fn trap_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmRes
 /// Every normal return address is 4-byte aligned, so the low two bits carry host outcomes:
 /// - bit 0 (`1`): a signal was queued for `a64.pc` -> tail-call `__a64_signal`.
 /// - bit 1 (`2`): an `svc` was reached at `a64.pc` -> tail-call `__a64_svc`.
-pub fn resume_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn resume_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     let Some(&pc) = cx.params().first() else {
         cx.trap_unreachable();
         return Ok(());
     };
-    let Some(resumed) = cx.call(layout.resume_import, &[pc])?.and_then(|results| results.first().copied()) else {
+    let Some(resumed) = cx.call(layout.resume_import, &[pc])?.first().copied() else {
         return Ok(());
     };
     let deliver_flag = cx.builder.ins().band_imm_s(resumed, 1);
@@ -191,7 +187,7 @@ pub fn resume_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmR
     cx.return_call(layout.svc_func, &[unused])?;
 
     cx.builder.switch_to_block(cont);
-    cx.return_(&[resumed]);
+    cx.return_(&[resumed])?;
     cx.builder.seal_all_blocks();
     Ok(())
 }

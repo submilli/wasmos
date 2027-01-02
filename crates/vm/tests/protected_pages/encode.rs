@@ -65,15 +65,10 @@ pub(crate) const T_ADDR: u8 = 0; // (i64)
 pub(crate) const T_2: u8 = 1; // (i64 i64)
 pub(crate) const T_3: u8 = 2; // (i64 i64 i64)
 pub(crate) const T_PEEK: u8 = 3; // (i64) -> i64
-pub(crate) const T_GET: u8 = 4; // () -> i64
 
 /// A module that imports the test memory as memory 0 and exports every function by name.
 #[derive(Default)]
 pub(crate) struct TestModule {
-    /// Types after the five `T_*` ones, already encoded.
-    pub(crate) extra_types: Vec<Vec<u8>>,
-    /// A second memory of one page, defined by the module.
-    pub(crate) own_memory: bool,
     /// `(type, name, local declarations, body without its `end`)`
     pub(crate) funcs: Vec<(u8, String, Vec<u8>, Vec<u8>)>,
     pub(crate) passive_data: Vec<Vec<u8>>,
@@ -96,14 +91,12 @@ impl TestModule {
 
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-        let mut types: Vec<Vec<u8>> = vec![
+        let types: Vec<Vec<u8>> = vec![
             vec![0x60, 1, 0x7e, 0],
             vec![0x60, 2, 0x7e, 0x7e, 0],
             vec![0x60, 3, 0x7e, 0x7e, 0x7e, 0],
             vec![0x60, 1, 0x7e, 1, 0x7e],
-            vec![0x60, 0, 1, 0x7e],
         ];
-        types.extend(self.extra_types.iter().cloned());
         section(&mut wasm, 1, &vector(&types));
 
         let mut import = vec![3];
@@ -116,9 +109,6 @@ impl TestModule {
 
         let type_indices: Vec<Vec<u8>> = self.funcs.iter().map(|f| vec![f.0]).collect();
         section(&mut wasm, 3, &vector(&type_indices));
-        if self.own_memory {
-            section(&mut wasm, 5, &vector(&[vec![0x04, 1]]));
-        }
 
         let exports: Vec<Vec<u8>> = (0_u64..)
             .zip(&self.funcs)

@@ -30,8 +30,8 @@ use cranelift_codegen::ir::types::{I32, I64, I8X16};
 use cranelift_codegen::ir::{InstBuilder, Value};
 use wasmos_aarch64::decode::sysreg::{FPCR_MASK, FPSR_MASK, NZCV_MASK};
 use wasmos_abi::signal::{SigFrame, UContext};
-use wasmtime_environ::WasmResult;
-use wasmtime_internal_cranelift::ForeignCx;
+use crate::Build;
+use wasmos_wasm_compile::BodyCx;
 
 use super::glue::{kernel_block_load, load, store, KB_SIGNAL_PENDING};
 use super::{Layout, Lower};
@@ -80,12 +80,13 @@ const K_UC_SIGMASK: u32 = SigFrame::UC_SIGMASK_OFFSET as u32;
 /// `uc_mcontext.sp`, the first word of the kernel's `mcontext_t`.
 const K_UC_SP: u32 = (SigFrame::UC_OFFSET as u32).saturating_add(UContext::UC_MCONTEXT_OFFSET as u32);
 
-fn copy_words(cx: &mut ForeignCx<'_, '_, '_>, from: (Value, u32), to: (Value, u32), words: u32) {
+fn copy_words(cx: &mut BodyCx<'_, '_, '_>, from: (Value, u32), to: (Value, u32), words: u32) -> Build<()> {
     for word in 0..words {
         let step = word.saturating_mul(8);
-        let value = load(cx, I64, from.0, from.1.saturating_add(step));
-        store(cx, to.0, to.1.saturating_add(step), value);
+        let value = load(cx, I64, from.0, from.1.saturating_add(step))?;
+        store(cx, to.0, to.1.saturating_add(step), value)?;
     }
+    Ok(())
 }
 
 fn reg_offset(base: u32, reg: u8, bytes: u32) -> u32 {
@@ -93,13 +94,13 @@ fn reg_offset(base: u32, reg: u8, bytes: u32) -> u32 {
 }
 
 /// Calls a function with one result. `None`: the call was lowered to a trap.
-fn call(cx: &mut ForeignCx<'_, '_, '_>, func: u32, args: &[Value]) -> WasmResult<Option<Value>> {
-    Ok(cx.call(func, args)?.and_then(|results| results.first().copied()))
+fn call(cx: &mut BodyCx<'_, '_, '_>, func: u32, args: &[Value]) -> Build<Option<Value>> {
+    Ok(cx.call(func, args)?.first().copied())
 }
 
 /// `__a64_signal(pc) -> pc`: if a signal is waiting for a handler, saves the registers and
 /// `pc` in a new frame and returns the handler's address; otherwise returns `pc`.
-pub fn deliver_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn deliver_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     let (Some(&pc), Some(sigdeliver)) = (cx.params().first(), layout.signals.sigdeliver) else {
         cx.trap_unreachable();
         return Ok(());
@@ -110,58 +111,58 @@ pub fn deliver_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wasm
     let deliver = cx.builder.create_block();
     cx.builder.ins().brif(kframe, deliver, &[], nothing, &[]);
     cx.builder.switch_to_block(nothing);
-    cx.return_(&[pc]);
+    cx.return_(&[pc])?;
 
     // The kernel chose the stack (`sigaltstack`) and put its frame at the top of what is free
     // there. A store to a stack that has run out faults, and the process ends with `SIGSEGV`.
     cx.builder.switch_to_block(deliver);
     let frame = cx.builder.ins().iadd_imm_s(kframe, i64::from(BELOW_KERNEL).saturating_neg());
     let zero = cx.builder.ins().iconst(I64, 0);
-    copy_words(cx, (kframe, K_INFO), (frame, 0), INFO_WORDS);
-    store(cx, frame, UC, zero);
-    store(cx, frame, UC_LINK, zero);
-    copy_words(cx, (kframe, K_UC_STACK), (frame, UC_STACK), 3);
-    copy_words(cx, (kframe, K_UC_SIGMASK), (frame, UC_SIGMASK), 1);
+    copy_words(cx, (kframe, K_INFO), (frame, 0), INFO_WORDS)?;
+    store(cx, frame, UC, zero)?;
+    store(cx, frame, UC_LINK, zero)?;
+    copy_words(cx, (kframe, K_UC_STACK), (frame, UC_STACK), 3)?;
+    copy_words(cx, (kframe, K_UC_SIGMASK), (frame, UC_SIGMASK), 1)?;
     for word in 1..SIGMASK_WORDS {
-        store(cx, frame, UC_SIGMASK.saturating_add(word.saturating_mul(8)), zero);
+        store(cx, frame, UC_SIGMASK.saturating_add(word.saturating_mul(8)), zero)?;
     }
     // Of a fault, the address its `siginfo` has (`si_addr`, the word at 16); of any other
     // signal Linux leaves the last fault's there, and this leaves zero.
-    let signo = load(cx, I32, kframe, K_SIGNO);
+    let signo = load(cx, I32, kframe, K_SIGNO)?;
     let signo = cx.builder.ins().sextend(I64, signo);
     let faults = cx.builder.ins().iconst(I64, FAULT_SIGNALS);
     let is_fault = cx.builder.ins().ushr(faults, signo);
     let is_fault = cx.builder.ins().band_imm_s(is_fault, 1);
-    let si_addr = load(cx, I64, frame, 16);
+    let si_addr = load(cx, I64, frame, 16)?;
     let fault_address = cx.builder.ins().select(is_fault, si_addr, zero);
-    store(cx, frame, FAULT_ADDRESS, fault_address);
+    store(cx, frame, FAULT_ADDRESS, fault_address)?;
     for reg in 0..31u8 {
         let value = cx.global_get(Layout::x_global(reg))?;
-        store(cx, frame, reg_offset(REGS, reg, 8), value);
+        store(cx, frame, reg_offset(REGS, reg, 8), value)?;
     }
-    store(cx, frame, SP, sp);
-    store(cx, frame, PC, pc);
+    store(cx, frame, SP, sp)?;
+    store(cx, frame, PC, pc)?;
     let nzcv = cx.global_get(Layout::NZCV)?;
-    store(cx, frame, PSTATE, nzcv);
+    store(cx, frame, PSTATE, nzcv)?;
     let magic = cx.builder.ins().iconst(I32, FPSIMD_MAGIC);
-    store(cx, frame, FPSIMD, magic);
+    store(cx, frame, FPSIMD, magic)?;
     let size = cx.builder.ins().iconst(I32, FPSIMD_BYTES);
-    store(cx, frame, FPSIMD.saturating_add(4), size);
+    store(cx, frame, FPSIMD.saturating_add(4), size)?;
     for (global, offset) in [(Layout::FPSR, FPSR), (Layout::FPCR, FPCR)] {
         let value = cx.global_get(global)?;
         let value = cx.builder.ins().ireduce(I32, value);
-        store(cx, frame, offset, value);
+        store(cx, frame, offset, value)?;
     }
     for reg in 0..32u8 {
         let value = cx.global_get(Layout::v_global(reg))?;
-        store(cx, frame, reg_offset(VREGS, reg, 16), value);
+        store(cx, frame, reg_offset(VREGS, reg, 16), value)?;
     }
-    store(cx, frame, END, zero);
+    store(cx, frame, END, zero)?;
     // The frame record: what an unwinder follows from the handler into the interrupted code.
     // It is the interrupted `x29` and `x30`, as Linux writes it.
     for (reg, offset) in [(29, FRAME_BYTES), (30, FRAME_BYTES.saturating_add(8))] {
         let value = cx.global_get(Layout::x_global(reg))?;
-        store(cx, frame, offset, value);
+        store(cx, frame, offset, value)?;
     }
 
     // What Linux sets before it resumes the thread in the handler. Every handler gets all
@@ -182,22 +183,22 @@ pub fn deliver_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wasm
     // handler.
     let none = cx.builder.ins().iconst(I64, -1);
     cx.global_set(Layout::RESERVED_ADDR, none)?;
-    let handler = load(cx, I64, kframe, K_HANDLER);
+    let handler = load(cx, I64, kframe, K_HANDLER)?;
     let handler = aligned(cx, handler);
-    cx.return_(&[handler]);
+    cx.return_(&[handler])?;
     cx.builder.seal_all_blocks();
     Ok(())
 }
 
 /// An address execution continues at is a multiple of four. Without this a handler could
 /// make one that reads as `UNWOUND`.
-fn aligned(cx: &mut ForeignCx<'_, '_, '_>, pc: Value) -> Value {
+fn aligned(cx: &mut BodyCx<'_, '_, '_>, pc: Value) -> Value {
     cx.builder.ins().band_imm_s(pc, !3)
 }
 
 /// `__a64_sigreturn(_) -> pc`: restores the signal mask and every register from the frame at
 /// `sp` and returns the address the frame says to continue at.
-pub fn sigreturn_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn sigreturn_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     let Some(rt_sigreturn) = layout.signals.rt_sigreturn else {
         cx.trap_unreachable();
         return Ok(());
@@ -207,55 +208,53 @@ pub fn sigreturn_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> Wa
     // above this one, and asks whether the `sp` returned to is on the alternate stack. The
     // handler may have changed any of them in the `ucontext` it was given.
     let kframe = cx.builder.ins().iadd_imm_s(frame, i64::from(BELOW_KERNEL));
-    copy_words(cx, (frame, UC_SIGMASK), (kframe, K_UC_SIGMASK), 1);
-    copy_words(cx, (frame, UC_STACK), (kframe, K_UC_STACK), 3);
-    copy_words(cx, (frame, SP), (kframe, K_UC_SP), 1);
-    if cx.call(rt_sigreturn.func, &[kframe])?.is_none() {
-        return Ok(());
-    }
+    copy_words(cx, (frame, UC_SIGMASK), (kframe, K_UC_SIGMASK), 1)?;
+    copy_words(cx, (frame, UC_STACK), (kframe, K_UC_STACK), 3)?;
+    copy_words(cx, (frame, SP), (kframe, K_UC_SP), 1)?;
+    cx.call(rt_sigreturn.func, &[kframe])?;
     for reg in 0..31u8 {
-        let value = load(cx, I64, frame, reg_offset(REGS, reg, 8));
+        let value = load(cx, I64, frame, reg_offset(REGS, reg, 8))?;
         cx.global_set(Layout::x_global(reg), value)?;
     }
-    let nzcv = load(cx, I64, frame, PSTATE);
+    let nzcv = load(cx, I64, frame, PSTATE)?;
     let nzcv = cx.builder.ins().band_imm_s(nzcv, NZCV_MASK as i64);
     cx.global_set(Layout::NZCV, nzcv)?;
     // A handler that removed the record from the list left the registers of it as they are.
-    let magic = load(cx, I32, frame, FPSIMD);
+    let magic = load(cx, I32, frame, FPSIMD)?;
     let has_fpsimd = cx.builder.ins().icmp_imm_s(cranelift_codegen::ir::condcodes::IntCC::Equal, magic, FPSIMD_MAGIC);
     let restore = cx.builder.create_block();
     let rest = cx.builder.create_block();
     cx.builder.ins().brif(has_fpsimd, restore, &[], rest, &[]);
     cx.builder.switch_to_block(restore);
     for (global, offset, mask) in [(Layout::FPSR, FPSR, FPSR_MASK), (Layout::FPCR, FPCR, FPCR_MASK)] {
-        let value = load(cx, I32, frame, offset);
+        let value = load(cx, I32, frame, offset)?;
         let value = cx.builder.ins().uextend(I64, value);
         let value = cx.builder.ins().band_imm_s(value, mask as i64);
         cx.global_set(global, value)?;
     }
     for reg in 0..32u8 {
-        let value = load(cx, I8X16, frame, reg_offset(VREGS, reg, 16));
+        let value = load(cx, I8X16, frame, reg_offset(VREGS, reg, 16))?;
         cx.global_set(Layout::v_global(reg), value)?;
     }
     cx.builder.ins().jump(rest, &[]);
     cx.builder.switch_to_block(rest);
     let none = cx.builder.ins().iconst(I64, -1);
     cx.global_set(Layout::RESERVED_ADDR, none)?;
-    let pc = load(cx, I64, frame, PC);
+    let pc = load(cx, I64, frame, PC)?;
     let pc = aligned(cx, pc);
     // Last: the frame is found through it.
-    let sp = load(cx, I64, frame, SP);
+    let sp = load(cx, I64, frame, SP)?;
     cx.global_set(Layout::SP, sp)?;
 
     // The mask just restored may let through a signal that the handler's mask held back.
-    let Some(pending) = kernel_block_load(cx, I32, KB_SIGNAL_PENDING)? else { return Ok(()) };
+    let pending = kernel_block_load(cx, I32, KB_SIGNAL_PENDING)?;
     let more = cx.builder.create_block();
     let done = cx.builder.create_block();
     cx.builder.ins().brif(pending, more, &[], done, &[]);
     cx.builder.switch_to_block(more);
     cx.return_call(layout.signals.deliver_func, &[pc])?;
     cx.builder.switch_to_block(done);
-    cx.return_(&[pc]);
+    cx.return_(&[pc])?;
     cx.builder.seal_all_blocks();
     Ok(())
 }
@@ -264,7 +263,7 @@ impl Lower<'_, '_, '_, '_> {
     /// Fills the blocks the engine's preemption checks branch to when the kernel asked for a
     /// signal poll (`docs/abi.md` §10.2): the one of the check at function entry, and one for
     /// each loop header.
-    pub(super) fn polls(&mut self) -> WasmResult<()> {
+    pub(super) fn polls(&mut self) -> Build<()> {
         if let Some(poll) = self.cx.entry_poll() {
             self.cx.builder.set_cold_block(poll);
             self.cx.builder.switch_to_block(poll);

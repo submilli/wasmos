@@ -35,6 +35,11 @@ pub(super) struct Stack {
 // ensures.
 unsafe impl Send for Stack {}
 
+// SAFETY: a shared reference to a `Stack` does nothing with its fiber: `switch_in` takes
+// `&mut self`, and what else there is consumes the stack or drops it. So a thread of the
+// engine can be shared between host threads here as it can where a stack is a mapping.
+unsafe impl Sync for Stack {}
+
 /// The fiber this thread is running, which the SDK reads from the thread's block with a
 /// macro (`GetCurrentFiber`: the `FiberData` field of `NT_TIB`, at offset 0x20).
 #[cfg(target_arch = "x86_64")]
@@ -66,8 +71,12 @@ fn current_fiber() -> *mut c_void {
     fiber
 }
 
+/// What is kept of a stack nothing runs on any more: nothing, on this system, where a stack
+/// is the fiber made for its function. There is no value of this type.
+pub(crate) enum Spare {}
+
 impl Stack {
-    pub(super) fn new(size: usize, shared: &Arc<Shared>) -> io::Result<Self> {
+    pub(super) fn new(size: usize, shared: &Arc<Shared>, _spare: Option<Spare>) -> io::Result<Self> {
         let data = Arc::as_ptr(shared).cast::<c_void>();
         // SAFETY: `main` is a fiber's start routine, and `data` stays valid for as long as
         // the fiber can run: the `Coroutine` that owns it holds the `Arc`.
@@ -75,8 +84,13 @@ impl Stack {
         NonNull::new(fiber).map(|fiber| Self { fiber }).ok_or_else(io::Error::last_os_error)
     }
 
+    /// Nothing of a fiber is for another: it is deleted.
+    pub(super) fn into_spare(self) -> Option<Spare> {
+        None
+    }
+
     /// Runs the coroutine until it switches back.
-    pub(super) fn switch_in(&self, shared: &Shared) -> io::Result<()> {
+    pub(super) fn switch_in(&mut self, shared: &Shared) -> io::Result<()> {
         // SAFETY: asks about the calling thread; changes nothing.
         let was_fiber = unsafe { IsThreadAFiber() } != 0;
         let parent = if was_fiber {

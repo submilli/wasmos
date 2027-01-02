@@ -160,6 +160,30 @@ impl Val {
     pub fn f64(value: f64) -> Self {
         Self::F64(value.to_bits())
     }
+
+    /// The value, if it is an `i32`.
+    pub fn i32(&self) -> Option<i32> {
+        match self {
+            Self::I32(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// The value, if it is an `i64`.
+    pub fn i64(&self) -> Option<i64> {
+        match self {
+            Self::I64(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// The function, if the value is a reference to one that is not null.
+    pub fn func(&self) -> Option<Func> {
+        match self {
+            Self::FuncRef(func) => *func,
+            _ => None,
+        }
+    }
 }
 
 impl From<i32> for Val {
@@ -181,12 +205,53 @@ impl From<u128> for Val {
 }
 
 /// One value in an array passed between the host and compiled code: 16 bytes, aligned
-/// (`layout::VALUE_SLOT`).
+/// (`layout::VALUE_SLOT`). A raw host function is given its values as these
+/// ([`RawVal`]).
+///
+/// Compiled code writes as many bytes as the value's type has and reads as many, so the
+/// bits above a value are whatever was there: an `i32` is the low half of
+/// [`u64`](Self::u64), an `f32` its bits there, a `v128` all of [`u128`](Self::u128).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Slot(pub(crate) [u64; 2]);
+pub struct Slot(pub(crate) [u64; 2]);
+
+/// A value as compiled code passes it to a raw host function
+/// ([`Func::new_raw`](crate::Func::new_raw)).
+pub type RawVal = Slot;
 
 const _: () = assert!(size_of::<Slot>() == wasmos_wasm_compile::layout::VALUE_SLOT as usize);
+
+/// How many values a call passes without asking the heap for them.
+const FEW: usize = 8;
+
+/// The values of one call, parameters or results: in the frame of whoever makes the call
+/// when they are few, which they nearly always are. A call is made millions of times a
+/// second, and an allocation for its values was a quarter of what one cost.
+pub(crate) enum Few<T> {
+    Here([T; FEW], usize),
+    Heap(Vec<T>),
+}
+
+impl<T: Copy> Few<T> {
+    /// `len` values, each `value`.
+    pub(crate) fn of(len: usize, value: T) -> Self {
+        if len <= FEW { Self::Here([value; FEW], len) } else { Self::Heap(vec![value; len]) }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Here(values, len) => values.get(..*len).unwrap_or(&[]),
+            Self::Heap(values) => values,
+        }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Here(values, len) => values.get_mut(..*len).unwrap_or(&mut []),
+            Self::Heap(values) => values,
+        }
+    }
+}
 
 impl Slot {
     pub(crate) fn of_in(store: &Store, value: &Val) -> Result<Self, Error> {
@@ -197,5 +262,33 @@ impl Slot {
     /// rest of the slot is whatever was there.
     pub(crate) fn get_in(&self, store: &Store, ty: ValType) -> Result<Val, Error> {
         Val::from_cell_in(store, ty, self.0)
+    }
+
+    /// The low 64 bits: an `i64` or the bits of an `f64`; an `i32` or the bits of an `f32`
+    /// in the low half.
+    pub fn u64(&self) -> u64 {
+        let [low, _] = self.0;
+        low
+    }
+
+    /// The low 32 bits: an `i32`, or the bits of an `f32`.
+    pub fn u32(&self) -> u32 {
+        (self.u64() & 0xffff_ffff) as u32
+    }
+
+    /// All 128 bits: a `v128`.
+    pub fn u128(&self) -> u128 {
+        let [low, high] = self.0;
+        u128::from(low) | u128::from(high).wrapping_shl(64)
+    }
+
+    /// Makes the value these 64 bits, with zeros above.
+    pub fn set_u64(&mut self, value: u64) {
+        self.0 = [value, 0];
+    }
+
+    /// Makes the value these 128 bits.
+    pub fn set_u128(&mut self, value: u128) {
+        self.0 = [value as u64, value.wrapping_shr(64) as u64];
     }
 }

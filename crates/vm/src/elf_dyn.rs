@@ -27,11 +27,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use wasmos_aarch64_aot::link;
-use wasmtime::{AsContext, AsContextMut, Func, Global, Module, ModuleExport, Ref, Store, Table};
+use wasmos_wasm_engine::{Extern, Func, Global, Table, ThreadCell, Val};
 
 use crate::dyn_code::{elf_of, with_code};
 use crate::elf_image::DIRECTORY_SHIFT;
-use crate::state::StoreData;
+use crate::fault::VmResult;
+use crate::proc_store::{Cx, Store};
 
 /// What a slot that generated code may be in is charged in a process without a directory:
 /// what it is in a directory, one function reference.
@@ -50,16 +51,31 @@ pub(crate) struct ElfDynamic {
     code: Arc<CodeMap>,
 }
 
-/// Where the register file of a thread is, its executable's `__a64_signal`, `(pc) -> pc`, and
-/// the address the executable makes an `svc` of generated code at (`link::SVC`).
+/// How generated code reaches the registers of the thread that runs it, and the two things
+/// it asks of the executable. The registers are globals of a thread, so these are the same
+/// for every thread of the process.
 #[derive(Clone)]
-pub(crate) enum Frames {
-    /// One for every thread: the threads of a dynamically linked process share their
-    /// instances (`elf_link`). Register `i` is global `i` of the executable.
-    Shared { signal: Func, svc: u64, registers: Arc<[Global]> },
-    /// What the instance of the calling thread exports: each thread of a statically linked
-    /// executable has one of its own. Register `link::REGISTERS.start + i` is export `i`.
-    Own { signal: ModuleExport, svc: ModuleExport, registers: Arc<[ModuleExport]> },
+pub(crate) struct Frames {
+    /// `a64.signal`: delivers what is pending to the thread.
+    pub(crate) signal: Func,
+    /// `a64.svc`: the address the executable makes a system call of its own at.
+    pub(crate) svc: u64,
+    /// Global `i` of the executable for each `i` below the end of the register file.
+    pub(crate) registers: Arc<[Global]>,
+    /// Where a thread has its value of each of them, for the ones that are thread-scoped:
+    /// found once, because the whole file is read and written at every entry of the host.
+    pub(crate) cells: Arc<[Option<ThreadCell>]>,
+}
+
+impl Frames {
+    pub(crate) fn new(store: &Store, signal: Func, svc: u64, registers: Vec<Global>) -> Self {
+        Self { signal, svc, cells: cells_of(store, &registers), registers: registers.into() }
+    }
+}
+
+/// The cell of each of `registers` that has one.
+pub(crate) fn cells_of(store: &wasmos_wasm_engine::Store, registers: &[Global]) -> Arc<[Option<ThreadCell>]> {
+    registers.iter().map(|global| global.thread_cell(store).ok().flatten()).collect()
 }
 
 /// Where generated code may be in a translated process: the slots of the directory that pages
@@ -146,107 +162,112 @@ impl ElfDynamic {
     }
 }
 
-/// Gives `store`, the process of a statically linked executable of translated AArch64 code
-/// that is `module` and has its code at `code`, what runs the code it generates. Nothing for
-/// a module without the exports for it, which is no such executable.
-pub(crate) fn run_static(store: &mut Store<StoreData>, module: &Module, code: &[(u64, u64)]) {
+/// Lets the statically linked executable in `store` run code it generates: `code` is where
+/// its own code is, which the interpreter never runs. The executable is the store's one
+/// instance ([`crate::state::StoreData::main_instance`]).
+pub(crate) fn run_static(store: &Store, kernel_block: Option<Global>, code: &[(u64, u64)]) -> VmResult<()> {
     let mut map = CodeMap::default();
     map.set_modules(code.iter().copied());
-    give_static(store, module, map);
+    give_static(store, kernel_block, map)
 }
 
-/// What a `fork` child of a statically linked executable needs to run its parent's generated
-/// code: where the parent had it. `None` for a process that runs none, or is not static.
-pub(crate) fn static_snapshot(store: &impl AsContext<Data = StoreData>) -> Option<Arc<CodeMap>> {
-    elf_of(store).filter(|elf| elf.directory.is_none()).map(|elf| Arc::clone(elf.code()))
+/// What a `fork` carries of a static executable's generated code to the child.
+pub(crate) fn static_snapshot(store: &Store) -> Option<Arc<CodeMap>> {
+    elf_of(store, |elf| elf.directory.is_none().then(|| Arc::clone(elf.code()))).flatten()
 }
 
-/// [`run_static`] for a `fork` child, with what its parent had (`static_snapshot`): its slots
-/// are claimed, and charged, again.
-pub(crate) fn restore_static(store: &mut Store<StoreData>, module: &Module, parent: &CodeMap) {
+/// [`run_static`] in the child of a `fork`, with the slots the parent's generated code had.
+pub(crate) fn restore_static(store: &Store, kernel_block: Option<Global>, parent: &CodeMap) -> VmResult<()> {
     let code = CodeMap { slots: BTreeSet::new(), modules: parent.modules.clone() };
-    give_static(store, module, code);
+    give_static(store, kernel_block, code)?;
     cover_slots(store, parent.slots());
+    Ok(())
 }
 
-fn give_static(store: &mut Store<StoreData>, module: &Module, code: CodeMap) {
-    let export = |name: &str| module.get_export_index(&format!("{}.{name}", link::MODULE));
-    let (Some(signal), Some(svc)) = (export(link::SIGNAL), export(link::SVC)) else { return };
-    let registers: Option<Arc<[ModuleExport]>> =
-        link::REGISTERS.map(|global| export(&link::register_name(global))).collect();
-    let Some(registers) = registers else { return };
-    let enter = crate::dyncall::bind_a64_elf(store);
-    let elf = ElfDynamic { directory: None, enter, frames: Frames::Own { signal, svc, registers }, code: Arc::new(code) };
-    with_code(store, |code| code.set_elf(elf));
-}
-
-/// Makes a jump to `slot` of the directory reach `enter`: the slot gets it if it holds
-/// nothing, and one that holds a module's entry passes addresses that module has no code for
-/// on to it. The directory grows to have the slot; where it cannot, a jump there traps as it
-/// did. A process without a directory reaches `enter` from every address its tables do not
-/// have, and the slot is charged as one of a directory is (`StoreBudgetLimiter::table_growing`).
-fn claim(store: &mut impl AsContextMut<Data = StoreData>, directory: Option<Table>, enter: Func, slot: u64) -> bool {
-    let Some(directory) = directory else {
-        return store.as_context_mut().data_mut().limiter_mut().hold(SLOT_CHARGE, "generated_code_slot");
+fn give_static(store: &Store, kernel_block: Option<Global>, code: CodeMap) -> VmResult<()> {
+    let Some(exe) = store.data().main_instance() else { return Ok(()) };
+    let export = |name: &str| exe.export(store, &format!("{}.{name}", link::MODULE)).ok().flatten();
+    let global = |name: &str| match export(name) {
+        Some(Extern::Global(global)) => Some(global),
+        _ => None,
     };
-    let size = directory.size(&mut *store);
+    let (Some(Extern::Func(signal)), Some(svc)) = (export(link::SIGNAL), global(link::SVC)) else { return Ok(()) };
+    // The address of the `svc` slot is the same for every thread.
+    let Some(svc) = svc.get(store).ok().and_then(|svc| svc.i64()).map(i64::cast_unsigned) else { return Ok(()) };
+    // Global 0 is the kernel block the executable imports; the registers follow it.
+    let registers: Option<Vec<Global>> =
+        kernel_block.into_iter().map(Some).chain(link::REGISTERS.map(|reg| global(&link::register_name(reg)))).collect();
+    let Some(registers) = registers.filter(|all| all.len() == link::REGISTERS.end as usize) else { return Ok(()) };
+    let enter = crate::dyncall::bind_a64_elf(store)?;
+    let frames = Frames::new(store, signal, svc, registers);
+    let elf = ElfDynamic { directory: None, enter, frames, code: Arc::new(code) };
+    with_code(store, |code| code.set_elf(elf));
+    Ok(())
+}
+
+/// Makes slot `slot` of the process's directory lead to generated code, if nothing of a
+/// module's is there. Without a directory the slot is only counted against the process.
+fn claim(cx: &impl Cx, directory: Option<Table>, enter: Func, slot: u64) -> bool {
+    let Some(directory) = directory else {
+        return cx.data().limiter().hold(SLOT_CHARGE, "generated_code_slot");
+    };
+    let store = cx.engine_store();
+    let Ok(size) = directory.size(store) else { return false };
     if slot >= size {
         let more = slot.saturating_sub(size).saturating_add(1);
-        if directory.grow(&mut *store, more, Ref::Func(None)).is_err() {
+        if !matches!(directory.grow(store, more, Val::FuncRef(None)), Ok(Some(_))) {
             return false;
         }
     }
-    match directory.get(&mut *store, slot) {
-        Some(Ref::Func(None)) => directory.set(&mut *store, slot, Ref::Func(Some(enter))).is_ok(),
-        Some(Ref::Func(Some(_))) => true,
+    match directory.get(store, slot) {
+        Ok(Val::FuncRef(None)) => directory.set(store, slot, Val::FuncRef(Some(enter))).is_ok(),
+        Ok(Val::FuncRef(Some(_))) => true,
         _ => false,
     }
 }
 
-/// The process has executable pages at `[addr, addr + len)` now. Where the directory has no
-/// module's code for them, a jump there runs what they hold. Nothing in a process that is
-/// not one of translated AArch64 code.
-pub(crate) fn cover(store: &mut impl AsContextMut<Data = StoreData>, addr: u64, len: u64) {
+/// Pages of `[addr, addr + len)` became executable: code a process generates may be there.
+pub(crate) fn cover(cx: &impl Cx, addr: u64, len: u64) {
     let Some(last) = len.checked_sub(1).and_then(|more| addr.checked_add(more)) else { return };
-    cover_slots(store, addr >> DIRECTORY_SHIFT..=last >> DIRECTORY_SHIFT);
+    cover_slots(cx, addr >> DIRECTORY_SHIFT..=last >> DIRECTORY_SHIFT);
 }
 
-/// [`cover`] for slots of the directory: the ones a `fork` child has from its parent.
-pub(crate) fn cover_slots(store: &mut impl AsContextMut<Data = StoreData>, slots: impl IntoIterator<Item = u64>) {
-    let Some(elf) = elf_of(&*store) else { return };
-    let (directory, enter, held) = (elf.directory, elf.enter, Arc::clone(elf.code()));
+/// [`cover`] by the directory's slots.
+pub(crate) fn cover_slots(cx: &impl Cx, slots: impl IntoIterator<Item = u64>) {
+    let Some((directory, enter, held)) = elf_of(cx, |elf| (elf.directory, elf.enter, Arc::clone(elf.code()))) else {
+        return;
+    };
     let claimed: Vec<u64> = slots
         .into_iter()
         .filter(|slot| !held.slots.contains(slot))
-        .filter(|&slot| claim(store, directory, enter, slot))
+        .filter(|&slot| claim(cx, directory, enter, slot))
         .collect();
     if claimed.is_empty() {
         return;
     }
-    with_code(store, |code| {
+    with_code(cx, |code| {
         if let Some(elf) = code.elf_mut() {
             elf.change(|map| map.slots.extend(claimed));
         }
     });
 }
 
-/// The directory's slots `first..=last` were emptied, because the module whose code was there
-/// is gone: the ones that executable pages were made in reach `enter` again.
-pub(crate) fn refill(store: &mut impl AsContextMut<Data = StoreData>, first: u64, last: u64) {
-    let Some(elf) = elf_of(&*store) else { return };
-    let (directory, enter) = (elf.directory, elf.enter);
-    let slots: Vec<u64> = elf.code.slots.range(first..=last).copied().collect();
+/// Slots `first..=last` of the directory lost a module's entry: those that hold generated
+/// code lead to it again.
+pub(crate) fn refill(cx: &impl Cx, first: u64, last: u64) {
+    let Some((directory, enter, slots)) =
+        elf_of(cx, |elf| (elf.directory, elf.enter, elf.code.slots.range(first..=last).copied().collect::<Vec<u64>>()))
+    else {
+        return;
+    };
     for slot in slots {
-        claim(store, directory, enter, slot);
+        claim(cx, directory, enter, slot);
     }
 }
 
-/// The code of the process's modules is `ranges` now: generated code is never fetched there.
-pub(crate) fn set_modules(
-    store: &mut impl AsContextMut<Data = StoreData>,
-    ranges: impl IntoIterator<Item = (u64, u64)>,
-) {
-    with_code(store, |code| {
+/// Says where the modules' code is now.
+pub(crate) fn set_modules(cx: &impl Cx, ranges: impl IntoIterator<Item = (u64, u64)>) {
+    with_code(cx, |code| {
         if let Some(elf) = code.elf_mut() {
             elf.change(|map| map.set_modules(ranges));
         }

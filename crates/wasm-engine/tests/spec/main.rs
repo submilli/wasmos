@@ -298,7 +298,7 @@ fn testsuite_1_0() {
 /// loop, a safepoint page for every thread, source locations, and traps that capture.
 #[test]
 fn testsuite_with_the_embedders_mechanisms_on() {
-    let capture = Capture { registers: true, frames: 8, stack_words: 64 };
+    let capture = Capture { registers: true, frames: 8, stack_words: 64, top_words: 4 };
     let config =
         Config { safepoints: true, safepoint_page: true, locations: true, capture, ..Config::default() };
     run_suite(&TESTSUITE, &config);

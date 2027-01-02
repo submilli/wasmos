@@ -11,7 +11,7 @@ use wasmos_aarch64::Cpu;
 use wasmos_aarch64::decode::SP;
 use wasmos_abi::{Errno, RESTART_SYSCALL};
 use wasmos_kernel::syscall::dispatch::lookup_nr_handler;
-use wasmtime::Caller;
+use crate::proc_store::Caller;
 
 use super::super::Task;
 use super::super::callout::call_below;
@@ -21,14 +21,13 @@ use super::super::signals::{poll_func, signal_pending};
 use super::bridge::{X0, X8};
 use crate::linker::{run_syscall, try_fast_clock_syscall};
 use crate::os::Os;
-use crate::state::StoreData;
 
 /// Runs the handlers of the signals waiting for the thread, with `__stack_pointer` at the
 /// code's `sp`: a signal frame goes below everything the code has on the stack, and on the
 /// alternate stack only if `sp` is not already on it. Nothing of the hart changes.
 ///
 /// Without a poll this does nothing; the signal stays pending until WebAssembly code polls.
-pub(super) fn deliver(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu: &Cpu) -> wasmtime::Result<()> {
+pub(super) fn deliver(caller: &mut Caller<'_, '_>, os: &Os, task: Task, cpu: &Cpu) -> crate::fault::ExecResult<()> {
     match poll_func(caller, os, task.pid) {
         Some(poll) => call_below(caller, os, task.tid, cpu.x(SP), poll, &[], &mut []),
         None => Ok(()),
@@ -45,7 +44,7 @@ pub(super) fn deliver(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, c
 ///
 /// A call that forks returns with the thread unwinding. The hart is then past the `svc`
 /// with nothing written to `x0`, and [`forked`] finishes the call when the thread has rewound.
-pub(super) fn svc(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu: &mut Cpu) -> wasmtime::Result<Exit> {
+pub(super) fn svc(caller: &mut Caller<'_, '_>, os: &Os, task: Task, cpu: &mut Cpu) -> crate::fault::ExecResult<Exit> {
     let nr = u32::try_from(cpu.x(X8)).unwrap_or(u32::MAX);
     let args = [0_u8, 1, 2, 3, 4, 5].map(|arg| cpu.x(X0.saturating_add(arg)));
     if let Some(res) = try_fast_clock_syscall(caller, nr, &args) {
@@ -79,7 +78,7 @@ pub(super) fn svc(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu: 
 /// The return of an `svc` that forked, in the parent and in the child, for the hart [`svc`]
 /// left: the thread runs again and `x0` gets the result of `fork`. Then the handlers run if a
 /// signal is waiting, as after any other call.
-pub(super) fn forked(caller: &mut Caller<'_, StoreData>, os: &Os, task: Task, cpu: &mut Cpu) -> wasmtime::Result<()> {
+pub(super) fn forked(caller: &mut Caller<'_, '_>, os: &Os, task: Task, cpu: &mut Cpu) -> crate::fault::ExecResult<()> {
     let result = fork::finish(caller, os, task)?;
     cpu.set_x(X0, result.cast_unsigned());
     if signal_pending(caller, os, task)? {

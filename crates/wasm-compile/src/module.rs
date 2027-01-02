@@ -180,12 +180,33 @@ pub struct Extensions {
     /// the thread it runs on, not from the instance. Indices into [`ModuleDesc::globals`],
     /// imported or defined; sorted, each once, and each of a mutable global.
     pub thread_globals: Vec<u32>,
+    /// Imported thread-scoped globals `first..end` whose cells are one after the other in a
+    /// thread's block, in the order of their indices: what a module has that imports, in
+    /// their order, the thread-scoped globals another defines. Compiled code then reaches
+    /// each from the place of the first, and the runtime refuses to link the module with
+    /// globals that are not so (`docs/wasm-engine.md` §3.8). `None`: each has its own place.
+    pub thread_run: Option<(u32, u32)>,
+    /// Thread-scoped global `.0` is in cell `.1` of every thread's block: what an embedder
+    /// says that knows the order in which its stores are given their thread-scoped globals.
+    /// Compiled code then reaches that global, and the others whose cells are a known
+    /// distance from its cell (the run above, or the ones the module defines), at a
+    /// constant distance from the block, and the runtime refuses to instantiate the module
+    /// in a store where the global is in another cell (`docs/wasm-engine.md` §3.8).
+    /// `None`: every place is read from the instance.
+    pub thread_cell: Option<(u32, u32)>,
     /// The function compiled code calls at a safepoint when the embedder asked for a poll:
     /// imported or defined, of type `[] -> []`. `None`: code of this module runs no poll.
     pub poll: Option<u32>,
     /// The functions whose entry runs no poll, whatever was asked for: those that run
     /// before the thread is ready for one. Sorted, each once. Their loops still do.
     pub unpolled: Vec<u32>,
+    /// The tables whose active segments are not applied when the module is instantiated but
+    /// to each element when it is first called (`docs/wasm-engine.md` §4.4): what a module
+    /// with a table of very many functions, few of which an instance ever calls, says of
+    /// it. Each is a table of functions the module defines and does not export, so only an
+    /// indirect call of the module's own code reaches it, and every segment for it is a
+    /// list of functions at a constant offset that fits the table. Sorted, each once.
+    pub lazy_tables: Vec<u32>,
 }
 
 /// A module, but for the bodies of its functions.
@@ -246,6 +267,29 @@ impl ModuleDesc {
         self.types.get(usize::try_from(*ty).ok()?)
     }
 
+    /// Whether the segments of table `table` are applied as its elements are first called
+    /// ([`Extensions::lazy_tables`]).
+    pub fn is_lazy_table(&self, table: u32) -> bool {
+        self.extensions.lazy_tables.binary_search(&table).is_ok()
+    }
+
+    /// The segments of the tables that are filled lazily, in the order they would be
+    /// applied: the table, its first element the segment is for, the functions, and which
+    /// segment it is. A segment whose offset is no constant is left out, which validation
+    /// refuses.
+    pub fn lazy_segments(&self) -> impl Iterator<Item = (u32, u64, &[u32], usize)> {
+        self.elements.iter().enumerate().filter_map(|(at, segment)| {
+            let ElementKind::Active { table, offset } = &segment.kind else { return None };
+            let ElementItems::Funcs(funcs) = &segment.items else { return None };
+            let first = match offset.ops.as_slice() {
+                [ConstOp::I64Const(first)] => u64::try_from(*first).ok()?,
+                [ConstOp::I32Const(first)] => u64::from(first.cast_unsigned()),
+                _ => return None,
+            };
+            self.is_lazy_table(*table).then_some((*table, first, funcs.as_slice(), at))
+        })
+    }
+
     /// Whether the function with this index is imported.
     pub fn is_imported_func(&self, func: u32) -> bool {
         func < self.imported_funcs
@@ -287,6 +331,8 @@ impl ModuleDesc {
         funcs.retain(|func| !self.is_imported_func(*func));
         funcs.sort_unstable();
         funcs.dedup();
+        // A table of thousands of elements names few functions, and a layout keeps the list.
+        funcs.shrink_to_fit();
         funcs
     }
 

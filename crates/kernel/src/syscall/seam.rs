@@ -3,7 +3,7 @@
 //! Implements `docs/arch.md` §4.3, §4.4, and §5.2:
 //! - Every syscall handler is a plain synchronous function over [`SyscallCtx`] returning
 //!   [`SyscallOutcome::Done`], [`SyscallOutcome::Block`], or [`SyscallOutcome::Control`].
-//! - Handlers hold zero Wasmtime types and cannot suspend across a borrow of [`KernelState`]
+//! - Handlers hold no type of the engine's and cannot suspend across a borrow of [`KernelState`]
 //!   (Invariants I4, I5, I6).
 
 #![forbid(unsafe_code)]

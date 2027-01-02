@@ -9,17 +9,15 @@ use wasmos_abi::DYN_BASE;
 use wasmos_abi::syscalls::LINUX_MODULE;
 use wasmos_kernel::dylink::DylinkMetadata;
 use wasmos_kernel::signal::SIGSEGV;
-use wasmtime::{
-    Extern, Func, FuncType, Global, GlobalType, Instance, Memory, Module, Mutability, Ref, Store,
-    Table, TypedFunc, Val, ValType,
-};
+use wasmos_wasm_engine::{Extern, Func, FuncType, Global, GlobalType, Instance, Memory, Module, Table, Val, ValType};
 
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{
     HostTrap, VmResult, classify_instantiation_error, classify_resource_error,
 };
 use crate::memory::write_guest;
-use crate::state::{DynamicProcessVm, LoadedDso, StoreData};
+use crate::proc_store::{Store, host_func};
+use crate::state::{DynamicProcessVm, LoadedDso};
 
 pub(super) fn is_synthetic_linker_export(name: &str) -> bool {
     matches!(
@@ -49,97 +47,84 @@ pub(super) struct DsoTlsExports {
     pub(super) tls_base: Option<Global>,
     pub(super) tls_size: u64,
     pub(super) tls_align: u64,
-    pub(super) init_tls_fn: Option<TypedFunc<i64, ()>>,
-    pub(super) apply_global_tls_relocs_fn: Option<TypedFunc<(), ()>>,
+    pub(super) init_tls_fn: Option<Func>,
+    pub(super) apply_global_tls_relocs_fn: Option<Func>,
 }
 
 pub(super) fn func_types_equal(a: &FuncType, b: &FuncType) -> bool {
-    a.params().len() == b.params().len()
-        && a.results().len() == b.results().len()
-        && a.params().zip(b.params()).all(|(x, y)| ValType::eq(&x, &y))
-        && a.results()
-            .zip(b.results())
-            .all(|(x, y)| ValType::eq(&x, &y))
+    a == b
 }
 
 pub(super) fn get_or_insert_got_global(
-    store: &mut Store<StoreData>,
+    store: &Store,
     map: &mut BTreeMap<String, Global>,
     sym_name: &str,
+    per_thread: bool,
 ) -> VmResult<Global> {
     if let Some(&existing) = map.get(sym_name) {
         return Ok(existing);
     }
-    let created = Global::new(
-        &mut *store,
-        GlobalType::new(ValType::I64, Mutability::Var),
-        Val::I64(0),
-    )
+    let ty = GlobalType { content: ValType::I64, mutable: true };
+    let created = match per_thread {
+        true => Global::new_thread_scoped(store, ty, Val::I64(0)),
+        false => Global::new(store, ty, Val::I64(0)),
+    }
     .map_err(classify_resource_error)?;
     map.insert(sym_name.to_string(), created);
     Ok(created)
 }
 
 pub(super) fn make_got_func_trampoline(
-    store: &mut Store<StoreData>,
+    store: &Store,
     fty: FuncType,
     got_g: Global,
     tab: Table,
-    _sym_name: &str,
-) -> Func {
+) -> VmResult<Func> {
     let expected_ty = fty.clone();
-    Func::new(&mut *store, fty, move |mut caller, args, results| {
-        let slot_i64 = got_g.get(&mut caller).i64().unwrap_or(0);
-        let slot = u64::from_ne_bytes(slot_i64.to_ne_bytes());
+    host_func(store, fty, move |caller, args, results| {
+        // A `GOT.func` entry is one value for the whole process.
+        let slot = got_g.get(caller.store())?.i64().unwrap_or(0).cast_unsigned();
         if slot == 0 {
             return Err(HostTrap::FaultSignal(SIGSEGV).into());
         }
-        let Some(Ref::Func(Some(target))) = tab.get(&mut caller, slot) else {
+        let Ok(Val::FuncRef(Some(target))) = tab.get(caller.store(), slot) else {
             return Err(HostTrap::FaultSignal(SIGSEGV).into());
         };
-        if !func_types_equal(&target.ty(&caller), &expected_ty) {
+        if target.ty(caller.store())? != expected_ty {
             return Err(HostTrap::FaultSignal(SIGSEGV).into());
         }
-        target.call_on_fiber(&mut caller, args, results)
+        for (slot, value) in results.iter_mut().zip(caller.call(target, args)?) {
+            *slot = value;
+        }
+        Ok(())
     })
+    .map_err(classify_resource_error)
 }
 
 pub(super) fn extract_dso_tls_exports(
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     instance: &Instance,
 ) -> DsoTlsExports {
-    let tls_base = match instance.get_export(&mut *store, "__tls_base") {
-        Some(Extern::Global(g)) => {
-            let ty = g.ty(&*store);
-            (ty.mutability() == Mutability::Var && matches!(ty.content(), ValType::I64))
-                .then_some(g)
-        }
+    let global = |store: &Store, name: &str| match instance.export(store, name) {
+        Ok(Some(Extern::Global(g))) => Some(g),
         _ => None,
     };
-    let tls_size = match instance.get_export(&mut *store, "__tls_size") {
-        Some(Extern::Global(g)) => {
-            u64::from_ne_bytes(g.get(&mut *store).i64().unwrap_or(0).to_ne_bytes())
-        }
-        _ => 0,
+    let tls_base =
+        global(store, "__tls_base").filter(|g| g.ty(store).is_ok_and(|ty| ty.mutable && ty.content == ValType::I64));
+    // The size and the alignment of a module's TLS block are constants of the module.
+    let word = |store: &Store, name: &str| global(store, name).and_then(|g| g.get(store).ok()?.i64());
+    let tls_size = word(store, "__tls_size").unwrap_or(0).cast_unsigned();
+    let tls_align = word(store, "__tls_align").unwrap_or(16).cast_unsigned().max(16);
+    let func = |store: &Store, name: &str, params: &[ValType]| {
+        let func = instance.func(store, name).ok()??;
+        func.ty(store).is_ok_and(|ty| ty.params() == params && ty.results().is_empty()).then_some(func)
     };
-    let tls_align = match instance.get_export(&mut *store, "__tls_align") {
-        Some(Extern::Global(g)) => {
-            u64::from_ne_bytes(g.get(&mut *store).i64().unwrap_or(16).to_ne_bytes()).max(16)
-        }
-        _ => 16,
-    };
-    let init_tls_fn = instance
-        .get_typed_func::<i64, ()>(&mut *store, "__wasm_init_tls")
-        .ok();
-    let apply_global_tls_relocs_fn = instance
-        .get_typed_func::<(), ()>(&mut *store, "__wasm_apply_global_tls_relocs")
-        .ok();
     DsoTlsExports {
         tls_base,
         tls_size,
         tls_align,
-        init_tls_fn,
-        apply_global_tls_relocs_fn,
+        init_tls_fn: func(store, "__wasm_init_tls", &[ValType::I64]),
+        apply_global_tls_relocs_fn: func(store, "__wasm_apply_global_tls_relocs", &[]),
     }
 }
 
@@ -149,28 +134,27 @@ pub(super) type ExportMaps = (
 );
 
 pub(super) fn collect_dso_exports(
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     module: &Module,
     dylink: &DylinkMetadata,
     instance: &Instance,
 ) -> ExportMaps {
     let mut exported_funcs = BTreeMap::new();
     let mut exported_data = BTreeMap::new();
-    let export_names: Vec<String> = module.exports().map(|e| e.name().to_string()).collect();
+    let export_names: Vec<String> = module.exports().iter().map(|e| e.name.clone()).collect();
     for name in export_names {
         if is_synthetic_linker_export(&name) {
             continue;
         }
         let is_weak = dylink.is_weak_export(&name);
         let is_tls = dylink.is_tls_export(&name);
-        match instance.get_export(&mut *store, &name) {
+        match instance.export(store, &name).ok().flatten() {
             Some(Extern::Func(f)) => {
                 exported_funcs.insert(name, (f, is_weak));
             }
-            Some(Extern::Global(g)) if g.ty(&*store).mutability() == Mutability::Const => {
-                if let Some(off_i64) = g.get(&mut *store).i64() {
-                    let off_u64 = u64::from_ne_bytes(off_i64.to_ne_bytes());
-                    exported_data.insert(name, (off_u64, is_weak, is_tls));
+            Some(Extern::Global(g)) if g.ty(store).is_ok_and(|ty| !ty.mutable) => {
+                if let Some(off) = g.get(store).ok().and_then(|off| off.i64()) {
+                    exported_data.insert(name, (off.cast_unsigned(), is_weak, is_tls));
                 }
             }
             _ => {}
@@ -178,10 +162,11 @@ pub(super) fn collect_dso_exports(
     }
     let has_sys_dlclose = module
         .imports()
-        .any(|imp| imp.module() == LINUX_MODULE && imp.name() == "SYS_dlclose");
+        .iter()
+        .any(|imp| imp.module == LINUX_MODULE && imp.name == "SYS_dlclose");
     if !has_sys_dlclose && exported_funcs.contains_key("__submilli_thread_start") {
         if let Some((orig_fn, is_weak)) = exported_funcs.get("dlclose").copied() {
-            let shim = crate::linker::make_libc_dlclose_shim(store, orig_fn);
+            let shim = super::dlclose_shim::make_libc_dlclose_shim(store, orig_fn);
             exported_funcs.insert("dlclose".to_string(), (shim, is_weak));
         }
     }
@@ -192,7 +177,7 @@ pub(super) fn collect_dso_exports(
 /// for an existing entry referencing the exact same Wasm function `func`, so `GOT.func` and
 /// `dlsym` preserve canonical C function-pointer identity (`(void*)fn == dlsym(h, "fn")`).
 pub(super) fn find_elem_table_slot(
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     table: Table,
     dso: &LoadedDso,
     func: Func,
@@ -200,20 +185,13 @@ pub(super) fn find_elem_table_slot(
     if dso.table_size == 0 {
         return None;
     }
-    let want_raw = func.to_raw(&mut *store);
+    // A function of a store has one handle, whatever it was read from.
     let end = dso.table_base.saturating_add(dso.table_size);
-    for slot in dso.table_base..end {
-        if let Some(Ref::Func(Some(existing))) = table.get(&mut *store, slot) {
-            if existing.to_raw(&mut *store) == want_raw {
-                return Some(slot);
-            }
-        }
-    }
-    None
+    (dso.table_base..end).find(|&slot| matches!(table.get(store, slot), Ok(Val::FuncRef(Some(existing))) if existing == func))
 }
 
-pub(super) async fn ensure_func_table_slot(
-    store: &mut Store<StoreData>,
+pub(super) fn ensure_func_table_slot(
+    store: &mut Store,
     dyn_state: &mut DynamicProcessVm,
     def_idx: usize,
     sym_name: &str,
@@ -228,12 +206,7 @@ pub(super) async fn ensure_func_table_slot(
             return Ok(elem_slot);
         }
     }
-    if table.size(&*store) >= DYN_BASE {
-        return Err(GuestFault::enoexec("Indirect function table reached DYN_BASE").into());
-    }
-    let slot = table
-        .grow(&mut *store, 1, Ref::Func(Some(func)))
-        .map_err(classify_resource_error)?;
+    let slot = grow_table(store, table, 1, Some(func))?;
     if let Some(dso) = dyn_state.modules.get_mut(def_idx) {
         dso.func_slots.insert(sym_name.to_string(), slot);
     }
@@ -241,6 +214,19 @@ pub(super) async fn ensure_func_table_slot(
         .extra_table_slots
         .push((slot, def_idx, sym_name.to_string()));
     Ok(slot)
+}
+
+/// Grows the process's function table by `more` elements of `init` and returns where they
+/// start. The table ends below `DYN_BASE`, where addresses of generated code begin.
+pub(super) fn grow_table(store: &Store, table: Table, more: u64, init: Option<Func>) -> VmResult<u64> {
+    let full = || GuestFault::enoexec("Indirect function table reached DYN_BASE");
+    let size = table.size(store).map_err(KernelBug::Engine)?;
+    if size.checked_add(more).is_none_or(|end| end >= DYN_BASE) {
+        return Err(full().into());
+    }
+    let old = table.grow(store, more, Val::FuncRef(init)).map_err(classify_resource_error)?;
+    // The store's limiter refuses a table that the budget has no room for.
+    old.ok_or_else(|| crate::fault::classify_store_resource_refusal(store))
 }
 
 pub(super) fn wire_deps_and_build_search_order(
@@ -292,8 +278,8 @@ pub(super) fn wire_deps_and_build_search_order(
     combined_order
 }
 
-pub(super) async fn patch_got_globals_and_apply_relocs(
-    store: &mut Store<StoreData>,
+pub(super) fn patch_got_globals_and_apply_relocs(
+    store: &mut Store,
     dyn_state: &mut DynamicProcessVm,
     combined_order: &[usize],
     cur_thread_tls_bases: &[i64],
@@ -319,15 +305,14 @@ pub(super) async fn patch_got_globals_and_apply_relocs(
                 None,
                 sym_name,
                 got_g,
-            )
-            .await?;
+            )?;
         }
         let got_func_keys: Vec<(String, Global)> = dyn_state
             .got_func
             .iter()
             .map(|(k, &g)| (k.clone(), g))
             .collect();
-        patch_got_func_entries(store, dyn_state, &global_order, got_func_keys).await?;
+        patch_got_func_entries(store, dyn_state, &global_order, got_func_keys)?;
     }
 
     // Patch per-DSO local GOTs for newly loaded `RTLD_LOCAL` DSOs only, using `combined_order`
@@ -356,50 +341,39 @@ pub(super) async fn patch_got_globals_and_apply_relocs(
                 Some(owner_idx),
                 sym_name,
                 got_g,
-            )
-            .await?;
+            )?;
         }
-        patch_got_func_entries(store, dyn_state, combined_order, local_func).await?;
+        patch_got_func_entries(store, dyn_state, combined_order, local_func)?;
     }
 
     for idx in start_idx..dyn_state.modules.len() {
         let inst_opt = dyn_state.modules.get(idx).map(|m| m.instance);
         if let Some(inst) = inst_opt {
-            if let Ok(reloc_fn) =
-                inst.get_typed_func::<(), ()>(&mut *store, "__wasm_apply_data_relocs")
-            {
-                reloc_fn
-                    .call_async(&mut *store, ())
-                    .await
-                    .map_err(|e| classify_instantiation_error(store, e))?;
+            if let Ok(Some(reloc_fn)) = inst.func(store, "__wasm_apply_data_relocs") {
+                store.call(reloc_fn, &[]).map_err(|e| classify_instantiation_error(store, e))?;
             }
         }
     }
     Ok(())
 }
 
-async fn patch_got_func_entries(
-    store: &mut Store<StoreData>,
+fn patch_got_func_entries(
+    store: &mut Store,
     dyn_state: &mut DynamicProcessVm,
     search_order: &[usize],
     entries: Vec<(String, Global)>,
 ) -> VmResult<()> {
     for (sym_name, got_g) in entries {
         if let Some((def_idx, func)) = dyn_state.resolve_func_in_order(&sym_name, search_order) {
-            let slot = ensure_func_table_slot(store, dyn_state, def_idx, &sym_name, func).await?;
-            got_g
-                .set(
-                    &mut *store,
-                    Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())),
-                )
-                .map_err(KernelBug::Engine)?;
+            let slot = ensure_func_table_slot(store, dyn_state, def_idx, &sym_name, func)?;
+            store.set_global(got_g, Val::I64(slot.cast_signed())).map_err(KernelBug::Engine)?;
         }
     }
     Ok(())
 }
 
-async fn patch_single_got_mem(
-    store: &mut Store<StoreData>,
+fn patch_single_got_mem(
+    store: &mut Store,
     dyn_state: &mut DynamicProcessVm,
     search_order: &[usize],
     cur_thread_tls_bases: &[i64],
@@ -414,12 +388,7 @@ async fn patch_single_got_mem(
             let tbase_i64 = cur_thread_tls_bases.get(def_idx).copied().unwrap_or(0);
             let tbase_u64 = u64::from_ne_bytes(tbase_i64.to_ne_bytes());
             let addr = tbase_u64.wrapping_add(offset);
-            got_g
-                .set(
-                    &mut *store,
-                    Val::I64(i64::from_ne_bytes(addr.to_ne_bytes())),
-                )
-                .map_err(KernelBug::Engine)?;
+            store.set_global(got_g, Val::I64(addr.cast_signed())).map_err(KernelBug::Engine)?;
             let already_tracked = dyn_state
                 .tls_got_relocs
                 .iter()
@@ -433,28 +402,18 @@ async fn patch_single_got_mem(
             }
         } else if let Some(def_dso) = dyn_state.modules.get(def_idx) {
             let addr = def_dso.mem_base.wrapping_add(offset);
-            got_g
-                .set(
-                    &mut *store,
-                    Val::I64(i64::from_ne_bytes(addr.to_ne_bytes())),
-                )
-                .map_err(KernelBug::Engine)?;
+            store.set_global(got_g, Val::I64(addr.cast_signed())).map_err(KernelBug::Engine)?;
         }
     } else if let Some((def_idx, func)) = dyn_state.resolve_func_in_order(&sym_name, search_order) {
         // Rarely, a C symbol imported as data (`GOT.mem`) is actually a function pointer.
-        let slot = ensure_func_table_slot(store, dyn_state, def_idx, &sym_name, func).await?;
-        got_g
-            .set(
-                &mut *store,
-                Val::I64(i64::from_ne_bytes(slot.to_ne_bytes())),
-            )
-            .map_err(KernelBug::Engine)?;
+        let slot = ensure_func_table_slot(store, dyn_state, def_idx, &sym_name, func)?;
+        store.set_global(got_g, Val::I64(slot.cast_signed())).map_err(KernelBug::Engine)?;
     }
     Ok(())
 }
 
 pub(super) fn store_write_bytes(
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     mem: Memory,
     addr: u64,
     bytes: &[u8],

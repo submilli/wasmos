@@ -29,9 +29,9 @@ Embed WasmOS directly inside Python and Node.js / TypeScript applications (`mode
 
 ## Isolation & Trust Guidance (`docs/arch.md` §13.2)
 
-- **One `Host` process is one trust domain.** All OSes running inside one `EmbeddedHost` (or one `wasmosd` process) share a single host address space. They are isolated from each other by Wasmtime's sandbox, enforced 64 KiB page-permission tables (`wasmos-hostmem`), independent VFS namespaces, independent network namespaces and `NetPolicy` rules, and per-OS `MemoryBudget` / `pids_max` limits.
+- **One `Host` process is one trust domain.** All OSes running inside one `EmbeddedHost` (or one `wasmosd` process) share a single host address space. They are isolated from each other by the Wasm engine's sandbox, enforced 64 KiB page-permission tables (`wasmos-hostmem`), independent VFS namespaces, independent network namespaces and `NetPolicy` rules, and per-OS `MemoryBudget` / `pids_max` limits.
 - **Same tenant:** Reuse one `Host` and one `PreparedImage` across many concurrent OSes so compiled modules (`ModuleCache`) and unpacked rootfs entries (`Arc<[u8]>`) are shared in memory.
-- **Mutually untrusting tenants:** Run one host process per tenant, because there is no hardware/OS process boundary between OSes inside the same host address space and Wasmtime's Spectre mitigations do not claim to separate mutually hostile tenants.
+- **Mutually untrusting tenants:** Run one host process per tenant, because there is no hardware/OS process boundary between OSes inside the same host address space and the engine does not harden compiled code against Spectre.
 
 ---
 

@@ -6,18 +6,23 @@
 //! should come back to, calls, and puts the results into the array. The *host trampoline* is
 //! the code of a host function: compiled code calls it like any function, and it puts the
 //! arguments into an array and calls the runtime.
+//!
+//! There is also one piece of code that belongs to no type: what compiled code calls for the
+//! slow half of a safepoint (`Compiler::safepoint_call`).
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     self, types, AbiParam, BlockArg, BlockCall, ExceptionTableData, ExceptionTableItem,
     InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind, Value,
 };
+use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
-use crate::artifact::Trampolines;
+use crate::artifact::{Trampoline, TrampolineKind};
 use crate::compiler::Compiler;
 use crate::error::CompileError;
-use crate::layout::{host, thread, VALUE_SLOT};
+use crate::layout::{builtin, func_ref, host, instance, safepoint, thread, VALUE_SLOT};
 use crate::link;
 use crate::translate::{uses_ret_ptr, value_type, wasm_signature};
 use crate::trap::TrapCode;
@@ -62,18 +67,89 @@ fn store_values(
 }
 
 impl Compiler {
-    /// Compiles the two trampolines of a function type.
-    pub fn trampolines(&self, ty: &FuncType) -> Result<Trampolines, CompileError> {
+    /// Compiles one of the two trampolines of a function type. They are asked for apart
+    /// because few types need both: the host calls functions of a few types, and is
+    /// called through functions of others.
+    pub fn trampoline(&self, ty: &FuncType, kind: TrampolineKind) -> Result<Trampoline, CompileError> {
         let mut ctx = Context::new();
         let mut builder_ctx = FunctionBuilderContext::new();
-        self.entry_trampoline(ty, &mut ctx, &mut builder_ctx)?;
-        let entry = self.emit(&mut ctx)?;
-        ctx.clear();
-        self.host_trampoline(ty, &mut ctx, &mut builder_ctx)?;
-        let host = self.emit(&mut ctx)?;
-        let linked = link::link(&[entry, host], |_| None, self.call_reach())?;
-        let offset = |index: usize| linked.offsets.get(index).copied().ok_or(BROKEN);
-        Ok(Trampolines { entry: offset(0)?, host: offset(1)?, code: linked.code })
+        match kind {
+            TrampolineKind::Entry => self.entry_trampoline(ty, &mut ctx, &mut builder_ctx)?,
+            TrampolineKind::Host => self.host_trampoline(ty, &mut ctx, &mut builder_ctx)?,
+        }
+        let body = self.emit(&mut ctx)?;
+        let linked = link::link(&[body], |_| None, self.call_reach())?;
+        let at = linked.offsets.first().copied().ok_or(BROKEN)?;
+        Ok(Trampoline { at, code: linked.code })
+    }
+
+    /// Compiles the slow half of a safepoint as compiled code calls it
+    /// (`docs/wasm-engine.md` §3.7): `fn(instance context, thread context, can poll, poll
+    /// function)`, in the convention whose callee preserves every register. It calls the
+    /// builtin, which is a function of the host's and preserves what the host's convention
+    /// says, and leaves the answer in the thread's context, since this convention returns
+    /// nothing. If the answer is a poll and the last argument is not zero, it is the
+    /// address of the record of the function to run, of type `[] -> []`, which is called
+    /// here, with the context of its record.
+    ///
+    /// That is what keeps a safepoint from costing the function around it: a value that is
+    /// alive across an ordinary call has to be in a register the callee preserves, which
+    /// the function then saves and restores each time it is called, whether or not the
+    /// call, which is out of line and almost never made, is. The poll is a call of that
+    /// kind too, which is why it is made from here.
+    ///
+    /// An exception the poll function throws passes this frame as it passes any frame
+    /// without a handler, to the handler of the call that came here if it has one.
+    pub fn safepoint_call(&self) -> Result<Trampoline, CompileError> {
+        let ptr = self.isa().pointer_type();
+        let mut ctx = Context::new();
+        let mut builder_ctx = FunctionBuilderContext::new();
+        let mut sig = Signature::new(CallConv::PreserveAll);
+        let (address, flag) = (AbiParam::new(ptr), AbiParam::new(types::I32));
+        sig.params.extend([address, address, flag, address]);
+        let mut slow = Signature::new(self.isa().default_call_conv());
+        slow.params.extend([address, address, flag]);
+        slow.returns.push(flag);
+        ctx.func.signature = sig;
+
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
+        let block0 = b.create_block();
+        b.append_block_params_for_function_params(block0);
+        b.switch_to_block(block0);
+        b.seal_block(block0);
+        let &[context, thread_ctx, can_poll, record] = b.block_params(block0) else {
+            return Err(BROKEN);
+        };
+        let plain = MemFlagsData::trusted();
+        let at = builtin::SAFEPOINT.checked_mul(8).and_then(|at| i32::try_from(at).ok()).ok_or(BROKEN)?;
+        let builtins = b.ins().load(ptr, plain, context, instance::BUILTINS);
+        let slow_half = b.ins().load(ptr, plain, builtins, at);
+        let slow = b.import_signature(slow);
+        let call = b.ins().call_indirect(slow, slow_half, &[context, thread_ctx, can_poll]);
+        let answer = b.inst_results(call).first().copied().ok_or(BROKEN)?;
+        b.ins().store(plain, answer, thread_ctx, thread::SAFEPOINT_ANSWER);
+
+        let (poll, done) = (b.create_block(), b.create_block());
+        let asked = b.ins().icmp_imm_s(IntCC::Equal, answer, i64::from(safepoint::POLL));
+        let given = b.ins().icmp_imm_s(IntCC::NotEqual, record, 0);
+        let run = b.ins().band(asked, given);
+        b.ins().brif(run, poll, &[], done, &[]);
+        b.switch_to_block(poll);
+        b.seal_block(poll);
+        let code = b.ins().load(ptr, plain, record, func_ref::CODE);
+        let its_context = b.ins().load(ptr, plain, record, func_ref::CONTEXT);
+        let poll_sig = b.import_signature(wasm_signature(ptr, &FuncType::new([], [])));
+        b.ins().call_indirect(poll_sig, code, &[its_context, thread_ctx]);
+        b.ins().jump(done, &[]);
+        b.switch_to_block(done);
+        b.seal_block(done);
+        b.ins().return_(&[]);
+        b.finalize(self.isa().frontend_config());
+
+        let body = self.emit(&mut ctx)?;
+        let linked = link::link(&[body], |_| None, self.call_reach())?;
+        let at = linked.offsets.first().copied().ok_or(BROKEN)?;
+        Ok(Trampoline { at, code: linked.code })
     }
 
     /// `fn(code, context, thread context, values) -> status`, in the host's C convention.

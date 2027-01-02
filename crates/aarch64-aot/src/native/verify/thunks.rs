@@ -20,9 +20,9 @@ use crate::native::{slot, Callee, Helper, Host};
 
 /// `FPCR.DN` (default NaNs, matching `wasmos_aarch64::fp`).
 const GUEST_FPCR: u64 = 1 << 25;
-/// Engine ABI registers (`VMContext`, caller `VMContext`, first argument).
+/// Engine ABI registers (the instance's context, the thread's, the first argument).
 const ABI_VMCTX: u8 = 2;
-const ABI_CALLER: u8 = 3;
+const ABI_THREAD: u8 = 3;
 const ABI_ARG: u8 = 4;
 
 /// Verifies a single-instruction tail stub (`enter_compiled`, `resume_stub`).
@@ -61,46 +61,30 @@ pub fn verify_thunk(blob: &Blob, kind: ThunkKind, owned: Owned, vm: &ThunkVm<'_>
     if !(32..=47).contains(&host.address_bits) {
         return Err(Refused { at: 0, why: Why::Stack });
     }
-    let first_global = *vm.globals.get(Layout::FIRST_DEFINED_GLOBAL as usize).ok_or(Refused { at: 0, why: Why::Frame })?;
-    let sp_global = vm
-        .globals
-        .get(Layout::x_global(SP) as usize)
-        .and_then(|&off| off.checked_sub(first_global))
-        .ok_or(Refused { at: 0, why: Why::Frame })?;
+    // The register file is counted from its first global.
+    if vm.globals.get(Layout::FIRST_DEFINED_GLOBAL as usize) != Some(&0) {
+        return Err(Refused { at: 0, why: Why::Frame });
+    }
+    let sp_global = *vm.globals.get(Layout::x_global(SP) as usize).ok_or(Refused { at: 0, why: Why::Frame })?;
     let base_global = match (owned.base, vm.base_reg) {
-        (Some(_), Some(reg)) if reg < 31 => Some(
-            vm.globals
-                .get(Layout::x_global(reg) as usize)
-                .and_then(|&off| off.checked_sub(first_global))
-                .ok_or(Refused { at: 0, why: Why::Frame })?,
-        ),
+        (Some(_), Some(reg)) if reg < 31 => {
+            Some(*vm.globals.get(Layout::x_global(reg) as usize).ok_or(Refused { at: 0, why: Why::Frame })?)
+        }
         (None, None) => None,
         _ => return Err(Refused { at: 0, why: Why::Register }),
     };
     let mut globals_8 = HashSet::new();
     let mut globals_16 = HashSet::new();
     for reg in (0..31_u8).chain([SP]) {
-        let delta = vm
-            .globals
-            .get(Layout::x_global(reg) as usize)
-            .and_then(|&off| off.checked_sub(first_global))
-            .ok_or(Refused { at: 0, why: Why::Frame })?;
+        let delta = *vm.globals.get(Layout::x_global(reg) as usize).ok_or(Refused { at: 0, why: Why::Frame })?;
         globals_8.insert(delta);
     }
     for idx in [Layout::NZCV, Layout::FPCR, Layout::FPSR, Layout::TPIDR] {
-        let delta = vm
-            .globals
-            .get(idx as usize)
-            .and_then(|&off| off.checked_sub(first_global))
-            .ok_or(Refused { at: 0, why: Why::Frame })?;
+        let delta = *vm.globals.get(idx as usize).ok_or(Refused { at: 0, why: Why::Frame })?;
         globals_8.insert(delta);
     }
     for reg in 0..32_u8 {
-        let delta = vm
-            .globals
-            .get(Layout::v_global(reg) as usize)
-            .and_then(|&off| off.checked_sub(first_global))
-            .ok_or(Refused { at: 0, why: Why::Frame })?;
+        let delta = *vm.globals.get(Layout::v_global(reg) as usize).ok_or(Refused { at: 0, why: Why::Frame })?;
         globals_16.insert(delta);
     }
     let mut traps = HashMap::new();
@@ -124,7 +108,6 @@ pub fn verify_thunk(blob: &Blob, kind: ThunkKind, owned: Owned, vm: &ThunkVm<'_>
         owned,
         vm,
         host,
-        first_global,
         sp_global,
         base_global,
         globals_8,
@@ -142,7 +125,6 @@ pub(super) struct ThunkChecker<'a> {
     pub owned: Owned,
     pub vm: &'a ThunkVm<'a>,
     pub host: Host,
-    pub first_global: u32,
     pub sp_global: u32,
     pub base_global: Option<u32>,
     pub globals_8: HashSet<u32>,
@@ -403,7 +385,7 @@ impl ThunkChecker<'_> {
                 }
                 self.check_callee_saved_untouched(at, &state)?;
                 if state.get_x(ABI_VMCTX) != Val::VmCtx
-                    || state.get_x(ABI_CALLER) != Val::EntryReg(ABI_CALLER)
+                    || state.get_x(ABI_THREAD) != Val::Thread
                     || state.get_x(ABI_ARG) != Val::EntryReg(ABI_ARG)
                 {
                     return Self::refuse(at, Why::Register);
@@ -425,8 +407,8 @@ impl ThunkChecker<'_> {
                     return Self::refuse(at, Why::Stack);
                 }
                 if state.get_slot(slot::VMCTX) != Val::VmCtx
-                    || state.get_slot(slot::EPOCH) != Val::EpochPtr
-                    || state.get_slot(slot::DEADLINE) != Val::Deadline
+                    || state.get_slot(slot::GLOBALS) != Val::Globals
+                    || state.get_slot(slot::THREAD) != Val::Thread
                     || state.get_slot(slot::LIMIT) != Val::CheckedLimit
                     || state.get_slot(slot::MEM) != Val::MemBase
                     || state.get_slot(slot::HOST_FPCR) != Val::HostFpcr
@@ -462,7 +444,7 @@ impl ThunkChecker<'_> {
                 if state.fpcr != want_fpcr {
                     return Self::refuse(at, Why::Instruction);
                 }
-                if state.get_x(ABI_VMCTX) != Val::VmCtx || state.get_x(ABI_CALLER) != Val::VmCtx {
+                if state.get_x(ABI_VMCTX) != Val::VmCtx || state.get_x(ABI_THREAD) != Val::Thread {
                     return Self::refuse(at, Why::Register);
                 }
                 Ok(Out { falls: Some(state.after_helper_call(self.owned.base.is_some(), want_fpcr)), edge: None })
@@ -475,7 +457,7 @@ impl ThunkChecker<'_> {
                 if state.fpcr != Fpcr::Guest {
                     return Self::refuse(at, Why::Instruction);
                 }
-                if state.get_x(ABI_VMCTX) != Val::VmCtx || state.get_x(ABI_CALLER) != Val::VmCtx {
+                if state.get_x(ABI_VMCTX) != Val::VmCtx || state.get_x(ABI_THREAD) != Val::Thread {
                     return Self::refuse(at, Why::Register);
                 }
                 Ok(Out { falls: Some(state.after_clock_call()), edge: None })
@@ -519,9 +501,6 @@ impl ThunkChecker<'_> {
                     || self.owned.base.is_some_and(|b| state.get_x(b) != Val::ValidBase)
                 {
                     return Self::refuse(at, Why::Stack);
-                }
-                if state.get_slot(slot::DEADLINE) != Val::Deadline {
-                    return Self::refuse(at, Why::Frame);
                 }
                 if self.vm.code_directory.is_some()
                     && (state.get_slot(slot::CODE_DIRECTORY) != Val::CodeDirBase

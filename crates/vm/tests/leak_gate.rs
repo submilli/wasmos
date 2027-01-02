@@ -1,7 +1,7 @@
 //! M1-12 leak gate (`docs/arch.md` §3.1, §3.3, §3.7, §7.1, §7.3; `docs/arch-plan.md` M1-12):
 //!
 //! Runs 100,000 sequential `fork` + `execve` + `wait4` cycles inside a single `Os` (200,000
-//! `wasmtime::Store` and `hostmem::Reservation` lifecycles, plus 100,000 committed anonymous
+//! lifecycles of a store of the engine and a `hostmem::Reservation`, plus 100,000 committed anonymous
 //! `mmap` allocations torn down on child exit) and verifies that:
 //! - Host process RSS (`wasmos_hostmem::host_rss_bytes`) stays flat after warm-up.
 //! - Live `Store` count, Wasm `Instance` count, `hostmem` reservations/committed bytes,

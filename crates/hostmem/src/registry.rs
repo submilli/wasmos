@@ -50,7 +50,7 @@ impl ReservationRegistry {
 
     /// Records `reservation` as live. Returns `false`, recording nothing, if another live
     /// reservation already has the same base address (which the host never produces).
-    #[cfg(any(test, feature = "wasmtime"))]
+    #[cfg(any(test, feature = "engine"))]
     pub(crate) fn insert(&self, reservation: &Arc<Reservation>) -> bool {
         let mut live = self.lock();
         let key = reservation.base_addr();
@@ -63,7 +63,7 @@ impl ReservationRegistry {
 
     /// Forgets `reservation`. A different reservation that has since reused the base address
     /// is left alone.
-    #[cfg(any(test, feature = "wasmtime"))]
+    #[cfg(any(test, feature = "engine"))]
     pub(crate) fn remove(&self, reservation: &Arc<Reservation>) {
         let mut live = self.lock();
         let key = reservation.base_addr();

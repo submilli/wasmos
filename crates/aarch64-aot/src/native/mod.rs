@@ -268,40 +268,37 @@ pub mod header {
     pub const WORDS: u32 = HELPERS / 4 + STUBS;
 }
 
-/// Where a function reference has the address of the function's code, which the engine
-/// calls it at (`VMFuncRef::wasm_call`); `machine::host` checks that it is so.
-pub const FUNC_REF_CODE: u8 = 8;
+/// Where a function's record has the address of its code, which the engine calls it at
+/// (`layout::func_ref::CODE`); `machine::host` checks that it is so.
+pub const FUNC_REF_CODE: u8 = 0;
 
-/// Engine offsets a native own-code region reads from its `VMContext` and `VMFuncRef`s.
+/// Where the engine keeps what a native own-code region reads: offsets in bytes into the
+/// context of its instance, the context of the thread it runs on, and a function record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionVm {
-    /// Offset in `VMContext` of `VMTableImport::from` for the imported `regions` table.
+    /// In the instance context: the word that holds the address of element 0 of the imported
+    /// `regions` table. An element is the address of a function record, or zero.
     pub table: u32,
-    /// Offset of `base` in `VMTableDefinition`.
-    pub table_base: u32,
     /// Number of slots in `regions` (power of two).
     pub table_slots: u32,
-    /// Offset in `VMContext` of `VMMemoryImport::from` for the imported linear memory.
+    /// In the instance context: the word that holds the address of byte 0 of the imported
+    /// linear memory.
     pub memory: u32,
-    /// Offset of `base` in `VMMemoryDefinition`.
-    pub memory_base: u32,
-    /// Offset in `VMContext` of `*mut VMStoreContext`.
-    pub store: u32,
-    /// Offset in `VMContext` of `*const AtomicU64` epoch pointer.
+    /// In the thread context: the address of the engine's epoch counter.
     pub epoch: u32,
-    /// Offset in `VMStoreContext` of `epoch_deadline`.
+    /// In the thread context: the epoch at which the thread stops at a safepoint.
     pub deadline: u32,
-    /// Offset in `VMStoreContext` of `stack_limit`.
+    /// In the thread context: the lowest address the host stack pointer may go to.
     pub stack_limit: u32,
-    /// Offset in `VMFuncRef` of `wasm_call`.
+    /// In a function record: the address of the function's code.
     pub func_ref_code: u32,
-    /// Offset in `VMFuncRef` of `vmctx`.
-    pub func_ref_vmctx: u32,
+    /// In a function record: the context the code is called with.
+    pub func_ref_context: u32,
 }
 
 /// Frame slots below `x29` used by a native own-code region (`native::region`).
 pub mod region_slot {
-    /// The region instance's `VMContext`.
+    /// The context of the region's instance.
     pub const VMCTX: u8 = 0;
     /// Pointer to the engine's epoch counter.
     pub const EPOCH: u8 = 1;
@@ -309,7 +306,10 @@ pub mod region_slot {
     pub const DEADLINE: u8 = 2;
     /// Saved host `FPCR` (when the region executes floating-point instructions).
     pub const HOST_FPCR: u8 = 3;
-    pub const COUNT: u8 = 4;
+    /// The context of the thread the region runs on, which the next region is called with.
+    pub const THREAD: u8 = 4;
+    /// One slot is spare: the slots end on a multiple of 16 bytes.
+    pub const COUNT: u8 = 6;
     /// Fixed bytes below `x29` reserved for these slots (multiple of 16).
     pub const HEADER: u16 = COUNT as u16 * 8;
 
@@ -336,10 +336,11 @@ pub mod slot {
 
     /// The engine's context of the instance.
     pub const VMCTX: u8 = 0;
-    /// Where the engine's epoch counter is.
-    pub const EPOCH: u8 = 1;
-    /// The epoch at which the code asks to be preempted.
-    pub const DEADLINE: u8 = 2;
+    /// Where the thread has the register file: the address of its first global, in the
+    /// thread's block of globals. The same for as long as the frame is there.
+    pub const GLOBALS: u8 = 1;
+    /// The engine's context of the thread, which the frame is on the stack of.
+    pub const THREAD: u8 = 2;
     /// The lowest the code's records may take the host stack (`thunk::enter`).
     pub const LIMIT: u8 = 3;
     /// The guest's `TPIDR_EL0`, `FPCR` and `FPSR`.

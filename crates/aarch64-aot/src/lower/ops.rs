@@ -1,7 +1,7 @@
 //! One instruction that does not end a block.
 
 use cranelift_codegen::ir::InstBuilder;
-use wasmtime_environ::WasmResult;
+use crate::Build;
 
 use super::Lower;
 use crate::decode::{Inst, Op};
@@ -11,7 +11,7 @@ impl Lower<'_, '_, '_, '_> {
     ///
     /// The match has no wildcard arm on purpose: the decoder is shared with the reference
     /// executor, and an instruction added to it must be given a meaning here too.
-    pub(super) fn inst(&mut self, pc: u64, inst: &Inst) -> WasmResult<()> {
+    pub(super) fn inst(&mut self, pc: u64, inst: &Inst) -> Build<()> {
         use Op::*;
         match inst.op {
             Add | Adds | Sub | Subs => self.add_sub(inst),

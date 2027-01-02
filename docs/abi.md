@@ -280,7 +280,7 @@ again:
 Each thread has a kernel block: 128 bytes of linear memory, 16-byte aligned, through which the kernel and the thread's code exchange a few words without a call.
 
 - **v2: the kernel allocates it**, before the thread runs its first instruction, and frees it when the thread exits. In version 1 it was a thread-local array in libc.
-- **Its address is the value of the imported global `submilli.__kernel_block`.** Reading that global always yields the block of the thread that is running. A statically linked program has one instance per thread and each instance gets its own global; a dynamically linked program has one global that the kernel updates when it switches threads.
+- **Its address is the value of the imported global `submilli.__kernel_block`.** Reading that global always yields the block of the thread that is running. In every link mode the global has a value for each thread, which the engine keeps ([7.2](#72-per-thread-state)).
 - `postlink` adds the import to a module that needs it and does not have it.
 
 | Offset | Size | Field | Written by |
@@ -328,9 +328,11 @@ The new thread starts in `__submilli_thread_start(boot)` with `__stack_pointer` 
 
 | State | Static linking | Dynamic linking |
 |---|---|---|
-| `__stack_pointer` | each thread runs its own instance of the module, with its own global | one global, saved and restored by the kernel on every thread switch |
-| `__tls_base` | as above | one global per library, saved and restored the same way |
-| kernel block | each instance imports its own global | one global, updated on every thread switch |
+| `__stack_pointer` | a global of the module | the global `env.__stack_pointer` every module imports |
+| `__tls_base` | a global of the module | a global of each library |
+| kernel block | the imported global `submilli.__kernel_block` | the same import, in every module |
+
+Each of these globals has a value for each thread. All threads of a process run in the same instances of its modules, and the engine gives a thread its own values of the mutable globals a module defines and of these imports ([`arch.md` 9.2](arch.md#92-thread-context)); nothing is saved or restored when another thread runs. Before the kernel ran on its own engine a statically linked program had a copy of the module for each thread, and a dynamically linked one had its globals rewritten at every switch. What a program can see is the same in both modes now: a mutable global a module defines is a thread's own, so a module must not use one to pass a value from one thread to another (the toolchain's output has no such global but the stack pointer and the TLS base), and a function reached through the table runs on the values of the thread that calls it.
 
 In a dynamically linked process the kernel also allocates and initialises a TLS block for every thread in every loaded library that has thread-local data, including libraries loaded after the thread was created.
 
@@ -488,14 +490,25 @@ Behaviour:
 | after every syscall import returns ([5.5](#55-the-restart-code)) | libc checks `kernel_block->signal_pending` | a signal raised by the syscall itself, or one that interrupted it, is handled before the wrapper returns |
 | at loop headers and function entries | the engine's epoch preemption check | a handler can interrupt a compute loop that makes no syscalls, with zero instructions added to guest binaries |
 
-When the kernel resumes a thread whose `state` is *running* and that has an unblocked handled signal pending, it requests a signal poll on the Store. Wasmtime already checks the epoch counter at every function entry and loop header; its fast path is unchanged. On the cold slow path, after `new_epoch` returns, Cranelift-generated code checks whether a poll was requested and calls the module's `__submilli_signal_poll` as an ordinary Wasm call (emitting `try_call` when inside a `try_table` region).
+When the kernel resumes a thread whose `state` is *running* and that has an unblocked handled signal pending, it asks a poll of the thread. Compiled code already compares a counter of the engine with a word of its thread at every function entry and loop header, which is the engine's safepoint ([`wasm-engine.md` §3.7](wasm-engine.md)); that fast path is the same with and without a poll. On the cold slow path, after the engine's runtime has answered that a poll was asked for, compiled code calls the module's `__submilli_signal_poll` as an ordinary Wasm call, with the handlers of the `try_table` it is in. The kernel tells the engine which function that is by its name, for every module it compiles (`validate::module_options` in `crates/vm/src/validate.rs`). A poll that is asked for where nothing can run it stays asked until a safepoint can.
 
 - Binaries carry no compiled-in loop-poll instructions.
 - The entry checks of `__submilli_thread_start` and `__wasm_init_tls` do not call `__submilli_signal_poll`, so a newly created thread can finish storing its thread pointer in TLS before any handler runs; loop headers inside `__submilli_thread_start` still poll normally.
 - In a position-independent module other than libc, `__submilli_signal_poll` is the import `env.__submilli_signal_poll` (`() -> ()`). `postlink` appends that import when the module lacks it, and the kernel's dynamic linker binds it directly to libc's exported Wasm function so no host frame sits under a handler.
+- On an arm64 host the code of a translated AArch64 executable that runs as the processor's own instructions ([18.13](#1813-native-code-on-an-arm64-host)) compares nothing: its safepoint is a read of a page that the kernel takes away when a poll is wanted or the time slice is over. The poll it then takes is the same one, at the same kinds of place.
 - RV64 code has no Wasm safepoints. The kernel calls `__submilli_signal_poll` on its behalf when an `ecall` returns and when a time slice ends, if `signal_pending` is set ([12.4](#124-system-calls-from-rv64-code)). The poll is the one the module that called the code exports, or libc's in a dynamically linked process; a program without one runs no handler inside RV64 code.
 - A translated RISC-V or AArch64 executable ([section 16](#16-risc-v-executables), [section 18](#18-aarch64-executables)) has no `__submilli_signal_poll`. Its generated code is polled at the same two kinds of place and delivers the signal itself ([16.6](#166-signals)).
 - **Known limit:** a handler that jumps back into the very function it interrupted is caught only where the compiler already expected a jump, because a loop with no calls is not inside any `try_table`.
+
+Both tables below were measured on Wasmtime, which WasmOS ran on until SUB-2938. The engine's safepoint has the same fast path, a comparison, but the poll is no longer a block of the function that a register allocation has to go around: the call is made out of line by a piece of code of the engine's that saves every register, which is passed the poll function where the module has one ([`wasm-engine.md`](wasm-engine.md) §3.7). Measured again on the engine on 2027-01-01 with the same script and the same packages on macOS arm64 (Apple M4 Pro, three runs of each workload, the overhead of the packages as built over the same with the poll renamed away):
+
+| Counted | busybox | Python |
+|---|---|---|
+| instructions | −0.2% (+0.2%) | +0.2% (+0.5%) |
+| cycles | −2.1% (−0.3%) | −1.9% (+1.5%) |
+| CPU time | −1.7% (+0.8%) | −2.4% (−0.2%) |
+
+The instructions say that nothing is left of the 1.7%; the cycles and the time are within what other work on the host moved them that day. Linux and x86-64, where the blocks cost most, have not been measured on the engine: `bench-signal-poll.yml` does that.
 
 Measured on 2026-11-28 (`spikes/poll-gate-cost`, macOS arm64, extra retired instructions relative to an unpolled binary across nine busybox and six Python workloads):
 
@@ -1172,7 +1185,7 @@ A program makes a thread as it does on Linux: `clone` with `CLONE_THREAD`. Its l
 
 It continues at the instruction after the `ecall`, with no vector state, as on Linux ([16.9](#169-vectors)). Nothing is written to the new stack: a caller may leave data below the stack pointer it passes and read it back in the new thread.
 
-**How.** Each thread runs its own instance of the module ([7.2](#72-per-thread-state)), so the register file of the new thread is a different set of globals and the registers travel through memory.
+**How.** Each thread has its own values of the module's globals ([7.2](#72-per-thread-state)), so the register file of the new thread is a different set of globals and the registers travel through memory.
 
 1. The module maps one page with `SYS_mmap`, marks it `MADV_DONTFORK` with `SYS_madvise`, and writes the registers into it. A `fork` by another thread before the new one has run leaves the page out of the child, where that thread does not exist.
 
@@ -1482,6 +1495,8 @@ An AArch64 program, dynamically or statically linked, may write AArch64 instruct
 
 On an arm64 host the kernel can run an executable's code as the processor's own instructions instead of compiling it again ([`arch.md` 8.17](arch.md#817-aarch64-code-reused-on-arm64-hosts)). It does so for every executable and every library and dynamic linker it maps, unless its environment has `WASMOS_A64_NATIVE=0`. Everything in this section 18 holds either way: the same instructions are accepted, with the same results, and system calls, signals, threads, `fork`, out-of-range stack pointers (SUB-2743) and generated code are as described. What differs:
 
+- **Where a signal or the end of a time slice is taken.** At the same kinds of place as in compiled code, by a read of a page and not a comparison ([10.2](#102-polling-and-engine-safepoints)). An innermost loop the translator can prove short (at most 65,536 instructions executed, with no call and no system call) has no check of its own. A program can tell neither except by timing.
+- **A fault** in such code gives a handler the registers the program had at the faulting instruction, as compiled code does ([18.6](#186-signals)): the kernel reads them back from the processor's registers at the fault.
 - **Exclusive loads and stores** are the host processor's. A store may fail where the kernel's own would not, because the processor lost its reservation, as it may on any arm64 machine; a program that tries again sees nothing of it.
 - **`AT_HWCAP` on Armv8.0 hosts.** When running as own code on an arm64 processor without Armv8.1 LSE atomics, `AT_HWCAP` clears `HWCAP_ATOMICS` (`0x083`) so programs built with outline atomics use their Armv8.0 exclusive-pair path in own code; any LSE instruction executed directly still runs via compiled fallback.
 
@@ -1521,5 +1536,5 @@ On an arm64 host the kernel can run an executable's code as the processor's own 
 
 Settled by measurement on 2026-11-28 (`spikes/poll-gate-cost`; extra instructions executed, on rewritten v1 binaries, macOS arm64):
 
-- **Loop polls use engine safepoints (M0-20); compiled-in polls (M0-10) and `SIGNAL_POLLS` are dropped.** Compiled-in polls cost +15.1% on busybox (+24.7% worst) and +1.5% on Python with the flag in memory, +6.6% at a fixed address, +6.0% in an imported global, and +3.8% in a defined global. Calling `__submilli_signal_poll` from the cold slow path of Wasmtime's epoch check leaves the fast path untouched (−4.5% average / +0.4% worst on busybox, +0.6% on Python) with no host frame under the handler. Re-measured on the v2 packages in M5-09 ([10.2](#102-polling-and-engine-safepoints)): under 2% on arm64, but +3.5% on busybox and +7.9% on Python in CPU time on Linux x86-64 (M5-10). Jumping out of a handler back into the very function it interrupted remains limited to sites already covered by a `try_table` ([10.2](#102-polling-and-engine-safepoints)); lifting that limit would need compiler-emitted polls.
-- **The gate is accepted as specified.** It costs 1.2% on busybox on average, 9% on `sort`, where nearly all the work is comparison callbacks, and 2.2% on Python. If that ever matters, Wasmtime can inline the gates.
+- **Loop polls use engine safepoints (M0-20); compiled-in polls (M0-10) and `SIGNAL_POLLS` are dropped.** Compiled-in polls cost +15.1% on busybox (+24.7% worst) and +1.5% on Python with the flag in memory, +6.6% at a fixed address, +6.0% in an imported global, and +3.8% in a defined global. Calling `__submilli_signal_poll` from the cold slow path of the engine's epoch check (Wasmtime's, when this was measured) leaves the fast path untouched (−4.5% average / +0.4% worst on busybox, +0.6% on Python) with no host frame under the handler. Re-measured on the v2 packages in M5-09 ([10.2](#102-polling-and-engine-safepoints)): under 2% on arm64, but +3.5% on busybox and +7.9% on Python in CPU time on Linux x86-64 (M5-10). Jumping out of a handler back into the very function it interrupted remains limited to sites already covered by a `try_table` ([10.2](#102-polling-and-engine-safepoints)); lifting that limit would need compiler-emitted polls.
+- **The gate is accepted as specified.** It costs 1.2% on busybox on average, 9% on `sort`, where nearly all the work is comparison callbacks, and 2.2% on Python. If that ever matters, the engine could inline the gates.

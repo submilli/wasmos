@@ -12,8 +12,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::hash::{Hash, Hasher};
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -21,20 +19,16 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use wasmos_abi::TargetHeader;
-use wasmos_hostmem::{HostMemoryCreator, ReservationRegistry};
-use wasmtime::{
-    Config, Engine, Linker, MemoryCreator, Module, ModuleVersionStrategy, WasmBacktraceDetails,
-};
+use wasmos_hostmem::{ReservationPool, ReservationRegistry};
+use wasmos_wasm_engine::{Capture, Config, Engine};
 
 use crate::admission::{PROCESS_MEMORY_GUARD_BYTES, reservation_va_cost};
-use crate::backtrace::ENGINE_BACKTRACE_MAX_FRAMES;
+pub(crate) use crate::backtrace::ENGINE_BACKTRACE_MAX_FRAMES;
 use crate::disk_cache::cache_module_version;
 use crate::disk_store::DiskModuleCache;
 use crate::dylink::GotTrampolineCache;
-use crate::epoch::{EpochRunGuard, EpochTicker, EpochTickerInner};
+use crate::epoch::{EpochRunGuard, EpochTicker};
 use crate::error::{KernelBug, KernelError};
-use crate::fault::VmResult;
 use crate::safepoint::{ActiveSafepoint, SafepointStepGuard};
 pub use crate::host_config::{
     DEFAULT_FIBER_STACK_SIZE, DEFAULT_HOST_MEMORY_SHARE, HostConfig, MIN_FIBER_STACK_SIZE,
@@ -42,24 +36,39 @@ pub use crate::host_config::{
 };
 use crate::host_config::{max_wasm_stack_for_fiber, validate_host_config};
 use crate::host_limits::HostLimits;
-use crate::linker::build_shared_linker;
-use crate::module_cache::{CompileCtx, ModuleCache, ModuleCacheStats};
+use crate::linker::{Linker, build_shared_linker};
+use crate::module_cache::ModuleCache;
 use crate::os_registry::{OsId, OsInfo, OsRegistry};
 use crate::runtime_snapshot::compat::ArcSha256Cache;
 use crate::tier::RegionModules;
-use crate::state::StoreData;
 
-const ENGINE_GC_HEAP_RESERVATION: u64 = 512 << 20;
+/// How many words of its stack a frame of a report is captured with, all frames together:
+/// enough for a record per frame, which is where the guest's calls are in native code
+/// (`native_frames`).
+pub(crate) const ENGINE_BACKTRACE_STACK_WORDS: usize = ENGINE_BACKTRACE_MAX_FRAMES.saturating_mul(16);
+
+/// The most nested entries into compiled code a thread may have: a host import that calls
+/// back, whose callee calls a host import that calls back (`docs/arch.md` §3.7).
+pub(crate) const MAX_HOST_TO_WASM_ENTRY_DEPTH: u32 = 128;
+
+/// What a Host compiles and keeps compiled.
+#[path = "host_compile.rs"]
+mod compile;
 
 /// Process-wide host runtime shared across every [`crate::Os`] (`docs/arch.md` §1, §3.2, §3.4,
 /// §4.2, §13.1).
 ///
-/// Owns the Wasmtime [`Engine`], the multi-threaded Tokio worker pool, the single immutable
-/// host-function [`Linker`], the byte-budgeted LRU [`ModuleCache`], the optional uncompressed
-/// `.cwasm` disk cache, the epoch ticker thread, and the registry of its OSes ([`Self::oses`]).
+/// Owns the Wasm [`Engine`], the multi-threaded Tokio worker pool, the one set of host
+/// functions ([`Linker`]), the byte-budgeted LRU [`ModuleCache`], the optional disk cache of
+/// the engine's artifacts, the epoch ticker thread, and the registry of its OSes
+/// ([`Self::oses`]).
 pub struct Host {
     engine: Engine,
     address_spaces: Arc<ReservationRegistry>,
+    /// The reservations of processes that ended, clean and ready for the next process of any
+    /// OS of the Host (`docs/arch.md` §6.2): making and unmapping one of `TASK_SIZE` takes
+    /// the host's lock on the address space, which every other worker waits for.
+    address_space_pool: Arc<ReservationPool>,
     task_size: u64,
     fiber_stack_size: usize,
     workers: usize,
@@ -70,7 +79,7 @@ pub struct Host {
     /// vCPUs nor spike live `Store` memory.
     boot_slots: Arc<Semaphore>,
     engine_config_hash: [u8; 32],
-    linker: Linker<StoreData>,
+    linker: Linker,
     module_cache: ModuleCache,
     arc_hashes: ArcSha256Cache,
     /// Translated regions of generated RV64 code, by what they were translated from
@@ -95,30 +104,24 @@ impl Drop for Host {
     }
 }
 
-struct Sha256Hasher(Sha256);
-
-impl Hasher for Sha256Hasher {
-    fn finish(&self) -> u64 {
-        0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-}
-
+/// What the on-disk cache is keyed by besides a module's bytes: everything that changes what
+/// the engine compiles or what it loads (`Engine::fingerprint`, which a file of another engine
+/// fails anyway), what the kernel asks the engine for in every module it compiles
+/// (`validate::module_options`), this build's version, and a name that no cache written on
+/// Wasmtime has.
 fn compute_engine_config_hash(
     engine: &Engine,
     task_size: u64,
     module_version: &str,
 ) -> [u8; 32] {
-    let mut hasher = Sha256Hasher(Sha256::new());
-    hasher.0.update(b"wasmos-engine-v8");
-    hasher.0.update(module_version.as_bytes());
-    hasher.0.update(task_size.to_le_bytes());
-    engine.precompile_compatibility_hash().hash(&mut hasher);
+    let mut hasher = Sha256::new();
+    hasher.update(b"wasmos-own-engine-v1");
+    hasher.update(module_version.as_bytes());
+    hasher.update(task_size.to_le_bytes());
+    hasher.update(engine.fingerprint().to_le_bytes());
+    hasher.update(format!("{:?}", crate::validate::module_options()).as_bytes());
     let mut out = [0_u8; 32];
-    out.copy_from_slice(&hasher.0.finalize());
+    out.copy_from_slice(&hasher.finalize());
     out
 }
 
@@ -186,49 +189,35 @@ impl Host {
             .map_err(|e| KernelBug::Host(format!("failed to build Host worker pool: {e}")))?;
         let worker_handle = worker_pool.handle().clone();
 
-        let mut cfg = Config::new();
-        cfg.wasm_memory64(true);
-        cfg.wasm_exceptions(true);
-        cfg.wasm_function_references(true);
-        cfg.wasm_gc(true);
-        cfg.wasm_tail_call(true);
-        cfg.wasm_extended_const(true);
-        cfg.wasm_bulk_memory(true);
-        cfg.wasm_multi_value(true);
-        cfg.wasm_reference_types(true);
-        cfg.wasm_simd(true);
-        cfg.wasm_threads(true);
-        cfg.epoch_interruption(true);
-        cfg.wasm_backtrace_details(WasmBacktraceDetails::Enable);
-        cfg.wasm_backtrace_max_frames(NonZeroUsize::new(ENGINE_BACKTRACE_MAX_FRAMES));
-        // Enough of each frame's host stack for a record per frame of a report: where the
-        // guest's calls are in native code (`native_frames`).
-        cfg.wasm_backtrace_frame_stack(ENGINE_BACKTRACE_MAX_FRAMES.saturating_mul(16));
-        cfg.max_wasm_stack(max_wasm_stack_for_fiber(fiber_stack_size));
-        cfg.async_stack_size(fiber_stack_size);
-        cfg.memory_reservation(task_size_bytes);
-        cfg.memory_guard_size(PROCESS_MEMORY_GUARD_BYTES);
-        cfg.memory_may_move(false);
-        // Every linear memory is a `hostmem` reservation in which the engine commits nothing:
-        // the kernel maps each page a process may touch (`docs/arch.md` §6.2). A bounded reuse
-        // pool keeps rapid `fork`/`exec`/exit cycles off the host `mmap`/`munmap` lock and drains
-        // automatically when the last OS leaves the Host.
-        let pool_cap = workers.saturating_mul(2).clamp(16, 64);
-        let memory_creator = Arc::new(HostMemoryCreator::kernel_managed().with_pool(pool_cap));
-        let pool_creator = Arc::clone(&memory_creator);
-        let address_spaces = Arc::clone(memory_creator.registry());
-        cfg.with_host_memory(memory_creator as Arc<dyn MemoryCreator>);
-        // A table's contents are computed at compile time, not written by a startup function
-        // that sets each element in turn, up to the largest table the kernel allows. A
-        // translated RISC-V executable has one slot per sixteen bytes of code, so 16 MiB of it
-        // is past Wasmtime's default limit, and its startup function would take gigabytes to
-        // compile.
-        cfg.precomputed_table_limit(wasmos_abi::DYN_BASE);
-        cfg.gc_heap_reservation(ENGINE_GC_HEAP_RESERVATION);
-        cfg.gc_heap_may_move(false);
-        cfg.module_version(ModuleVersionStrategy::Custom(module_version.to_string()))
-            .map_err(KernelBug::Engine)?;
-
+        // Every linear memory is a `hostmem` reservation of `task_size` in which the engine
+        // commits nothing: the kernel maps each page a process may touch (`docs/arch.md` §6.2),
+        // and each store provides its own (`proc_store::ProcessMemories`). The guard after it is
+        // as long as what compiled code leaves unchecked, not the 4 GiB an engine would take
+        // by default: it is address space every process pays for (`admission`).
+        let address_spaces = Arc::new(ReservationRegistry::new());
+        // Kept only while an OS lives: the last one to leave gives the address space back.
+        let address_space_pool = ReservationPool::new(workers.saturating_mul(2).clamp(16, 64));
+        let drained = Arc::clone(&address_space_pool);
+        let frames = u32::try_from(ENGINE_BACKTRACE_MAX_FRAMES).unwrap_or(u32::MAX);
+        let cfg = Config {
+            memory_guard: PROCESS_MEMORY_GUARD_BYTES,
+            memory64_reservation: task_size_bytes,
+            stack_size: fiber_stack_size,
+            host_stack: fiber_stack_size.saturating_sub(max_wasm_stack_for_fiber(fiber_stack_size)),
+            safepoints: true,
+            safepoint_page: false,
+            entry_depth: MAX_HOST_TO_WASM_ENTRY_DEPTH,
+            locations: true,
+            capture: Capture {
+                registers: true,
+                frames,
+                stack_words: u32::try_from(ENGINE_BACKTRACE_STACK_WORDS).unwrap_or(u32::MAX),
+                // The frame of the thunk that entered native code: its slots are where
+                // part of a thread's registers is at a fault (`a64_fault`).
+                top_words: u32::from(wasmos_aarch64_aot::native::slot::COUNT),
+            },
+            ..Config::default()
+        };
         let engine = Engine::new(&cfg).map_err(KernelBug::Engine)?;
         let engine_config_hash =
             compute_engine_config_hash(&engine, task_size_bytes, module_version);
@@ -250,13 +239,22 @@ impl Host {
             None
         };
 
+        // The trampolines of the syscalls' types are asked for here, and the rest by the
+        // first process: a start that finds them stored compiles none.
+        if let Some(cache) = &disk_cache {
+            cache.load_trampolines(&engine);
+        }
         let linker = build_shared_linker(&engine)?;
+        if let Some(cache) = &disk_cache {
+            cache.store_trampolines(&engine);
+        }
         let module_cache = ModuleCache::new(module_cache_bytes);
         let ticker = EpochTicker::spawn(engine.clone(), tick_interval)?;
 
         Ok(Self {
             engine,
             address_spaces,
+            address_space_pool,
             task_size: task_size_bytes,
             fiber_stack_size,
             workers,
@@ -275,7 +273,7 @@ impl Host {
                 limits.admission_capacity,
                 limits.address_space_capacity,
                 reservation_va_cost(task_size_bytes),
-                Arc::new(move || pool_creator.drain_pool()),
+                Arc::new(move || drained.drain()),
             )),
             limits,
         })
@@ -302,8 +300,19 @@ impl Host {
     /// The `hostmem` reservations behind the linear memories this [`Host`]'s engine holds
     /// (`docs/arch.md` §6.2; `docs/arch-plan.md` M3-02).
     #[must_use]
-    pub(crate) fn address_spaces(&self) -> &ReservationRegistry {
+    pub(crate) fn address_spaces(&self) -> &Arc<ReservationRegistry> {
         &self.address_spaces
+    }
+
+    /// Where a process memory is taken from and goes back to.
+    pub(crate) const fn address_space_pool(&self) -> &Arc<ReservationPool> {
+        &self.address_space_pool
+    }
+
+    /// How many reservations wait for a process to reuse them.
+    #[must_use]
+    pub fn pooled_address_spaces(&self) -> usize {
+        self.address_space_pool.len()
     }
 
     /// Returns the number of live `hostmem` reservations: one per process memory, plus one per
@@ -400,65 +409,6 @@ impl Host {
         self.oses.admitted_va()
     }
 
-    fn compile_ctx(&self) -> CompileCtx<'_> {
-        CompileCtx {
-            engine: &self.engine,
-            engine_config_hash: self.engine_config_hash,
-            task_size: self.task_size,
-            disk_cache: self.disk_cache.as_ref(),
-        }
-    }
-
-    /// Parses `submilli.target`, validates ABI v2 imports, and compiles (or retrieves from the
-    /// Host-level LRU / `.cwasm` disk cache) `wasm_bytes`.
-    pub fn compile(&self, wasm_bytes: &[u8]) -> Result<(Module, TargetHeader), KernelError> {
-        self.compile_cached(wasm_bytes, None).map_err(KernelError::from)
-    }
-
-    pub(crate) fn compile_cached(
-        &self,
-        wasm_bytes: &[u8],
-        label: Option<&str>,
-    ) -> VmResult<(Module, TargetHeader)> {
-        self.module_cache.compile_or_get(&self.compile_ctx(), wasm_bytes, label)
-    }
-
-    /// A `linux/aarch64` shared object or dynamic linker, compiled once for every program
-    /// that maps it (or per load address when own code is built).
-    pub(crate) fn compile_object_cached(
-        &self,
-        elf: &[u8],
-        at: Option<u64>,
-        label: Option<&str>,
-    ) -> VmResult<Module> {
-        self.module_cache.compile_or_get_object(&self.compile_ctx(), elf, at, label)
-    }
-
-    pub(crate) fn compile_cached_arc(
-        &self,
-        wasm_bytes: &Arc<[u8]>,
-        label: Option<&str>,
-    ) -> VmResult<(Module, TargetHeader)> {
-        self.module_cache.compile_or_get_arc(&self.compile_ctx(), wasm_bytes, label)
-    }
-
-    pub(crate) fn content_sha256_arc(&self, bytes: &Arc<[u8]>) -> [u8; 32] {
-        self.arc_hashes.sha256(bytes)
-    }
-
-    /// Returns `(hits, misses)` for the on-disk compilation cache, if enabled.
-    #[must_use]
-    pub fn cache_stats(&self) -> Option<(usize, usize)> {
-        self.disk_cache.as_ref().map(DiskModuleCache::stats)
-    }
-
-    /// Returns occupancy and hit/miss/eviction statistics for the Host-level in-memory
-    /// compiled-module cache.
-    #[must_use]
-    pub fn module_cache_stats(&self) -> ModuleCacheStats {
-        self.module_cache.stats()
-    }
-
     #[must_use]
     pub(crate) fn engine(&self) -> &Engine {
         &self.engine
@@ -466,7 +416,7 @@ impl Host {
 
     /// Returns the single immutable host-function [`Linker`] built at [`Host`] start-up.
     #[must_use]
-    pub(crate) fn linker(&self) -> &Linker<StoreData> {
+    pub(crate) fn linker(&self) -> &Linker {
         &self.linker
     }
 
@@ -514,9 +464,5 @@ impl Host {
         want_poll: bool,
     ) -> SafepointStepGuard {
         self.ticker.enter_safepoint_step(slot, deadline, want_poll)
-    }
-
-    pub(crate) fn ticker_inner(&self) -> Arc<EpochTickerInner> {
-        self.ticker.ticker_inner()
     }
 }

@@ -8,9 +8,9 @@
 //! - In **compiled code** (Cranelift, any host), every memory access flushes dirty registers to
 //!   the thread's `a64.*` globals first, so the globals already hold the exact pre-instruction
 //!   state.
-//! - In **own code** (arm64 native machine code), the live registers sit in the hardware trap
-//!   context (`FrameStack::arm64_regs`) and the entry thunk's frame (`FrameStack::frame_top`),
-//!   mapped back to guest registers via the module's embedded [`meta::RegMap`].
+//! - In **own code** (arm64 native machine code), the live registers sit in the registers the
+//!   trap kept (`Trap::registers`) and the entry thunk's frame, mapped back to guest registers
+//!   via the module's register map.
 //!
 //! If the process has a handler that can take the resulting `SIGSEGV` or `SIGBUS` (not blocked,
 //! not `SIG_DFL`/`SIG_IGN`), the recovered registers are written to the thread's globals, the
@@ -26,19 +26,19 @@ use wasmos_aarch64::decode::{Op, SP, decode_word};
 use wasmos_aarch64::{Bus, BusFault, Cpu, Event, Fault};
 use wasmos_aarch64_aot::link;
 use wasmos_aarch64_aot::native::{Callee, Role, meta};
-use wasmos_kernel::budget::BudgetGuard;
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::{SIGBUS, SIGSEGV};
-use wasmtime::{FrameInfo, Instance, Module, Store, Trap, Val, WasmBacktrace};
+use wasmos_wasm_engine::{Extern, Frame, FuncType, Global, Instance, Thread, TrapCode, Val, ValType};
 
 use crate::crash::extract_fault_address;
 use crate::elf_image::RegisterKind;
 use crate::error::KernelBug;
-use crate::fault::HostTrap;
+use crate::fault::{ExecError, HostTrap};
 use crate::guest_mem::ProcMem;
 use crate::os::Os;
+use crate::proc_store::Store;
 use crate::process_vm::{ChargedFiber, ProcessVm};
-use crate::state::StoreData;
+use crate::symbols::ModuleSymbols;
 
 /// Read-only [`Bus`] over [`ProcMem`] used solely to determine the exact `(signal, si_addr)` of
 /// a faulting AArch64 instruction without mutating guest memory.
@@ -89,8 +89,9 @@ struct RecoveredFault {
     /// Host call-stack overflow requires an active `SA_ONSTACK` alternate stack so stack
     /// overflow without one still terminates with `SIGSEGV` as on Linux.
     require_altstack: bool,
-    /// When `Some`, replaces the thread's register-file globals before entering the handler
-    /// (used for arm64 own-code traps whose live registers came from the hardware trap frame).
+    /// The thread's registers, where its globals do not have them: a fault in the code
+    /// made of the file's own instructions, which keeps them in the processor's. Written
+    /// to the globals before the handler is entered.
     cpu: Option<Cpu>,
 }
 
@@ -100,103 +101,127 @@ fn is_synthetic_name(name: &str) -> bool {
     name.starts_with("__a64_")
 }
 
-/// Reads an `i64` global exported as `a64.<name>` from `instance`.
-fn get_i64_global(store: &mut Store<StoreData>, instance: Instance, name: &str) -> Option<u64> {
-    let full = format!("{}.{name}", link::MODULE);
-    instance.get_global(&mut *store, &full)?.get(store).i64().map(i64::cast_unsigned)
+/// The global `instance` exports as `a64.<name>`.
+fn global_of(store: &Store, instance: Instance, name: &str) -> Option<Global> {
+    match instance.export(store, &format!("{}.{name}", link::MODULE)).ok()?? {
+        Extern::Global(global) => Some(global),
+        _ => None,
+    }
 }
 
-/// Loads all AArch64 architectural registers from `instance`'s `a64.*` globals into a [`Cpu`].
-fn load_cpu_from_globals(store: &mut Store<StoreData>, instance: Instance, pc: u64) -> Option<Cpu> {
-    let mut cpu = Cpu::new(0);
-    cpu.set_pc(pc);
-    let mut read_u64 = |global: u32| -> Option<u64> {
-        let name = format!("{}.{}", link::MODULE, link::register_name(global));
-        instance.get_global(&mut *store, &name)?.get(&mut *store).i64().map(i64::cast_unsigned)
-    };
-    for reg in (0..31_u8).chain([SP]) {
-        cpu.set_x(reg, read_u64(link::x(reg))?);
-    }
-    cpu.set_nzcv(read_u64(link::NZCV)?);
-    cpu.set_fpcr(read_u64(link::FPCR)?);
-    cpu.set_fpsr(read_u64(link::FPSR)?);
-    cpu.set_tpidr(read_u64(link::TPIDR)?);
-    for reg in 0..32_u8 {
-        let name = format!("{}.{}", link::MODULE, link::register_name(link::v(reg)));
-        let bits = RegisterKind::bits(&instance.get_global(&mut *store, &name)?.get(&mut *store));
-        cpu.vregs_mut().set(reg, bits);
-    }
-    Some(cpu)
+/// The registers of one thread, which is not running: the `a64.*` globals the executable's
+/// instance exports, as that thread has them.
+struct Registers<'a> {
+    store: &'a Store,
+    thread: &'a Thread,
+    instance: Instance,
 }
 
-/// Stores `cpu` into `instance`'s `a64.*` globals and clears the exclusive monitor.
-fn store_cpu_to_globals(store: &mut Store<StoreData>, instance: Instance, cpu: &Cpu) -> Result<(), KernelBug> {
-    let mut write = |global: u32, val: Val| -> Result<(), KernelBug> {
-        let name = format!("{}.{}", link::MODULE, link::register_name(global));
-        let Some(g) = instance.get_global(&mut *store, &name) else {
-            return Err(KernelBug::Invariant("translated AArch64 instance missing register global"));
-        };
-        g.set(&mut *store, val).map_err(KernelBug::Engine)
-    };
-    for reg in (0..31_u8).chain([SP]) {
-        write(link::x(reg), Val::I64(cpu.x(reg).cast_signed()))?;
+impl Registers<'_> {
+    fn read(&self, name: &str) -> Option<Val> {
+        let global = global_of(self.store, self.instance, name)?;
+        crate::proc_store::thread_global(self.store, self.thread, global).ok()
     }
-    write(link::NZCV, Val::I64(cpu.nzcv().cast_signed()))?;
-    write(link::FPCR, Val::I64(cpu.fpcr().cast_signed()))?;
-    write(link::FPSR, Val::I64(cpu.fpsr().cast_signed()))?;
-    write(link::TPIDR, Val::I64(cpu.tpidr().cast_signed()))?;
-    write(link::RESERVED_ADDR, Val::I64(-1))?;
-    for reg in 0..32_u8 {
-        write(link::v(reg), Val::V128(cpu.vregs().get(reg).into()))?;
+
+    fn word(&self, name: &str) -> Option<u64> {
+        self.read(name)?.i64().map(i64::cast_unsigned)
     }
-    Ok(())
+
+    fn write(&self, name: &str, value: Val) -> Result<(), KernelBug> {
+        let global = global_of(self.store, self.instance, name)
+            .ok_or(KernelBug::Invariant("translated AArch64 instance missing register global"))?;
+        crate::proc_store::set_thread_global(self.store, self.thread, global, value).map_err(KernelBug::Engine)
+    }
+
+    /// All of the thread's architectural registers, as a [`Cpu`] at `pc`.
+    fn cpu(&self, pc: u64) -> Option<Cpu> {
+        let mut cpu = Cpu::new(0);
+        cpu.set_pc(pc);
+        let register = |global: u32| self.word(&link::register_name(global));
+        for reg in (0..31_u8).chain([SP]) {
+            cpu.set_x(reg, register(link::x(reg))?);
+        }
+        cpu.set_nzcv(register(link::NZCV)?);
+        cpu.set_fpcr(register(link::FPCR)?);
+        cpu.set_fpsr(register(link::FPSR)?);
+        cpu.set_tpidr(register(link::TPIDR)?);
+        for reg in 0..32_u8 {
+            let bits = RegisterKind::bits(&self.read(&link::register_name(link::v(reg)))?);
+            cpu.vregs_mut().set(reg, bits);
+        }
+        Some(cpu)
+    }
+
+    /// Makes `cpu` the thread's registers.
+    fn store(&self, cpu: &Cpu) -> Result<(), KernelBug> {
+        let word = |global: u32, value: u64| self.write(&link::register_name(global), Val::I64(value.cast_signed()));
+        for reg in (0..31_u8).chain([SP]) {
+            word(link::x(reg), cpu.x(reg))?;
+        }
+        word(link::NZCV, cpu.nzcv())?;
+        word(link::FPCR, cpu.fpcr())?;
+        word(link::FPSR, cpu.fpsr())?;
+        word(link::TPIDR, cpu.tpidr())?;
+        for reg in 0..32_u8 {
+            self.write(&link::register_name(link::v(reg)), RegisterKind::V128.val(cpu.vregs().get(reg)))?;
+        }
+        Ok(())
+    }
+
+    /// Clears the exclusive monitor (`a64.reserved_addr = -1`), as every exception entry does.
+    fn clear_exclusive_monitor(&self) -> Result<(), KernelBug> {
+        self.write(&link::register_name(link::RESERVED_ADDR), Val::I64(-1))
+    }
 }
 
-/// Clears the exclusive monitor (`a64.reserved_addr = -1`), as every exception entry does.
-fn clear_exclusive_monitor(store: &mut Store<StoreData>, instance: Instance) -> Result<(), KernelBug> {
-    let name = format!("{}.{}", link::MODULE, link::register_name(link::RESERVED_ADDR));
-    if let Some(g) = instance.get_global(&mut *store, &name) {
-        g.set(&mut *store, Val::I64(-1)).map_err(KernelBug::Engine)?;
+/// Finds `(base_pc, bias)` of the translated module a trapping frame is in: the address its
+/// first function was translated at, and how far from there the module is loaded.
+fn module_base_and_bias(proc_vm: &ProcessVm, entry_inst: Instance, module: u64) -> Option<(u64, u64)> {
+    if proc_vm.module.id() == module {
+        let base_pc = global_of(&proc_vm.store, entry_inst, link::BASE_PC)?.get(&proc_vm.store).ok()?.i64()?;
+        return Some((base_pc.cast_unsigned(), 0));
     }
-    Ok(())
-}
-
-/// Finds `(base_pc, bias)` for the translated `module` that owns a trapping frame.
-fn module_base_and_bias(
-    proc_vm: &mut ProcessVm,
-    entry_inst: Instance,
-    module: &Module,
-) -> Option<(u64, u64)> {
-    if Module::same(&proc_vm.module, module) {
-        let base_pc = get_i64_global(&mut proc_vm.store, entry_inst, link::BASE_PC)?;
-        return Some((base_pc, 0));
-    }
-    let obj = proc_vm.elf.as_ref()?.objects().iter().find(|o| Module::same(&o.module, module))?;
+    let obj = proc_vm.elf.as_ref()?.objects().iter().find(|o| o.module.id() == module)?;
     Some((obj.base_pc?, obj.bias))
 }
 
-/// Maps `frame.module_offset()` back to `(pc_as_translated, runtime_guest_pc)`.
-fn resolve_frame_pc(
-    proc_vm: &mut ProcessVm,
-    entry_inst: Instance,
-    frame: &FrameInfo,
-) -> Option<(u64, u64)> {
-    let offset = frame.module_offset()?;
-    let module = frame.module();
-    let first_offset = module.functions().nth(link::FIRST_GUEST_DEFINED)?.module_offset?;
-    let (base_pc, bias) = module_base_and_bias(proc_vm, entry_inst, module)?;
-    let pc_as_translated = (offset as u64).wrapping_add(base_pc.wrapping_sub(first_offset as u64));
+/// The symbols of the module `frame` is in, if it is a module of the process.
+fn symbols_of<'a>(proc_vm: &'a ProcessVm, frame: &Frame) -> Option<&'a ModuleSymbols> {
+    let id = frame.module?;
+    let module = match proc_vm.module.id() == id {
+        true => &proc_vm.module,
+        false => &proc_vm.elf.as_ref()?.objects().iter().find(|o| o.module.id() == id)?.module,
+    };
+    ModuleSymbols::of(module)
+}
+
+/// Maps the source location of `frame` back to `(pc_as_translated, runtime_guest_pc)`. The
+/// location of an instruction is the address it was linked at; the module's first function
+/// says how far from there the module was translated.
+fn resolve_frame_pc(proc_vm: &ProcessVm, entry_inst: Instance, frame: &Frame) -> Option<(u64, u64)> {
+    let location = u64::from(frame.location?);
+    let first = symbols_of(proc_vm, frame)?.first_start()?;
+    let (base_pc, bias) = module_base_and_bias(proc_vm, entry_inst, frame.module?)?;
+    let pc_as_translated = location.wrapping_add(base_pc.wrapping_sub(first));
     Some((pc_as_translated, pc_as_translated.wrapping_add(bias)))
 }
 
-/// Decodes the embedded [`meta::RegMap`] from `module`'s native own-code body (`Callee::Code`).
-fn decode_module_regmap(module: &Module) -> Option<meta::RegMap> {
-    let code_func = module
-        .functions()
-        .find(|f| f.name.as_deref().and_then(Role::named) == Some(Role::Callee(Callee::Code)))?;
-    let end = code_func.offset.checked_add(code_func.len)?;
-    let bytes = module.text().get(code_func.offset..end)?;
-    meta::decode(bytes)
+/// The thread's registers at a fault in the code made of its file's own instructions
+/// (`docs/arch.md` §8.17): that code has them in the processor's registers and in the frame
+/// of the thunk that entered it, which the engine kept of the fault, and the module's
+/// register map says which is where at `pc_as_translated`.
+fn own_code_cpu(
+    proc_vm: &ProcessVm,
+    frame: &Frame,
+    err: &ExecError,
+    pc_as_translated: u64,
+    fault_pc: u64,
+) -> Option<Cpu> {
+    let trap = err.trap()?;
+    let host = trap.registers()?;
+    let map = meta::decode(symbols_of(proc_vm, frame)?.register_map())?;
+    let regs = map.regs_at(pc_as_translated);
+    meta::recover_cpu(&regs, fault_pc, &host.gprs, host.flags, &host.vectors, trap.frame_top())
 }
 
 /// Determines the exact `(signal, si_addr)` of a memory/alignment trap at `fault_pc` by probing
@@ -204,14 +229,14 @@ fn decode_module_regmap(module: &Module) -> Option<meta::RegMap> {
 /// fault address when the probe cannot reproduce the fault (e.g. `stxr` without reservation or
 /// host-file `SIGBUS` past EOF).
 fn diagnose_memory_fault(
-    proc_vm: &mut ProcessVm,
+    proc_vm: &ProcessVm,
     cpu: &Cpu,
     fault_pc: u64,
-    trap: Trap,
-    err: &wasmtime::Error,
+    unaligned: bool,
+    err: &ExecError,
 ) -> Result<(u8, u64), KernelBug> {
-    let default_sig = if trap == Trap::HeapMisaligned { SIGBUS } else { SIGSEGV };
-    let mem = ProcMem::new(&mut proc_vm.store, proc_vm.memory)?;
+    let default_sig = if unaligned { SIGBUS } else { SIGSEGV };
+    let mem = ProcMem::new(&proc_vm.store, proc_vm.memory)?;
     let mut word_bytes = [0_u8; 4];
     // Static AArch64 executables keep `.text` in `RW` pages (dynamic libraries in `RX`),
     // so read the faulting instruction via `read_into`, matching `dyncall::a64::resume`.
@@ -241,122 +266,90 @@ fn diagnose_memory_fault(
 /// Classifies a trap in a translated AArch64 thread and reconstructs its architectural state if
 /// it is a recoverable synchronous guest fault.
 fn recover_fault(
-    proc_vm: &mut ProcessVm,
-    entry_inst: Instance,
-    err: &wasmtime::Error,
+    proc_vm: &ProcessVm,
+    registers: &Registers<'_>,
+    err: &ExecError,
 ) -> Result<Option<RecoveredFault>, KernelBug> {
-    let Some(bt) = err.downcast_ref::<WasmBacktrace>() else {
+    let entry_inst = registers.instance;
+    let Some(youngest) = err.frames().first() else {
         return Ok(None);
     };
-    let Some(youngest) = bt.frames().first() else {
-        return Ok(None);
-    };
-    let func_name = youngest.func_name().unwrap_or("");
+    let func_name = symbols_of(proc_vm, youngest).zip(youngest.func).and_then(|(symbols, func)| symbols.func_name(func));
+    let func_name = func_name.unwrap_or("");
     let role = Role::named(func_name);
+    // A function of the guest's own, compiled: its registers are in the globals.
+    let compiled = role.is_none() && !is_synthetic_name(func_name);
+    let fault_at = |sig, si_addr, fault_pc, require_altstack| {
+        Ok(Some(RecoveredFault { sig, si_addr, fault_pc, require_altstack, cpu: None }))
+    };
 
     // 1. Memory/alignment fault raised by `submilli.__a64_exec` for an uncompiled SIMD access.
-    if let Some(HostTrap::A64Fault { sig, addr, .. }) = err.downcast_ref::<HostTrap>() {
-        if (*sig == SIGSEGV || *sig == SIGBUS) && role.is_none() && !is_synthetic_name(func_name) {
+    if let Some(HostTrap::A64Fault { sig, addr, .. }) = err.host_trap() {
+        if (*sig == SIGSEGV || *sig == SIGBUS) && compiled {
             let Some((_, fault_pc)) = resolve_frame_pc(proc_vm, entry_inst, youngest) else {
                 return Ok(None);
             };
-            return Ok(Some(RecoveredFault {
-                sig: *sig,
-                si_addr: addr.unwrap_or(0),
-                fault_pc,
-                require_altstack: false,
-                cpu: None,
-            }));
+            return fault_at(*sig, addr.unwrap_or(0), fault_pc, false);
         }
         return Ok(None);
     }
 
-    let Some(&trap) = err.downcast_ref::<Trap>() else {
+    let Some(code) = err.trap().map(|trap| trap.code()) else {
         return Ok(None);
     };
-
-    match trap {
-        Trap::MemoryOutOfBounds | Trap::HeapMisaligned => match role {
-            Some(Role::Callee(Callee::Code)) => {
-                let Some((pc_as_translated, fault_pc)) = resolve_frame_pc(proc_vm, entry_inst, youngest) else {
-                    return Ok(None);
-                };
-                let Some(stack) = youngest.stack() else {
-                    return Ok(None);
-                };
-                let Some(arm) = stack.arm64_regs() else {
-                    return Ok(None);
-                };
-                let Some(reg_map) = decode_module_regmap(youngest.module()) else {
-                    return Ok(None);
-                };
-                let regs = reg_map.regs_at(pc_as_translated);
-                let Some(cpu) = meta::recover_cpu(
-                    &regs,
-                    fault_pc,
-                    &arm.x,
-                    arm.pstate,
-                    &arm.v,
-                    stack.fp(),
-                    stack.frame_top(),
-                ) else {
-                    return Ok(None);
-                };
-                let (sig, si_addr) = diagnose_memory_fault(proc_vm, &cpu, fault_pc, trap, err)?;
-                Ok(Some(RecoveredFault { sig, si_addr, fault_pc, require_altstack: false, cpu: Some(cpu) }))
-            }
-            None if !is_synthetic_name(func_name) => {
-                let Some((_, fault_pc)) = resolve_frame_pc(proc_vm, entry_inst, youngest) else {
-                    return Ok(None);
-                };
-                let Some(cpu) = load_cpu_from_globals(&mut proc_vm.store, entry_inst, fault_pc) else {
-                    return Ok(None);
-                };
-                let (sig, si_addr) = diagnose_memory_fault(proc_vm, &cpu, fault_pc, trap, err)?;
-                Ok(Some(RecoveredFault { sig, si_addr, fault_pc, require_altstack: false, cpu: None }))
-            }
-            _ => Ok(None),
-        },
-        Trap::StackOverflow => match role {
-            Some(Role::Enter | Role::Run) => {
-                // `thunk::entry` trapped before loading registers: globals are already current
-                // and `x4` (`ARG`) holds the target guest PC.
-                let fault_pc = youngest
-                    .stack()
-                    .and_then(|s| s.arm64_regs())
-                    .map(|r| r.x[4])
-                    .or_else(|| get_i64_global(&mut proc_vm.store, entry_inst, "pc"))
-                    .unwrap_or(0);
-                let Some(sp) = get_i64_global(&mut proc_vm.store, entry_inst, "sp") else {
-                    return Ok(None);
-                };
-                Ok(Some(RecoveredFault { sig: SIGSEGV, si_addr: sp, fault_pc, require_altstack: true, cpu: None }))
-            }
-            None if !is_synthetic_name(func_name) => {
-                let Some((_, fault_pc)) = resolve_frame_pc(proc_vm, entry_inst, youngest) else {
-                    return Ok(None);
-                };
-                let Some(sp) = get_i64_global(&mut proc_vm.store, entry_inst, "sp") else {
-                    return Ok(None);
-                };
-                Ok(Some(RecoveredFault { sig: SIGSEGV, si_addr: sp, fault_pc, require_altstack: true, cpu: None }))
-            }
-            _ => Ok(None),
-        },
-        Trap::IndirectCallToNull | Trap::TableOutOfBounds
-            if matches!(func_name, "__a64_route" | "__a64_arrive")
-                || (role.is_none() && !is_synthetic_name(func_name)) =>
-        {
-            let Some(fault_pc) = get_i64_global(&mut proc_vm.store, entry_inst, "pc") else {
+    match code {
+        TrapCode::MemoryOutOfBounds | TrapCode::UnalignedAtomic if role == Some(Role::Callee(Callee::Code)) => {
+            let Some((pc_as_translated, fault_pc)) = resolve_frame_pc(proc_vm, entry_inst, youngest) else {
                 return Ok(None);
             };
-            Ok(Some(RecoveredFault { sig: SIGSEGV, si_addr: fault_pc, fault_pc, require_altstack: false, cpu: None }))
+            let Some(cpu) = own_code_cpu(proc_vm, youngest, err, pc_as_translated, fault_pc) else {
+                return Ok(None);
+            };
+            let unaligned = code == TrapCode::UnalignedAtomic;
+            let (sig, si_addr) = diagnose_memory_fault(proc_vm, &cpu, fault_pc, unaligned, err)?;
+            Ok(Some(RecoveredFault { sig, si_addr, fault_pc, require_altstack: false, cpu: Some(cpu) }))
         }
-        Trap::UnreachableCodeReached if func_name == "__a64_unknown_target" => {
-            let Some(fault_pc) = get_i64_global(&mut proc_vm.store, entry_inst, "pc") else {
+        TrapCode::MemoryOutOfBounds | TrapCode::UnalignedAtomic if compiled => {
+            let Some((_, fault_pc)) = resolve_frame_pc(proc_vm, entry_inst, youngest) else {
                 return Ok(None);
             };
-            Ok(Some(RecoveredFault { sig: SIGSEGV, si_addr: fault_pc, fault_pc, require_altstack: false, cpu: None }))
+            let Some(cpu) = registers.cpu(fault_pc) else {
+                return Ok(None);
+            };
+            let unaligned = code == TrapCode::UnalignedAtomic;
+            let (sig, si_addr) = diagnose_memory_fault(proc_vm, &cpu, fault_pc, unaligned, err)?;
+            fault_at(sig, si_addr, fault_pc, false)
+        }
+        TrapCode::StackExhausted if matches!(role, Some(Role::Enter | Role::Run)) => {
+            // The entry trapped before it loaded registers: the globals are current and
+            // `a64.pc` holds the address it was entered for.
+            let (Some(fault_pc), Some(sp)) = (registers.word("pc"), registers.word("sp")) else {
+                return Ok(None);
+            };
+            fault_at(SIGSEGV, sp, fault_pc, true)
+        }
+        TrapCode::StackExhausted if compiled => {
+            let Some((_, fault_pc)) = resolve_frame_pc(proc_vm, entry_inst, youngest) else {
+                return Ok(None);
+            };
+            let Some(sp) = registers.word("sp") else {
+                return Ok(None);
+            };
+            fault_at(SIGSEGV, sp, fault_pc, true)
+        }
+        TrapCode::UninitializedElement | TrapCode::UndefinedElement | TrapCode::TableOutOfBounds
+            if matches!(func_name, "__a64_route" | "__a64_arrive") || compiled =>
+        {
+            let Some(fault_pc) = registers.word("pc") else {
+                return Ok(None);
+            };
+            fault_at(SIGSEGV, fault_pc, fault_pc, false)
+        }
+        TrapCode::Unreachable if func_name == "__a64_unknown_target" => {
+            let Some(fault_pc) = registers.word("pc") else {
+                return Ok(None);
+            };
+            fault_at(SIGSEGV, fault_pc, fault_pc, false)
         }
         _ => Ok(None),
     }
@@ -364,32 +357,37 @@ fn recover_fault(
 
 /// Outcome of attempting to deliver a synchronous AArch64 trap to a guest signal handler.
 pub(crate) enum FaultOutcome {
-    /// A guest handler accepted the signal and a replacement fiber was installed.
+    /// The fault was queued and the thread goes on in its handler.
     Delivered,
-    /// No handler accepted the signal; carries the exact diagnosed fatal signal and guest fault
-    /// address when available (e.g. for own-code OOB or misaligned atomic accesses routed through
-    /// the one-word null-page trap stub).
+    /// Nothing takes the fault: the process ends. What was found out of it, if anything.
     Unhandled { signal: Option<u8>, fault_address: Option<u64> },
 }
 
 /// Attempts to deliver a trapping Wasm/native fault in a translated AArch64 thread to a guest
 /// signal handler.
+///
+/// `finished` is the thread, whose call the fault ended. Its registers are as the fault left
+/// them; if the fault is delivered the same thread is started again in
+/// `a64.fault_resume(fault_pc)`, and `finished` is left empty.
 pub(crate) fn try_deliver(
     os: &Arc<Os>,
     proc_vm: &mut ProcessVm,
     tid: i32,
-    err: &wasmtime::Error,
-    guard: Option<BudgetGuard>,
+    err: &ExecError,
+    finished: &mut Option<ChargedFiber>,
 ) -> Result<FaultOutcome, KernelBug> {
     let unhandled = |signal, fault_address| Ok(FaultOutcome::Unhandled { signal, fault_address });
     let Some(entry_inst) = proc_vm.get_thread(tid).map(|tv| tv.ctx.entry_instance()) else {
         return unhandled(None, None);
     };
     let resume_name = format!("{}.{}", link::MODULE, link::FAULT_RESUME);
-    let Ok(fault_resume) = entry_inst.get_typed_func::<i64, ()>(&mut proc_vm.store, &resume_name) else {
+    let Ok(Some(fault_resume)) = entry_inst.func(&proc_vm.store, &resume_name) else {
         return unhandled(None, None);
     };
-    let Some(guard) = guard else {
+    if fault_resume.ty(&proc_vm.store).ok() != Some(FuncType::new([ValType::I64], [])) {
+        return unhandled(None, None);
+    }
+    let Some(fiber) = finished.as_ref() else {
         return unhandled(None, None);
     };
     let pid = proc_vm.pid;
@@ -400,7 +398,8 @@ pub(crate) fn try_deliver(
         }
     }
 
-    let Some(recovered) = recover_fault(proc_vm, entry_inst, err)? else {
+    let registers = Registers { store: &proc_vm.store, thread: fiber.thread(), instance: entry_inst };
+    let Some(recovered) = recover_fault(proc_vm, &registers, err)? else {
         return unhandled(None, None);
     };
 
@@ -415,23 +414,17 @@ pub(crate) fn try_deliver(
     if !queued {
         return unhandled(Some(recovered.sig), Some(recovered.si_addr));
     }
-
     if let Some(cpu) = &recovered.cpu {
-        store_cpu_to_globals(&mut proc_vm.store, entry_inst, cpu)?;
-    } else {
-        clear_exclusive_monitor(&mut proc_vm.store, entry_inst)?;
+        registers.store(cpu)?;
     }
+    registers.clear_exclusive_monitor()?;
 
-    let Ok(fiber_id) = proc_vm
-        .store
-        .spawn_task_fiber(fault_resume, recovered.fault_pc.cast_signed())
-    else {
-        return unhandled(Some(recovered.sig), Some(recovered.si_addr));
-    };
-    if let Some(tv) = proc_vm.get_thread_mut(tid) {
-        tv.fiber = Some(ChargedFiber::with_guard(fiber_id, guard));
-        Ok(FaultOutcome::Delivered)
-    } else {
-        unhandled(Some(recovered.sig), Some(recovered.si_addr))
+    let resumed = finished.take().map(|fiber| fiber.restart(fault_resume, vec![Val::I64(recovered.fault_pc.cast_signed())]));
+    match (proc_vm.get_thread_mut(tid), resumed) {
+        (Some(tv), Some(fiber)) => {
+            tv.fiber = Some(fiber);
+            Ok(FaultOutcome::Delivered)
+        }
+        _ => unhandled(Some(recovered.sig), Some(recovered.si_addr)),
     }
 }

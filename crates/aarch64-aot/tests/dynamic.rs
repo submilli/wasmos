@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use wasmos_aarch64_aot::{link, object_layout, translate, translate_object, Error, Kind};
-use wasmtime_environ::wasmparser::{Parser, Payload, TypeRef, Validator, WasmFeatures};
+use wasmos_wasm_compile::{ImportKind, ModuleDesc};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kernel/tests/fixtures/aarch64").join(name);
@@ -29,30 +29,19 @@ struct Shape {
     data_segments: u32,
 }
 
-fn shape(wasm: &[u8]) -> Shape {
-    Validator::new_with_features(WasmFeatures::all())
-        .validate_all(wasm)
-        .unwrap_or_else(|e| panic!("the envelope is not valid WebAssembly: {e}"));
-    let mut shape = Shape::default();
-    for payload in Parser::new(0).parse_all(wasm) {
-        match payload.unwrap_or_else(|e| panic!("parse: {e}")) {
-            Payload::ImportSection(reader) => {
-                for import in reader.into_imports() {
-                    let import = import.unwrap_or_else(|e| panic!("import: {e}"));
-                    shape.imported_tables += u32::from(matches!(import.ty, TypeRef::Table(_)));
-                    shape.imports.insert(format!("{}.{}", import.module, import.name));
-                }
-            }
-            Payload::ExportSection(reader) => {
-                for export in reader {
-                    shape.exports.insert(export.unwrap_or_else(|e| panic!("export: {e}")).name.to_string());
-                }
-            }
-            Payload::TableSection(reader) => shape.tables = reader.count(),
-            Payload::DataSection(reader) => shape.data_segments = reader.count(),
-            _ => {}
-        }
+fn shape(desc: &ModuleDesc) -> Shape {
+    desc.validate().unwrap_or_else(|e| panic!("the description is not a valid module: {e}"));
+    let mut shape = Shape {
+        imported_tables: desc.imported_tables,
+        tables: desc.tables.len() as u32 - desc.imported_tables,
+        data_segments: desc.data.len() as u32,
+        ..Shape::default()
+    };
+    for import in &desc.imports {
+        assert_eq!(matches!(import.kind, ImportKind::Table(_)), import.name.ends_with("directory"), "{}", import.name);
+        shape.imports.insert(format!("{}.{}", import.module, import.name));
     }
+    shape.exports = desc.exports.iter().map(|export| export.name.clone()).collect();
     shape
 }
 
@@ -68,7 +57,7 @@ fn register_file() -> impl Iterator<Item = String> {
 fn an_executable_with_a_dynamic_linker_exports_what_objects_are_bound_to() {
     for name in ["dyn/dynamic.elf", "dyn/dynamicfixed.elf", "alpine/busybox.elf"] {
         let elf = fixture(name);
-        let shape = shape(&translate(&elf).unwrap_or_else(|e| panic!("{name}: {e}")).envelope);
+        let shape = shape(&translate(&elf).unwrap_or_else(|e| panic!("{name}: {e}")).desc);
         for export in register_file().chain([link::DIRECTORY, link::ARRIVE, link::SIGRETURN].map(linked)) {
             assert!(shape.exports.contains(&export), "{name}: no export {export}");
         }
@@ -87,12 +76,12 @@ fn an_executable_with_a_dynamic_linker_exports_what_objects_are_bound_to() {
     let linker = fixture("alpine/ld-musl-aarch64.elf");
     let layout = object_layout(&linker, Kind::Executable).unwrap_or_else(|e| panic!("{e}"));
     assert!(layout.linker && layout.interp.is_none());
-    let exports = shape(&translate(&linker).unwrap_or_else(|e| panic!("the linker: {e}")).envelope).exports;
+    let exports = shape(&translate(&linker).unwrap_or_else(|e| panic!("the linker: {e}")).desc).exports;
     assert!(exports.contains(&linked(link::DIRECTORY)) && exports.contains("_start"));
     // A statically linked executable has none of it, position-independent or not.
     let layout = object_layout(&fixture("process.elf"), Kind::Executable).unwrap_or_else(|e| panic!("{e}"));
     assert!(!layout.linker && layout.interp.is_none());
-    let shape = shape(&translate(&fixture("torture.elf")).unwrap_or_else(|e| panic!("torture: {e}")).envelope);
+    let shape = shape(&translate(&fixture("torture.elf")).unwrap_or_else(|e| panic!("torture: {e}")).desc);
     assert!(!shape.exports.contains(&linked(link::DIRECTORY)) && !shape.exports.contains(&linked(link::ARRIVE)));
     assert_eq!(shape.tables, 1);
 }
@@ -102,7 +91,7 @@ fn an_object_has_code_and_takes_everything_else_from_the_executable() {
     for name in ["dyn/libgreet.elf", "dyn/plugin.elf", "alpine/ld-musl-aarch64.elf"] {
         let elf = fixture(name);
         let translation = translate_object(&elf).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let shape = shape(&translation.envelope);
+        let shape = shape(&translation.desc);
         for import in register_file().chain([link::DIRECTORY, link::SIGRETURN].map(linked)) {
             assert!(shape.imports.contains(&import), "{name}: no import {import}");
         }
@@ -125,11 +114,11 @@ fn an_object_is_the_same_module_wherever_it_is_loaded() {
     // Nothing about a process goes into the translation: the bytes are the cache key.
     let elf = fixture("dyn/libgreet.elf");
     let (a, b) = (translate_object(&elf), translate_object(&elf));
-    assert_eq!(a.map(|t| t.envelope).ok(), b.map(|t| t.envelope).ok());
+    assert_eq!(a.map(|t| t.desc).ok(), b.map(|t| t.desc).ok());
     // A dynamic linker can also be run as a program. That is another module of the same file.
     let linker = fixture("alpine/ld-musl-aarch64.elf");
-    let as_program = translate(&linker).unwrap_or_else(|e| panic!("as a program: {e}")).envelope;
-    let as_object = translate_object(&linker).unwrap_or_else(|e| panic!("as an object: {e}")).envelope;
+    let as_program = translate(&linker).unwrap_or_else(|e| panic!("as a program: {e}")).desc;
+    let as_object = translate_object(&linker).unwrap_or_else(|e| panic!("as an object: {e}")).desc;
     assert_ne!(as_program, as_object);
 }
 

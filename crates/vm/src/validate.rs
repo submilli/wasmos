@@ -9,7 +9,7 @@ use wasmos_abi::{
     SUBMILLI_DYNCALL_PREFIX, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE, TARGET_SECTION_NAME,
     TargetHeader,
 };
-use wasmtime::{ExternType, Module, Mutability, ValType};
+use wasmos_wasm_engine::{AddrType, ExternType, Module, ModuleOptions, ValType};
 
 use crate::error::GuestFault;
 
@@ -20,6 +20,26 @@ pub(crate) fn is_dyncall_import(module: &str, name: &str) -> bool {
 
 /// Parses and validates the `submilli.target` v2 custom section, and rejects a module that
 /// defines its own memory or carries an active data segment (`docs/abi.md` §2.1, §2.2).
+/// What the kernel asks of the engine in every Wasm module it compiles (`docs/arch.md` §4.3):
+///
+/// - A thread has its own value of every mutable global the module defines (its stack
+///   pointer, its TLS base), of the stack pointer and the kernel block a module of a
+///   dynamically linked process imports, and of every address such a module takes from
+///   `GOT.mem`, which for a thread-local symbol is the thread's own.
+/// - `__submilli_signal_poll` is what a thread runs at a safepoint that was asked to poll.
+///   The two functions a thread runs before it has a kernel block are not made to poll.
+#[must_use]
+pub(crate) fn module_options() -> ModuleOptions {
+    let name = |module: &str, name: &str| (module.to_string(), name.to_string());
+    ModuleOptions {
+        thread_globals: true,
+        thread_imports: vec![name("env", "__stack_pointer"), name(SUBMILLI_MODULE, SUBMILLI_KERNEL_BLOCK_IMPORT)],
+        thread_import_modules: vec!["GOT.mem".to_string()],
+        poll: Some(wasmos_abi::EXPORT_SIGNAL_POLL.to_string()),
+        unpolled: vec!["__submilli_thread_start".to_string(), "__wasm_init_tls".to_string()],
+    }
+}
+
 pub fn extract_target_header(wasm: &[u8]) -> Result<TargetHeader, GuestFault> {
     let enoexec = |msg: &'static str| GuestFault::invalid_binary(Errno::Enoexec, msg);
     if wasm.get(..8).ok_or_else(|| enoexec("truncated Wasm header"))? != b"\0asm\x01\0\0\0" {
@@ -79,18 +99,17 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), GuestFault
     let _ = wasm;
     let enoexec = |msg: &'static str| GuestFault::invalid_binary(Errno::Enoexec, msg);
     for imp in module.imports() {
-        let (mod_name, sym_name) = (imp.module(), imp.name());
-        match imp.ty() {
+        let (mod_name, sym_name) = (imp.module.as_str(), imp.name.as_str());
+        match &imp.ty {
             ExternType::Memory(mty) => {
-                if !mty.is_64()
-                    || mty.is_shared()
+                if mty.addr != AddrType::I64
                     || (mod_name == SUBMILLI_MODULE && sym_name != SUBMILLI_MEMORY_IMPORT)
                 {
                     return Err(enoexec("invalid imported memory type or name"));
                 }
             }
             ExternType::Table(tty) => {
-                if tty.minimum() >= DYN_BASE
+                if tty.limits.min >= DYN_BASE
                     || mod_name == SUBMILLI_MODULE
                     || mod_name == LINUX_MODULE
                 {
@@ -100,8 +119,8 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), GuestFault
             ExternType::Global(gty) => {
                 if mod_name == SUBMILLI_MODULE {
                     if sym_name != SUBMILLI_KERNEL_BLOCK_IMPORT
-                        || !matches!(gty.content(), ValType::I64)
-                        || gty.mutability() != Mutability::Var
+                        || gty.content != ValType::I64
+                        || !gty.mutable
                     {
                         return Err(enoexec("invalid submilli.__kernel_block global import"));
                     }
@@ -113,10 +132,8 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), GuestFault
                 if mod_name == SUBMILLI_MODULE {
                     let unit = sym_name == SUBMILLI_A64_EXEC_IMPORT
                         || ((sym_name == SUBMILLI_A64_RESUME_IMPORT || sym_name == SUBMILLI_A64_GENERATED_IMPORT)
-                            && fty.params().len() == 1
-                            && matches!(fty.params().next(), Some(ValType::I64))
-                            && fty.results().len() == 1
-                            && matches!(fty.results().next(), Some(ValType::I64)));
+                            && fty.params() == [ValType::I64]
+                            && fty.results() == [ValType::I64]);
                     if !is_dyncall_import(mod_name, sym_name) && !unit {
                         return Err(enoexec("unknown submilli.* function import"));
                     }
@@ -124,14 +141,13 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), GuestFault
                     let spec = lookup_by_import_name(sym_name)
                         .ok_or_else(|| enoexec("unknown linux.SYS_* import"))?;
                     let params_ok = fty.params().len() == spec.params.len()
-                        && fty.params().zip(spec.params.iter()).all(|(actual, expected)| {
+                        && fty.params().iter().zip(spec.params.iter()).all(|(actual, expected)| {
                             matches!(
                                 (actual, expected),
                                 (ValType::I32, WasmScalar::I32) | (ValType::I64, WasmScalar::I64)
                             )
                         });
-                    let results_ok = fty.results().len() == 1
-                        && matches!(fty.results().next(), Some(ValType::I64));
+                    let results_ok = fty.results() == [ValType::I64];
                     if !params_ok || !results_ok {
                         return Err(enoexec("mismatched linux.SYS_* signature"));
                     }
@@ -145,8 +161,8 @@ pub fn validate_v2_module(wasm: &[u8], module: &Module) -> Result<(), GuestFault
         }
     }
     for exp in module.exports() {
-        if let ExternType::Table(tty) = exp.ty() {
-            if tty.minimum() >= DYN_BASE {
+        if let ExternType::Table(tty) = &exp.ty {
+            if tty.limits.min >= DYN_BASE {
                 return Err(enoexec("exported function table minimum >= DYN_BASE"));
             }
         }

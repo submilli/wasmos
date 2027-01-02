@@ -279,6 +279,7 @@ impl Os {
             }
             Err(e) => return Err(e.into()),
         };
+        handle.os().host.keep_trampolines();
         Ok(Loaded { handle, main, root_fds, prepared, epoch_run })
     }
 

@@ -8,11 +8,11 @@ description = "Ahead-of-time translation of linux/aarch64 executables to Craneli
 [dependencies]
 wasmos-abi = { path = "../abi" }
 wasmos-aarch64 = { path = "../aarch64" }
-wasmtime-internal-cranelift = { version = "=49.0.6" }
-wasmtime-environ = { version = "=49.0.6" }
+# The compile half of the engine: the module description, and the context a function body is
+# built in. Never the runtime half: this crate makes code and runs none.
+wasmos-wasm-compile = { path = "../wasm-compile" }
 cranelift-codegen = { version = "=0.136.6", default-features = false, features = ["std", "host-arch"] }
 cranelift-frontend = "=0.136.6"
-wasm-encoder = "0.258.3"
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
 
 [build-dependencies]

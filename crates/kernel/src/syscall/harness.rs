@@ -1,4 +1,4 @@
-//! Wasmtime-free unit-test harness (`SyscallHarness`) for [`SyscallCtx`] handlers (`M1-02`).
+//! Engine-free unit-test harness (`SyscallHarness`) for [`SyscallCtx`] handlers (`M1-02`).
 //!
 //! Runs syscall handlers directly against [`VecGuestMem`], [`FakeClock`], and
 //! [`DeterministicEntropy`] with page 0 (`[0, 64 KiB)`) marked `PROT_NONE`, requiring zero

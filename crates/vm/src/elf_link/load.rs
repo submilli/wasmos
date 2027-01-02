@@ -10,7 +10,8 @@ use wasmos_kernel::dylink::PreloadedDsoCache;
 use wasmos_kernel::mem::{GuestMem, PagePerm};
 use wasmos_kernel::mm::{AddressSpace, MmapBackingReq, MmapRequest, SMALL_PAGE_SIZE, small_pages_in};
 use wasmos_kernel::syscall::dso_preload::INTERP_BASE;
-use wasmtime::{Global, Instance, Memory, Module, Store};
+use wasmos_wasm_engine::{Global, Instance, Memory, Module};
+use crate::proc_store::Store;
 
 use super::{BoundObject, ElfLink};
 use crate::dylink::read_file_off_lock;
@@ -21,7 +22,9 @@ use crate::guest_mem::ProcMem;
 use crate::memory::WASM_PAGE_SIZE;
 use crate::os::Os;
 use crate::process_vm::ProcessVm;
-use crate::state::StoreData;
+
+/// Entries of the auxiliary vector: a type and its value.
+type AuxEntries = Vec<(u64, u64)>;
 
 /// A dynamic linker, read and laid out.
 struct Linker {
@@ -154,13 +157,13 @@ impl Interp {
     /// binds its code, and leaves the address the process starts at where the executable's
     /// `_start` takes it from. Returns the linking state and what the auxiliary vector says
     /// about it; neither for a statically linked executable.
-    pub(crate) async fn start(
+    pub(crate) fn start(
         interp: Option<(u64, Self)>,
         os: &Os,
-        store: &mut Store<StoreData>,
+        store: &mut Store,
         memory: Memory,
         (exe, kernel_block): (Instance, Option<Global>),
-    ) -> VmResult<(Option<ElfLink>, Vec<(u64, u64)>)> {
+    ) -> VmResult<(Option<ElfLink>, AuxEntries)> {
         let Some((base, interp)) = interp else { return Ok((None, Vec::new())) };
         let mut linked = ElfLink::new(store, interp.arch, exe, kernel_block, interp.exe_code)?;
         let mut described = vec![(AT_PAGESZ, SMALL_PAGE_SIZE)];
@@ -168,9 +171,8 @@ impl Interp {
             linker.write(store, memory, base)?;
             let (module, bias) = object_module(os, interp.arch, &linker.bytes, &linker.layout, base, &linker.path)?;
             let code = code_at(&linker.layout, base);
-            linked
-                .bind(os.linker(), store, memory, BoundObject { path: linker.path, module, bias, base_pc: None, code })
-                .await?;
+            let object = BoundObject { path: linker.path, module, bias, base_pc: None, code };
+            linked.bind(os.linker(), store, memory, object)?;
             linked.set_pc(store, base.wrapping_add(linker.layout.entry))?;
             described.push((AT_BASE, base));
         }
@@ -181,7 +183,7 @@ impl Interp {
 impl Linker {
     /// Writes the linker's segments to where [`Interp::map`] put them. For an image that is
     /// still being laid out: protection comes after.
-    fn write(&self, store: &mut Store<StoreData>, memory: Memory, base: u64) -> VmResult<()> {
+    fn write(&self, store: &mut Store, memory: Memory, base: u64) -> VmResult<()> {
         let (low, high) = self.layout.span();
         let (start, end) = (page_down(base.wrapping_add(low)), page_up(base.wrapping_add(high)));
         let mut guest = ProcMem::new(store, memory)?;
@@ -221,7 +223,7 @@ pub(crate) async fn map_code(
     }
     let Ok(layout) = arch.layout(&bytes, true) else { return Ok(()) };
     let Some(base) = layout.load_base(addr, offset) else { return Ok(()) };
-    let bound = async {
+    let bound = || -> VmResult<()> {
         let (module, bias) = object_module(os, arch, &bytes, &layout, base, &path)?;
         let ProcessVm { store, memory, elf, .. } = proc_vm;
         let Some(linked) = elf.as_mut() else { return Ok(()) };
@@ -229,9 +231,9 @@ pub(crate) async fn map_code(
             return Ok(());
         }
         let object = BoundObject { path, module, bias, base_pc: None, code: code_at(&layout, base) };
-        linked.bind(os.linker(), store, *memory, object).await
+        linked.bind(os.linker(), store, *memory, object)
     };
-    match bound.await {
+    match bound() {
         Err(VmError::Bug(bug)) => Err(bug),
         Err(VmError::OomKill(diagnosis)) => {
             os.trigger_oom_kill(*diagnosis);

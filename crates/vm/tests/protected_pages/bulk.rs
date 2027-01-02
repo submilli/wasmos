@@ -1,8 +1,12 @@
 //! M3-03: bulk memory operations whose range only partly lies in a protected page, the paths
 //! that share their host calls, and the checks that must not get in the way (`docs/arch.md`
 //! §6.2, §15). The layout and the harness are in `protected_pages.rs`.
+//!
+//! Two cases went with Wasmtime, because the engine has neither thing they were about: a copy
+//! between two memories of one module (a module has one memory), and `array.fill` and
+//! `array.copy` on storage of the engine's own (there is no GC heap).
 
-use super::encode::{T_2, T_3, T_GET, TestModule, i32c, i64c, local, sleb};
+use super::encode::{T_2, T_3, TestModule, i32c, i64c, local};
 use super::ops::CONST_LENS;
 use super::{FAULT, Kind, Outcome, PAGE, PAGES, SCRATCH, Space, outcome};
 
@@ -214,71 +218,4 @@ fn an_active_data_segment_over_a_protected_page_fails_instantiation_with_a_trap(
     // Instantiation failed cleanly each time: the store still instantiates and runs.
     space.load(&active(SCRATCH, b"87654321"));
     assert_eq!(space.ok(probe, "peek", &[SCRATCH]), u64::from_le_bytes(*b"87654321"));
-}
-
-#[test]
-fn each_side_of_a_copy_between_two_memories_is_checked_against_its_own_memory() {
-    let mut module = TestModule { own_memory: true, ..TestModule::default() }.with_peek_and_poke();
-    module.func(T_3, "export", [&local(0)[..], &local(1), &local(2), &copy(1, 0)].concat());
-    module.func(T_3, "import", [&local(0)[..], &local(1), &local(2), &copy(0, 1)].concat());
-    module.func(T_3, "within", [&local(0)[..], &local(1), &local(2), &copy(1, 1)].concat());
-    module.func(T_2, "fill1", [&local(0)[..], &i32c(0xbb), &local(1), &[0xfc, 0x0b, 1]].concat());
-    let mut space = Space::new();
-    let instance = space.load(&module.encode());
-
-    // Memory 1 is the module's own single page, all of it accessible. Only the side of a copy
-    // that lies in memory 0 can be refused, and only on the pages that are protected there.
-    for len in [16, 4096] {
-        for kind in Kind::ALL {
-            let at = kind.addr();
-            let read = if matches!(kind, Kind::ReadWrite | Kind::ReadOnly) { Outcome::Done } else { FAULT };
-            let write = if kind == Kind::ReadWrite { Outcome::Done } else { FAULT };
-            let what = format!("{len} bytes, {kind:?} page of memory 0");
-            assert_eq!(outcome(&space.call(instance, "export", &[0, at, len])), read, "from: {what}");
-            assert_eq!(outcome(&space.call(instance, "import", &[at, 0, len])), write, "to: {what}");
-        }
-        assert_eq!(outcome(&space.call(instance, "within", &[8192, 0, len])), Outcome::Done);
-        assert_eq!(outcome(&space.call(instance, "fill1", &[0, len])), Outcome::Done);
-    }
-    assert_eq!(outcome(&space.call(instance, "fill1", &[0, PAGE])), Outcome::Done);
-    assert_eq!(outcome(&space.call(instance, "fill1", &[1, PAGE])), FAULT, "memory 1 is one page");
-    // What was filled in memory 1 arrives in memory 0.
-    space.ok(instance, "import", &[SCRATCH, 0, 8]);
-    assert_eq!(space.ok(instance, "peek", &[SCRATCH]), 0xbbbb_bbbb_bbbb_bbbb);
-}
-
-#[test]
-fn storage_the_engine_owns_is_never_refused() {
-    // `array.fill` and `array.copy` on a byte array reach the same two host calls with
-    // addresses in the GC heap, which no linear memory of the instance contains.
-    const LEN: u32 = 4096;
-    let mut module = TestModule::default();
-    module.extra_types.push(vec![0x5e, 0x78, 0x01]); // (array (mut i8))
-    let array = 5_u8;
-    let mut body = Vec::new();
-    for dst in [0, 1] {
-        body.extend_from_slice(&[&i32c(LEN)[..], &[0xfb, 0x07, array, 0x21, dst]].concat());
-    }
-    // array.fill $a (local 0, 0, 0x5a, LEN)
-    body.extend_from_slice(&[&local(0)[..], &i32c(0), &i32c(0x5a), &i32c(LEN), &[0xfb, 0x10, array]].concat());
-    // array.copy $a $a (local 1, 0, local 0, 0, LEN)
-    body.extend_from_slice(
-        &[&local(1)[..], &i32c(0), &local(0), &i32c(0), &i32c(LEN), &[0xfb, 0x11, array, array]].concat(),
-    );
-    // i64.extend_i32_u (array.get_u $a (local 1, LEN - 1))
-    body.extend_from_slice(&[&local(1)[..], &i32c(LEN - 1), &[0xfb, 0x0d, array, 0xad]].concat());
-    let mut locals = vec![0x01, 0x02, 0x63];
-    sleb(&mut locals, i64::from(array));
-    module.funcs.push((T_GET, "arrays".to_string(), locals, body));
-
-    let mut space = Space::new();
-    let instance = space.load(&module.encode());
-    for _ in 0..4 {
-        assert_eq!(outcome(&space.call(instance, "arrays", &[])), Outcome::Done);
-        assert_eq!(space.ok(instance, "arrays", &[]), 0x5a);
-    }
-    // A trap of this instance's memory operations is not confused by any of that.
-    let probe = space.load(&dynamic_bulk_module().encode());
-    assert_eq!(outcome(&space.call(probe, "fill", &[Kind::NoAccess.addr(), 1])), FAULT);
-    assert_eq!(space.ok(instance, "arrays", &[]), 0x5a);
 }

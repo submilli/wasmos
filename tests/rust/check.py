@@ -136,7 +136,7 @@ def main() -> int:
         "--cache-dir",
         type=pathlib.Path,
         default=ROOT / "target/rust-wasmos-cache",
-        help="Persistent Wasmtime compiled-module cache directory.",
+        help="Persistent compiled-module cache directory.",
     )
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--memory", default="4g")

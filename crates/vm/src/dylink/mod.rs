@@ -5,6 +5,7 @@
 
 mod batch;
 mod dladdr;
+mod dlclose_shim;
 pub(crate) mod dlfcn;
 mod dlopen;
 pub(crate) mod fork;
@@ -23,10 +24,7 @@ use wasmos_abi::TargetHeader;
 use wasmos_kernel::dylink::{PreloadedDsoCache, parent_dir_of, parse_dylink0};
 use wasmos_kernel::entropy::Entropy;
 use wasmos_kernel::mm::{AddressSpace, AddressSpaceMode};
-use wasmtime::{
-    Global, GlobalType, Linker, Memory, Module, Mutability, Ref, RefType, Store, Table, TableType,
-    Val, ValType,
-};
+use wasmos_wasm_engine::{Global, GlobalType, Memory, Module, RefType, Table, TableType, Val, ValType};
 
 use self::batch::{BatchLinkConfig, DsoBatchItem, instantiate_and_link_dso_batch};
 pub(crate) use self::topo::read_file_off_lock;
@@ -38,8 +36,10 @@ use crate::memory::{
     WASM_PAGE_SIZE, align_up_pow2, allocate_image_memory, build_initial_image_regions,
     bytes_to_pages, init_kernel_block_at, mm_charge_to_vm_error,
 };
+use crate::linker::Linker;
 use crate::os::Os;
-use crate::state::{DynamicProcessVm, StoreData};
+use crate::proc_store::Store;
+use crate::state::DynamicProcessVm;
 use crate::thread_ctx::{DynamicThreadContext, ThreadContext};
 
 const DYNAMIC_MAIN_STACK_BYTES: u64 = 8 << 20;
@@ -112,7 +112,7 @@ fn plan_dynamic_image_layout(discovered: Vec<DiscoveredDso>, aux_pages: u64) -> 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_dynamic_image(
     os: &Os,
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     lookup_pid: i32,
     exe_path: &str,
     cwd: &str,
@@ -181,14 +181,13 @@ pub(crate) async fn spawn_dynamic_image(
         argv,
         env,
     )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn instantiate_dynamic_image(
+fn instantiate_dynamic_image(
     entropy: &dyn Entropy,
-    linker: &Linker<StoreData>,
-    store: &mut Store<StoreData>,
+    linker: &Linker,
+    store: &mut Store,
     mem: Memory,
     layout: DynamicImageLayout,
     mm: AddressSpace,
@@ -197,26 +196,17 @@ async fn instantiate_dynamic_image(
     env: &[&str],
 ) -> VmResult<SpawnedImage> {
     let kb_addr = layout.kb_page;
-    init_kernel_block_at(&mut *store, mem, kb_addr)?;
+    init_kernel_block_at(store, mem, kb_addr)?;
 
-    let stack_pointer = Global::new(
-        &mut *store,
-        GlobalType::new(ValType::I64, Mutability::Var),
-        Val::I64(i64::from_ne_bytes(layout.stack_high.to_ne_bytes())),
-    )
-    .map_err(classify_resource_error)?;
-    let kernel_block_ptr = Global::new(
-        &mut *store,
-        GlobalType::new(ValType::I64, Mutability::Var),
-        Val::I64(i64::from_ne_bytes(kb_addr.to_ne_bytes())),
-    )
-    .map_err(classify_resource_error)?;
-    let indirect_table = Table::new(
-        &mut *store,
-        TableType::new64(RefType::FUNCREF, 2, None),
-        Ref::Func(None),
-    )
-    .map_err(classify_resource_error)?;
+    // A thread's own: its stack and its kernel block (`thread_ctx`). What they start as is
+    // the first thread's.
+    let word = GlobalType { content: ValType::I64, mutable: true };
+    let stack_pointer = Global::new_thread_scoped(store, word, Val::I64(layout.stack_high.cast_signed()))
+        .map_err(classify_resource_error)?;
+    let kernel_block_ptr =
+        Global::new_thread_scoped(store, word, Val::I64(kb_addr.cast_signed())).map_err(classify_resource_error)?;
+    let indirect_table = Table::new(store, TableType::new64(RefType::FuncRef, 2, None), Val::FuncRef(None))
+        .map_err(classify_resource_error)?;
 
     let mut dyn_state = DynamicProcessVm {
         stack_pointer,
@@ -230,7 +220,6 @@ async fn instantiate_dynamic_image(
         exe_dir,
         got_mem: BTreeMap::new(),
         got_func: BTreeMap::new(),
-        linux_funcs: BTreeMap::new(),
         tls_got_relocs: Vec::new(),
         dladdr_strings: BTreeMap::new(),
         extra_table_slots: Vec::new(),
@@ -248,12 +237,11 @@ async fn instantiate_dynamic_image(
             strict_now: false,
         },
         &mut dso_tls_bases,
-    )
-    .await?;
+    )?;
 
     let sp_val = write_initial_stack(
         entropy,
-        &mut *store,
+        store,
         mem,
         &stack_pointer,
         argv,
@@ -263,9 +251,7 @@ async fn instantiate_dynamic_image(
         &[],
     )?;
     let sp_i64 = i64::try_from(sp_val).unwrap_or(0);
-    stack_pointer
-        .set(&mut *store, Val::I64(sp_i64))
-        .map_err(KernelBug::Engine)?;
+    store.set_global(stack_pointer, Val::I64(sp_i64)).map_err(KernelBug::Engine)?;
 
     let main_idx = dyn_state
         .find_by_handle(1)
@@ -281,7 +267,6 @@ async fn instantiate_dynamic_image(
         memory: mem,
         thread_ctx: ThreadContext::Dynamic(DynamicThreadContext {
             entry_instance: main_instance,
-            saved_sp: sp_i64,
             kb_addr,
             dso_tls_bases,
         }),

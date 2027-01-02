@@ -44,7 +44,7 @@ pub struct OsStats {
     pub oom_kill_count: u64,
     /// Configured OOM policy (`KillOs` or `Fail`).
     pub oom_policy: OomPolicy,
-    /// Live `wasmtime::Store` count owned by this OS.
+    /// Live stores of the engine (one per process) owned by this OS.
     pub live_stores: usize,
     /// Live Wasm `Instance` count across all `Store`s in this OS.
     pub live_instances: usize,

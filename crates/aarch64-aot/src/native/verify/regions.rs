@@ -20,7 +20,7 @@ use crate::native::{region_slot, Host, RegionVm};
 pub(super) const GUEST_FPCR: u64 = 1 << 25;
 /// Maximum allowed offset on a proven guest linear-memory address (`whole_store` probes).
 pub(super) const MAX_MEM_OFFSET: i16 = 2048;
-/// Maximum frame size below `x29` (`HEADER = 32` + up to 5 X pairs + 4 D pairs = 176).
+/// Maximum frame size below `x29` (`HEADER = 48` + up to 5 X pairs + 4 D pairs = 192).
 pub(super) const MAX_FRAME: u16 = region_slot::HEADER + 9 * 16;
 
 /// Abstract value of a host general-purpose register (`x0`..`x30`) or frame slot.
@@ -32,41 +32,35 @@ pub(super) enum RVal {
     Const(u64),
     /// Untouched entry value of host register `r`.
     EntryReg(u8),
-    /// Trusted `VMContext` pointer (`x2` at entry).
+    /// Trusted context of the region's instance (`x2` at entry).
     VmCtx,
+    /// Trusted context of the thread the region runs on (`x3` at entry).
+    Thread,
     /// Trusted `Cpu` hart pointer (`x4` at entry).
     HartPtr,
-    /// Trusted `VMStoreContext` pointer (`*[VmCtx + store]`).
-    StoreCtx,
-    /// Trusted `VMMemoryDefinition` pointer (`*[VmCtx + memory]`).
-    MemDef,
-    /// Base address of guest linear memory (`*[MemDef + memory_base]`).
+    /// Base address of guest linear memory (`*[VmCtx + memory]`).
     MemBase,
     /// Guest offset cut to the address space (`rn & mask`, `mask & !space == 0`).
     MemCut,
     /// Proven host address inside guest linear memory (`MemBase + MemCut + off`, `|off| <= MAX_MEM_OFFSET`).
     MemAddr(i16),
-    /// Trusted epoch counter pointer (`*[VmCtx + epoch]`).
+    /// Trusted epoch counter pointer (`*[Thread + epoch]`).
     EpochPtr,
-    /// Trusted `VMTableDefinition` pointer for the imported `regions` table.
-    TableDef,
-    /// Base address of the `regions` table (`*[TableDef + table_base]`).
+    /// Address of element 0 of the imported `regions` table (`*[VmCtx + table]`).
     TableBase,
     /// Table slot index proven `< table_slots` (`rn & (table_slots - 1)`).
     TableSlot,
-    /// Raw tagged funcref loaded from `TableBase[TableSlot]`.
-    RawFuncRef,
-    /// Untagged funcref (`RawFuncRef & !1`), possibly null.
+    /// Element loaded from `TableBase[TableSlot]`: the address of a function record, or zero.
     MaybeFuncRef,
-    /// Proven non-null `*const VMFuncRef`.
+    /// Proven non-null address of a function record.
     FuncRef,
-    /// Callee `VMContext` loaded from `*[FuncRef + func_ref_vmctx]`.
+    /// The context a record's code is called with, loaded from `*[FuncRef + func_ref_context]`.
     FuncVmCtx,
-    /// Callee `wasm_call` loaded from `*[FuncRef + func_ref_code]`, possibly null.
+    /// A record's code address loaded from `*[FuncRef + func_ref_code]`, possibly null.
     MaybeFuncCode,
-    /// Proven non-null callee `wasm_call` entry address.
+    /// Proven non-null code address of a record.
     FuncCode,
-    /// Engine host stack limit (`*[StoreCtx + stack_limit]`).
+    /// The thread's host stack limit (`*[Thread + stack_limit]`).
     StackLimit,
     /// `sp - StackLimit`.
     StackRoom,
@@ -123,7 +117,7 @@ impl RegionState {
     fn initial() -> Self {
         let mut x = [RVal::Any; 31];
         x[2] = RVal::VmCtx;
-        x[3] = RVal::EntryReg(3);
+        x[3] = RVal::Thread;
         x[4] = RVal::HartPtr;
         x[5] = RVal::EntryReg(5);
         for r in 19..=28_u8 {
@@ -449,8 +443,9 @@ impl RegionChecker<'_> {
                     return Self::refuse(at, Why::Indirect);
                 }
                 self.check_epilogue(at, &state)?;
+                // The next region runs with its own record's context, on this thread.
                 if state.get_x(2) != RVal::FuncVmCtx
-                    || state.get_x(3) != RVal::VmCtx
+                    || state.get_x(3) != RVal::Thread
                     || state.get_x(4) != RVal::HartPtr
                 {
                     return Self::refuse(at, Why::Register);

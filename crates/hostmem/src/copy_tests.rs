@@ -1,7 +1,7 @@
 //! Unit and concurrency tests for [`Reservation`]'s race-tolerant copies and atomic word
 //! operations (`docs/arch.md` I6, §11.2, §11.3; `docs/arch-plan.md` M6-02).
 
-#![allow(clippy::panic, clippy::arithmetic_side_effects)]
+#![allow(clippy::panic, clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -20,6 +20,40 @@ fn reserve(pages: usize) -> Reservation {
         guard_after: PAGE,
     })
     .unwrap_or_else(|e| panic!("reserve: {e}"))
+}
+
+/// A move and a fill of every length around the step they go in, at every distance that
+/// makes the two ranges of a move overlap one way or the other, against a model.
+#[test]
+fn a_move_keeps_an_overlap_and_a_fill_stays_in_its_range_at_every_length() {
+    let r = reserve(2);
+    r.commit(0, PAGE, Access::ReadWrite).unwrap_or_else(|e| panic!("commit: {e}"));
+    let mut model: Vec<u8> = (0..4096_usize).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+    r.write_from(0, &model).unwrap_or_else(|e| panic!("write: {e}"));
+    let same = |r: &Reservation, model: &[u8], what: &str| {
+        let mut seen = vec![0_u8; model.len()];
+        r.read_into(0, &mut seen).unwrap_or_else(|e| panic!("read: {e}"));
+        assert!(seen == model, "{what}");
+    };
+    for len in [0_usize, 1, 7, 64, 511, 512, 513, 1024, 1500] {
+        for (src, dst) in [(100_usize, 100_usize), (100, 101), (101, 100), (100, 611), (611, 100), (0, 2000)] {
+            r.move_within(dst, src, len).unwrap_or_else(|e| panic!("move: {e}"));
+            model.copy_within(src..src + len, dst);
+            same(&r, &model, &format!("move of {len} from {src} to {dst}"));
+        }
+        r.fill_with(333, len as u8, len).unwrap_or_else(|e| panic!("fill: {e}"));
+        model[333..333 + len].fill(len as u8);
+        same(&r, &model, &format!("fill of {len}"));
+    }
+    // What the table refuses changes nothing: a source that cannot be read, a destination
+    // that cannot be written, and a range that leaves the reservation.
+    assert!(matches!(r.move_within(0, PAGE - 1, 2), Err(HostMemError::AccessDenied { .. })));
+    assert!(matches!(r.move_within(PAGE - 1, 0, 2), Err(HostMemError::AccessDenied { .. })));
+    assert!(matches!(r.fill_with(PAGE - 600, 9, 601), Err(HostMemError::AccessDenied { .. })));
+    assert!(matches!(r.move_within(0, 2 * PAGE - 1, 2), Err(HostMemError::OutOfRange { .. })));
+    assert!(!r.host_move(PAGE - 1, 0, 2) && !r.host_fill(PAGE - 600, 9, 601));
+    same(&r, &model, "a refusal");
+    assert!(r.host_move(0, 8, 600) && r.host_fill(1, 7, 600));
 }
 
 #[test]

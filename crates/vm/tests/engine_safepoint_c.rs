@@ -1,16 +1,24 @@
+//! M0-20: no poll during a fork's unwind or rewind, and no frame of the host under a handler
+//! a safepoint runs (`docs/arch.md` §3.6, §10.1, §15; `docs/wasm-engine.md` §3.7, §6.6).
+
 #![allow(clippy::panic)]
 
+mod safepoint_rig;
 mod wasm_builders;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use wasmos_abi::{kernel_block, TargetHeader, EXPORT_SIGNAL_POLL};
 use wasmos_kernel::vfs::BaseImage;
 use wasmos_vm::{Host, HostConfig, KernelError, OsConfig};
-use wasmtime::{Caller, Engine, FiberStep, Func, Linker, Memory, MemoryTypeBuilder, Module, Store};
+use wasmos_wasm_engine::{
+    Config, Engine, Extern, Func, FuncType, Instance, Memory, MemoryType, Module, ModuleOptions,
+    Progress, Store, Thread, TrapCode, Val, ValType,
+};
 
+use safepoint_rig::{Sliced, func, global};
 use wasm_builders::{
-    op_call, op_i32, op_i64, op_mem, push_uleb, run_async, safepoint_engine, TestResult, WasmMod,
+    op_call, op_i32, op_i64, op_mem, push_uleb, run_async, TestResult, WasmMod,
 };
 
 fn build_v2_signal_poll_ops(
@@ -240,15 +248,13 @@ fn no_safepoint_poll_runs_during_fork_unwind_or_rewind() -> TestResult {
         memory_max: 64 << 20,
         ..OsConfig::default()
     };
-    let host = Arc::new(
-        Host::new(HostConfig::default()).map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?,
-    );
+    let host = Arc::new(Host::new(HostConfig::default()).map_err(|e| format!("{e:?}"))?);
     let (out, budget) = run_async(async {
         let handle = host.create_os(cfg)?.start().await?;
         let budget = Arc::clone(handle.budget());
         Ok::<_, KernelError>((handle.wait().await, budget))
     })
-    .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+    .map_err(|e| format!("{e:?}"))?;
     assert_eq!(
         out.exit_code, 0,
         "fork_sig failed with exit {}",
@@ -260,63 +266,59 @@ fn no_safepoint_poll_runs_during_fork_unwind_or_rewind() -> TestResult {
 }
 
 // M0-20 Test 6: No host frame sits under a safepoint-invoked signal handler (even nested
-// handlers and imported `env.__submilli_signal_poll`), so `max_wasm_entry_depth(Some(1))`
-// rejects `Func::call_on_fiber` re-entry while allowing safepoint signal handlers at depth 1.
+// handlers and imported `env.__submilli_signal_poll`): with a cap of one entry into compiled
+// code, which the thread's own call is, the handlers still run, while a host function that
+// calls back into compiled code from any of them is refused.
 #[test]
 fn safepoint_handler_has_no_host_frame_and_preserves_nesting_cap() -> TestResult {
     #[derive(Default)]
     struct DepthState {
         noop: Option<Func>,
         reentry_rejected: bool,
-        recorded_depths: Vec<(i32, usize)>,
-        engine: Option<Engine>,
+        /// The stage of each handler, and whether a call back from it was refused.
+        recorded: Vec<(i32, bool)>,
     }
 
-    let engine = safepoint_engine()?;
-    let mut store = Store::new(
-        &engine,
-        DepthState {
-            engine: Some(engine.clone()),
-            ..DepthState::default()
-        },
-    );
-    store.set_max_wasm_entry_depth(Some(1));
+    // The Host's engine allows 128 entries. One is what shows that a handler has none.
+    let engine = Engine::new(&Config { safepoints: true, entry_depth: 1, ..Config::default() })?;
+    let options = ModuleOptions { poll: Some(EXPORT_SIGNAL_POLL.to_string()), ..ModuleOptions::default() };
+    let store = Store::new(&engine);
+    let state = Arc::new(Mutex::new(DepthState::default()));
+    let noop_of = |state: &Arc<Mutex<DepthState>>| state.lock().unwrap_or_else(PoisonError::into_inner).noop;
+    // Whether a call back into compiled code from a host function is refused for its depth.
+    let refused = |caller: &mut wasmos_wasm_engine::Caller<'_>, noop: Option<Func>| {
+        let Some(noop) = noop else { return false };
+        let result = caller.call(noop, &[]);
+        result.err().and_then(|e| e.as_trap().map(wasmos_wasm_engine::Trap::code)) == Some(TrapCode::StackExhausted)
+    };
 
-    let mut linker = Linker::<DepthState>::new(&engine);
-    linker.func_wrap(
-        "host",
-        "verify_reentry_blocked",
-        |mut caller: Caller<'_, DepthState>| -> i32 {
-            let depth = caller.wasm_entry_depth();
-            let Some(noop) = caller.data().noop else {
-                return -1;
-            };
-            let res = noop.call_on_fiber(&mut caller, &[], &mut []);
-            if depth == 1 && res.is_err() {
-                caller.data_mut().reentry_rejected = true;
-                if let Some(eng) = caller.data().engine.clone() {
-                    eng.increment_epoch();
-                }
-                1
-            } else {
-                0
+    let verify_reentry_blocked = {
+        let (state, engine) = (Arc::clone(&state), engine.clone());
+        Func::new(&store, FuncType::new([], [ValType::I32]), move |caller, _, results| {
+            let blocked = refused(caller, noop_of(&state));
+            if blocked {
+                state.lock().unwrap_or_else(PoisonError::into_inner).reentry_rejected = true;
+                engine.increment_epoch();
             }
-        },
-    )?;
-    linker.func_wrap(
-        "host",
-        "record_depth",
-        |mut caller: Caller<'_, DepthState>, stage: i32| {
-            let depth = caller.wasm_entry_depth();
-            caller.data_mut().recorded_depths.push((stage, depth));
+            if let Some(result) = results.first_mut() {
+                *result = Val::I32(i32::from(blocked));
+            }
+            Ok(())
+        })?
+    };
+    let record_depth = {
+        let (state, engine) = (Arc::clone(&state), engine.clone());
+        Func::new(&store, FuncType::new([ValType::I32], []), move |caller, args, _| {
+            let stage = args.first().and_then(Val::i32).unwrap_or(-1);
+            let blocked = refused(caller, noop_of(&state));
+            state.lock().unwrap_or_else(PoisonError::into_inner).recorded.push((stage, blocked));
             if stage == 1 {
-                if let Some(eng) = caller.data().engine.clone() {
-                    eng.increment_epoch();
-                }
-                caller.request_signal_poll();
+                engine.increment_epoch();
+                caller.handle().request_poll();
             }
-        },
-    )?;
+            Ok(())
+        })?
+    };
 
     let mut m = WasmMod {
         import_mem64_min: Some(1),
@@ -374,25 +376,15 @@ fn safepoint_handler_has_no_host_frame_and_preserves_nesting_cap() -> TestResult
         ("run_result", 0x03, 2),
     ];
 
-    let mem = Memory::new(
-        &mut store,
-        MemoryTypeBuilder::new().memory64(true).min(1).build()?,
-    )?;
-    linker.define(&store, "submilli", "memory", mem)?;
-    let module = Module::new(&engine, m.encode())?;
-    let inst = run_async(linker.instantiate_async(&mut store, &module))?;
-    let noop_fn = inst
-        .get_func(&mut store, "noop")
-        .ok_or_else(|| wasmtime::Error::msg("missing noop"))?;
-    let run_fn = inst.get_typed_func::<(), ()>(&mut store, "run")?;
-    let run_res_g = inst
-        .get_global(&mut store, "run_result")
-        .ok_or_else(|| wasmtime::Error::msg("missing run_result"))?;
-    store.data_mut().noop = Some(noop_fn);
+    let mut setup = Thread::new(&store)?;
+    let mem = Memory::new(&store, MemoryType::new64(1, None))?;
+    let module = Module::with_options(&engine, &m.encode(), &options)?;
+    let imports = [Extern::Memory(mem), Extern::Func(verify_reentry_blocked), Extern::Func(record_depth)];
+    let inst = Instance::new(&store, &module, &imports, &mut setup)?;
+    let run_res_g = global(&store, inst, "run_result")?;
+    state.lock().unwrap_or_else(PoisonError::into_inner).noop = Some(func(&store, inst, "noop")?);
 
-    let poll_fn = inst
-        .get_func(&mut store, EXPORT_SIGNAL_POLL)
-        .ok_or_else(|| wasmtime::Error::msg("missing poll"))?;
+    let poll_fn = func(&store, inst, EXPORT_SIGNAL_POLL)?;
     let mut app_m = WasmMod::default();
     let app_void = app_m.add_type(&[], &[]);
     app_m
@@ -408,36 +400,32 @@ fn safepoint_handler_has_no_host_frame_and_preserves_nesting_cap() -> TestResult
         .defined_funcs
         .push((app_void, vec![(1, 0x7f)], app_bounded));
     app_m.exports.push(("app_loop", 0x00, 1));
-    linker.define(&store, "env", EXPORT_SIGNAL_POLL, poll_fn)?;
-    let app_mod = Module::new(&engine, app_m.encode())?;
-    let app_inst = run_async(linker.instantiate_async(&mut store, &app_mod))?;
-    let app_loop_fn = app_inst.get_typed_func::<(), ()>(&mut store, "app_loop")?;
+    let app_mod = Module::with_options(&engine, &app_m.encode(), &options)?;
+    let app_inst = Instance::new(&store, &app_mod, &[Extern::Func(poll_fn)], &mut setup)?;
 
-    store.epoch_deadline_release_task_fiber(1);
-    store.set_epoch_deadline(1);
-    let fid = store.spawn_task_fiber(run_fn, ())?;
-    assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Suspended);
+    // `run` asks the host to call back, which is refused, and the tick that host function
+    // made yields the loop that follows.
+    let mut run = Sliced::new(&store, func(&store, inst, "run")?, &[])?;
+    assert_eq!(run.step()?, Progress::Yielded);
     assert!(
-        store.data().reentry_rejected,
-        "host->Wasm call_on_fiber must fail at cap 1"
+        state.lock().unwrap_or_else(PoisonError::into_inner).reentry_rejected,
+        "a call back into compiled code from a host function must fail at cap 1"
     );
 
-    store.request_signal_poll();
-    assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Completed);
-    assert_eq!(run_res_g.get(&mut store).i32(), Some(77));
+    // The handler of stage 1 asks for a poll of its own and loops: the second handler runs
+    // inside the first. A call that were entered for either would be a second entry.
+    run.request_poll();
+    run.finish()?;
+    assert_eq!(run.global(run_res_g)?.i32(), Some(77));
 
-    store.set_epoch_deadline(1);
+    let mut app = Sliced::new(&store, func(&store, app_inst, "app_loop")?, &[])?;
     engine.increment_epoch();
-    store.request_signal_poll();
-    let fid2 = store.spawn_task_fiber(app_loop_fn, ())?;
-    assert_eq!(
-        run_async(store.step_task_fiber(fid2))?,
-        FiberStep::Completed
-    );
+    app.request_poll();
+    app.finish()?;
 
     assert_eq!(
-        store.data().recorded_depths,
-        vec![(1, 1), (2, 1), (3, 1)],
+        state.lock().unwrap_or_else(PoisonError::into_inner).recorded,
+        vec![(1, true), (2, true), (3, true)],
         "outer, nested, and cross-module imported safepoint handlers must all run at host entry depth 1"
     );
     Ok(())

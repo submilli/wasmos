@@ -2,20 +2,21 @@
 
 #![forbid(unsafe_code)]
 
-use wasmos_abi::{DYN_BASE, Errno};
+use wasmos_abi::Errno;
 use wasmos_kernel::dylink::{RTLD_DEFAULT_HANDLE, RTLD_NEXT_HANDLE};
-use wasmtime::{Func, Memory, Module, Ref, Store, Table};
+use wasmos_wasm_engine::{Func, Memory, Table};
+use crate::proc_store::Store;
 
 use super::dladdr::exec_dladdr;
 pub(crate) use super::dlopen::handle_dlopen_request;
-use super::reloc::{find_elem_table_slot, store_write_bytes};
+use super::reloc::{find_elem_table_slot, grow_table, store_write_bytes};
 use crate::error::KernelBug;
 use crate::fault::VmError;
 use crate::memory::write_guest;
 use crate::os::Os;
 use crate::os_instance::PendingDlfcn;
 use crate::process_vm::ProcessVm;
-use crate::state::{DynamicProcessVm, LoadedDso, StoreData};
+use crate::state::{DynamicProcessVm, LoadedDso};
 use crate::thread_ctx::ensure_thread_tls_allocated;
 
 fn format_dl_err_bytes(err_buf: u64, err_cap: u64, msg: &str) -> Option<Vec<u8>> {
@@ -36,7 +37,7 @@ fn format_dl_err_bytes(err_buf: u64, err_cap: u64, msg: &str) -> Option<Vec<u8>>
 }
 
 pub(super) fn write_dl_err(
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     mem: Memory,
     err_buf: u64,
     err_cap: u64,
@@ -48,7 +49,7 @@ pub(super) fn write_dl_err(
 }
 
 pub(super) fn write_ctors_out(
-    store: &mut Store<StoreData>,
+    store: &mut Store,
     mem: Memory,
     ctors_buf: u64,
     ctors_cap: u64,
@@ -83,7 +84,7 @@ enum DlsymErr {
     Msg(String),
 }
 
-fn resolve_rtld_next_order(ds: &DynamicProcessVm, caller_modules: &[Module]) -> Vec<usize> {
+fn resolve_rtld_next_order(ds: &DynamicProcessVm, caller_modules: &[u64]) -> Vec<usize> {
     let libc_idx = ds.modules.iter().position(|m| {
         m.soname.starts_with("libc.so")
             || m.path.ends_with("/libc.so")
@@ -91,7 +92,7 @@ fn resolve_rtld_next_order(ds: &DynamicProcessVm, caller_modules: &[Module]) -> 
     });
     let frame_indices: Vec<usize> = caller_modules
         .iter()
-        .filter_map(|cm| ds.modules.iter().position(|d| Module::same(&d.module, cm)))
+        .filter_map(|cm| ds.modules.iter().position(|d| d.module.id() == *cm))
         .collect();
     let caller_idx = match libc_idx {
         Some(li) => frame_indices
@@ -190,7 +191,7 @@ fn lookup_dlsym_symbol(
     tid: i32,
     handle: i64,
     sym_name: &str,
-    caller_modules: &[Module],
+    caller_modules: &[u64],
 ) -> Result<Result<SymMatch, DlsymErr>, KernelBug> {
     let pid = proc_vm.pid;
     let proc_exists = {
@@ -253,13 +254,13 @@ async fn exec_dlsym(
     tid: i32,
     handle: i64,
     sym_name: &str,
-    caller_modules: &[Module],
+    caller_modules: &[u64],
     out_addr: u64,
     err_buf: u64,
     err_cap: u64,
 ) -> Result<i64, KernelBug> {
     let mem = proc_vm.memory;
-    match ensure_thread_tls_allocated(os, proc_vm, tid).await {
+    match ensure_thread_tls_allocated(os, proc_vm, tid) {
         Ok(()) => {}
         Err(VmError::Bug(bug)) => return Err(bug),
         Err(VmError::OomKill(diag)) => {
@@ -301,11 +302,7 @@ async fn exec_dlsym(
             if let Some(slot) = elem_slot {
                 slot
             } else {
-                if table.size(&proc_vm.store) >= DYN_BASE {
-                    write_dl_err(&mut proc_vm.store, mem, err_buf, err_cap, "Out of table space in dlsym");
-                    return Ok(-1);
-                }
-                let Ok(slot) = table.grow(&mut proc_vm.store, 1, Ref::Func(Some(func))) else {
+                let Ok(slot) = grow_table(&proc_vm.store, table, 1, Some(func)) else {
                     write_dl_err(&mut proc_vm.store, mem, err_buf, err_cap, "Out of table space in dlsym");
                     return Ok(-1);
                 };
@@ -325,7 +322,7 @@ async fn exec_dlsym(
         }
     };
 
-    if write_guest(&mut proc_vm.store, mem, out_addr, &resolved_addr.to_le_bytes()).is_err() {
+    if write_guest(&proc_vm.store, mem, out_addr, &resolved_addr.to_le_bytes()).is_err() {
         return Ok(Errno::Efault.to_syscall_ret());
     }
     Ok(0)

@@ -12,7 +12,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I16, I16X8, I32, I32X4, I64, I64X2, I8, I8X16};
 use cranelift_codegen::ir::{ConstantData, Endianness, InstBuilder, MemFlagsData, Type, Value};
 use wasmos_aarch64::simd::{Compiled, Form, Lane};
-use wasmtime_environ::WasmResult;
+use crate::Build;
 
 use super::Lower;
 use crate::decode::Inst;
@@ -61,7 +61,7 @@ const fn count(size: u8, q: bool) -> u8 {
 impl Lower<'_, '_, '_, '_> {
     /// Translated code for `inst` if the unit's description has a form for it, and the
     /// reference executor otherwise.
-    pub(super) fn simd(&mut self, inst: &Inst) -> WasmResult<()> {
+    pub(super) fn simd(&mut self, inst: &Inst) -> Build<()> {
         let Some(compiled) = wasmos_aarch64::simd::form(inst.word) else {
             return self.execute(inst);
         };

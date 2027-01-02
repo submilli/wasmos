@@ -21,12 +21,12 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64, I8X16};
 use cranelift_codegen::ir::{InstBuilder, Value};
 use wasmos_abi::kernel_block;
-use wasmtime_environ::WasmResult;
-use wasmtime_internal_cranelift::ForeignCx;
+use crate::Build;
+use wasmos_wasm_compile::BodyCx;
 
 use super::glue::{kernel_block_load, load, rewind, store, KB_STATE, STATE_REWINDING};
 use super::{Layout, SyscallImport};
-use crate::envelope::PAGE;
+use crate::describe::PAGE;
 
 /// What thread creation and slow-path state allocation use.
 #[derive(Clone, Copy, Debug)]
@@ -61,7 +61,7 @@ fn reg_offset(base: u32, reg: u8, bytes: u32) -> u32 {
 /// thread id, thread pointer, child's thread id) with `CLONE_THREAD` in the flags. Every
 /// register is in the register file, as after any `svc`, and `a64.pc` is the
 /// address after this one.
-pub fn thread_clone_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn thread_clone_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     let Some(thread_clone) = layout.threads.thread_clone else {
         cx.trap_unreachable();
         return Ok(());
@@ -78,16 +78,16 @@ pub fn thread_clone_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) ->
     let tls = cx.global_get(Layout::x_global(3))?;
     let ctid = cx.global_get(Layout::x_global(4))?;
     let pc = cx.global_get(Layout::PC)?;
-    store(cx, boot, BOOT_PC, pc);
+    store(cx, boot, BOOT_PC, pc)?;
     // The slot in the creator's kernel-block page is reused across `clone` calls, so clear
     // `[8..32)` (including `wasm_tls` at 16) and `x0` explicitly.
-    store(cx, boot, 8, zero);
-    store(cx, boot, 16, zero);
-    store(cx, boot, 24, zero);
-    store(cx, boot, BOOT_REGS, zero);
+    store(cx, boot, 8, zero)?;
+    store(cx, boot, 16, zero)?;
+    store(cx, boot, 24, zero)?;
+    store(cx, boot, BOOT_REGS, zero)?;
     for reg in 1..31u8 {
         let value = cx.global_get(Layout::x_global(reg))?;
-        store(cx, boot, reg_offset(BOOT_REGS, reg, 8), value);
+        store(cx, boot, reg_offset(BOOT_REGS, reg, 8), value)?;
     }
     for (global, offset) in BOOT_STATUS {
         let own = cx.global_get(global)?;
@@ -97,17 +97,17 @@ pub fn thread_clone_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) ->
         } else {
             own
         };
-        store(cx, boot, offset, value);
+        store(cx, boot, offset, value)?;
     }
     for reg in 0..32u8 {
         let value = cx.global_get(Layout::v_global(reg))?;
-        store(cx, boot, reg_offset(BOOT_VREGS, reg, 16), value);
+        store(cx, boot, reg_offset(BOOT_VREGS, reg, 16), value)?;
     }
 
     // The kernel checks the flags and the stack, copies the snapshot to the child's kernel-block
     // page before we resume, and stores and clears the thread ids.
-    if let Some(&result) = cx.call(thread_clone, &[flags, stack, ptid, boot, ctid])?.as_ref().and_then(|r| r.first()) {
-        cx.return_(&[result]);
+    if let Some(&result) = cx.call(thread_clone, &[flags, stack, ptid, boot, ctid])?.first() {
+        cx.return_(&[result])?;
     }
     cx.builder.seal_all_blocks();
     Ok(())
@@ -115,12 +115,12 @@ pub fn thread_clone_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) ->
 
 /// `__submilli_thread_start(boot)`: the entry the kernel calls for a new thread
 /// (`docs/abi.md` §7.1), and again, in both processes, after that thread has called `fork`.
-pub fn thread_start_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) -> WasmResult<()> {
+pub fn thread_start_function(cx: &mut BodyCx<'_, '_, '_>, layout: &Layout) -> Build<()> {
     let Some(&boot) = cx.params().first() else {
         cx.trap_unreachable();
         return Ok(());
     };
-    let Some(state) = kernel_block_load(cx, I32, KB_STATE)? else { return Ok(()) };
+    let state = kernel_block_load(cx, I32, KB_STATE)?;
     let rewinding = cx.builder.ins().icmp_imm_u(IntCC::Equal, state, STATE_REWINDING);
     let after_fork = cx.builder.create_block();
     let first_start = cx.builder.create_block();
@@ -136,15 +136,15 @@ pub fn thread_start_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) ->
     // kernel has put the stack `clone` named there.
     cx.builder.switch_to_block(first_start);
     for reg in 0..31u8 {
-        let value = load(cx, I64, boot, reg_offset(BOOT_REGS, reg, 8));
+        let value = load(cx, I64, boot, reg_offset(BOOT_REGS, reg, 8))?;
         cx.global_set(Layout::x_global(reg), value)?;
     }
     for (global, offset) in BOOT_STATUS {
-        let value = load(cx, I64, boot, offset);
+        let value = load(cx, I64, boot, offset)?;
         cx.global_set(global, value)?;
     }
     for reg in 0..32u8 {
-        let value = load(cx, I8X16, boot, reg_offset(BOOT_VREGS, reg, 16));
+        let value = load(cx, I8X16, boot, reg_offset(BOOT_VREGS, reg, 16))?;
         cx.global_set(Layout::v_global(reg), value)?;
     }
     let none = cx.builder.ins().iconst(I64, -1);
@@ -153,7 +153,7 @@ pub fn thread_start_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) ->
     cx.global_set(Layout::RESERVED_VALUE, zero)?;
     cx.global_set(Layout::RESERVED_VALUE2, zero)?;
     cx.global_set(Layout::CHILD_SP, zero)?;
-    let pc = load(cx, I64, boot, BOOT_PC);
+    let pc = load(cx, I64, boot, BOOT_PC)?;
     cx.global_set(Layout::PC, pc)?;
     // The page SIMD registers travel in (`slow`) holds nothing between instructions: an
     // instance from the kernel's pool keeps the one it has.
@@ -163,6 +163,6 @@ pub fn thread_start_function(cx: &mut ForeignCx<'_, '_, '_>, layout: &Layout) ->
 }
 
 /// Whether `flags`, the first argument of a `clone`, asks for a thread.
-pub(super) fn wants_thread(cx: &mut ForeignCx<'_, '_, '_>, flags: Value) -> Value {
+pub(super) fn wants_thread(cx: &mut BodyCx<'_, '_, '_>, flags: Value) -> Value {
     cx.builder.ins().band_imm_s(flags, CLONE_THREAD)
 }

@@ -222,7 +222,7 @@ async fn daemon_cache_is_owner_only_shared_and_unreachable_from_mounts() {
         .unwrap_or_else(|e| panic!("symlink: {e}"));
     for bad_mount in [
         cache_dir.clone(),
-        cache_dir.join("cwasm-v1"),
+        cache_dir.join(wasmos_vm::DISK_CACHE_FORMAT_SUBDIR),
         cache_parent.clone(),
         cache_symlink,
     ] {
@@ -265,7 +265,7 @@ async fn daemon_cache_is_owner_only_shared_and_unreachable_from_mounts() {
             argv: vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "ls /mnt/escape/cwasm-v1 >/dev/null 2>&1 && exit 99 || exit 0".into(),
+                format!("ls /mnt/escape/{} >/dev/null 2>&1 && exit 99 || exit 0", wasmos_vm::DISK_CACHE_FORMAT_SUBDIR),
             ],
             net_mode: NetModeSpec::None,
             rm: true,
@@ -330,9 +330,9 @@ async fn daemon_cache_is_owner_only_shared_and_unreachable_from_mounts() {
 async fn daemon_startup_evicts_preexisting_over_budget_cache() {
     let dir = TempDirGuard::new("evict");
     let cache_dir = dir.path().join("cache");
-    let bucket = cache_dir.join("cwasm-v1").join("old-ns").join("00");
+    let bucket = cache_dir.join(wasmos_vm::DISK_CACHE_FORMAT_SUBDIR).join("old-ns").join("00");
     fs::create_dir_all(&bucket).unwrap_or_else(|e| panic!("mkdir bucket: {e}"));
-    for p in [&cache_dir, &cache_dir.join("cwasm-v1"), &cache_dir.join("cwasm-v1").join("old-ns"), &bucket] {
+    for p in [&cache_dir, &cache_dir.join(wasmos_vm::DISK_CACHE_FORMAT_SUBDIR), &cache_dir.join(wasmos_vm::DISK_CACHE_FORMAT_SUBDIR).join("old-ns"), &bucket] {
         fs::set_permissions(p, fs::Permissions::from_mode(0o700))
             .unwrap_or_else(|e| panic!("chmod 700: {e}"));
     }

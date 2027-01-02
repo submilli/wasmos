@@ -4,7 +4,7 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value};
 use cranelift_frontend::Switch;
-use wasmtime_environ::WasmResult;
+use crate::Build;
 
 use super::{Layout, Lower};
 use crate::flow::Flow;
@@ -16,7 +16,7 @@ impl Lower<'_, '_, '_, '_> {
     /// goes through the dispatch block, which also serves indirect jumps inside the function.
     /// An address outside it arrived through a table slot that holds this function and
     /// stands for another's code too, and goes on to that one.
-    pub(super) fn entry(&mut self, index: usize, blocks: &[Block], flow: &Flow) -> WasmResult<()> {
+    pub(super) fn entry(&mut self, index: usize, blocks: &[Block], flow: &Flow) -> Build<()> {
         let Some(&pc) = self.cx.params().first() else {
             self.cx.trap_unreachable();
             return Ok(());
@@ -103,7 +103,7 @@ impl Lower<'_, '_, '_, '_> {
     /// Passes an address outside the function to the function whose it is, if this one holds
     /// the table slot of that address (`tables`). The enter-anywhere copy is in no table.
     /// Ends the block.
-    fn hand_on(&mut self, index: usize, pc: Value) -> WasmResult<()> {
+    fn hand_on(&mut self, index: usize, pc: Value) -> Build<()> {
         let handoffs = match self.prog {
             Some(prog) if !self.twin => tables::handoffs(&prog.functions, index),
             _ => Vec::new(),
@@ -124,7 +124,7 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// Ends the block, and the process, for an address that is no instruction.
-    fn nowhere(&mut self, pc: Value) -> WasmResult<()> {
+    fn nowhere(&mut self, pc: Value) -> Build<()> {
         self.cx.global_set(Layout::PC, pc)?;
         self.cx.trap_unreachable();
         Ok(())

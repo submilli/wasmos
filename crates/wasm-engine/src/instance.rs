@@ -112,7 +112,7 @@ impl InstanceData {
         let bytes: &[u8] = if dropped {
             &[]
         } else {
-            self.module.desc().data.get(seg_idx).map_or(&[], |d| d.bytes.as_slice())
+            self.module.data(seg_idx)
         };
         memory.init(dst, bytes, src, len)
     }
@@ -170,6 +170,38 @@ impl InstanceData {
             self.elems.get(seg_idx).map_or(&[], Box::as_ref)
         };
         table.init(dst, elems, src, len)
+    }
+
+    /// What an active segment of functions does at instantiation: each function's record
+    /// goes to its element. `None` if one of them has no record.
+    pub(crate) fn init_table_funcs(&self, table: u32, dst: u64, funcs: &[u32]) -> Option<bool> {
+        let (_, table) = self.tables.get(usize::try_from(table).ok()?)?;
+        // Nearly every one is a function of the module's own, whose record is in the
+        // context.
+        let (imported, layout) = (self.imported_funcs.len(), self.module.layout());
+        let (context, len) = (self.context.address(), self.context.len());
+        let imported = u32::try_from(imported).unwrap_or(u32::MAX);
+        table.init_with(dst, funcs, move |func| {
+            let own = layout.func_ref(func).and_then(|offset| usize::try_from(offset).ok());
+            match own {
+                Some(offset) if func >= imported && offset < len => {
+                    Some(context.wrapping_add(offset) as u64)
+                }
+                _ => self.record_of(func).map(|record| record as u64),
+            }
+        })
+    }
+
+    /// An indirect call found element `index` of `table` null, a table that is filled
+    /// lazily: the function the module's segments put there is written to it now, and its
+    /// record returned. Zero, with nothing written, if they put none there.
+    pub(crate) fn apply_to(&self, table: u32, index: u64) -> u64 {
+        let record = self.module.lazy_func(table, index).and_then(|func| self.record_of(func));
+        let written = record.and_then(|record| {
+            let (_, table) = self.tables.get(usize::try_from(table).ok()?)?;
+            table.set(index, record as u64).map(|()| record as u64)
+        });
+        written.unwrap_or(0)
     }
 
     /// `elem.drop` of compiled code and after active element initialization.
@@ -233,9 +265,9 @@ impl InstanceData {
         let layout = self.module.layout();
         let offset = record.checked_sub(self.context.address());
         let offset = offset.and_then(|offset| i32::try_from(offset).ok());
-        let func = layout.escaping_funcs().iter().find(|func| layout.func_ref(**func) == offset);
+        let func = offset.and_then(|offset| layout.func_of_record(offset));
         let func = func.ok_or(Error::Internal("an address that is no function record"))?;
-        self.func(store, *func)
+        self.func(store, func)
     }
 
     /// A handle to global `global`.
@@ -267,8 +299,7 @@ impl InstanceData {
 
     /// The export called `name`.
     pub(crate) fn export(self: &Arc<Self>, store: &Store, name: &str) -> Result<Option<Extern>, Error> {
-        let Some(export) = self.module.desc().exports.iter().find(|export| export.name == name)
-        else {
+        let Some(export) = self.module.export(name) else {
             return Ok(None);
         };
         let index = usize::try_from(export.index).ok();

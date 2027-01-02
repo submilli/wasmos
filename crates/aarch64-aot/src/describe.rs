@@ -1,28 +1,22 @@
-//! The code-free Wasm binary that describes a translated module to the engine.
+//! What a translated module declares, as the engine's description of a module.
 //!
-//! A compiled module is more than native code: the engine instantiates it from a record of its
-//! types, imports, exports, memories, tables, globals and segments. This file writes that
-//! record in the one format the engine's own parser reads, so nothing about a module's shape
-//! has to be hand-built inside the engine. No guest instruction is ever expressed as Wasm:
-//! every function body here is a three-byte placeholder that the compiler never reads, because
-//! the bodies come from `lower` as Cranelift IR.
+//! A module is more than its code: the engine instantiates it from a record of its types,
+//! imports, exports, memories, tables, globals and segments. This file fills that record in
+//! ([`ModuleDesc`]); the bodies of its functions come from `lower` as Cranelift IR and from
+//! `native` as machine code, and no guest instruction is ever expressed as WebAssembly.
 //!
 //! What it describes is an ABI v2 module (`docs/abi.md` §18), which is why the kernel loads it
-//! without knowing where it came from.
+//! without knowing where it came from. The register file and the kernel block are globals of
+//! a thread (`Extensions::thread_globals`): each thread of the process has its own values.
 
-use std::borrow::Cow;
-
-use wasm_encoder::{
-    CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection, ElementSection, Elements,
-    EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType,
-    ImportSection, Instruction, MemoryType, Module, NameMap, NameSection, RefType, TableSection,
-    TableType, TypeSection, ValType,
-};
 use wasmos_abi::syscalls::{self, WasmScalar};
 use wasmos_abi::{
     TargetHeader, EXPORT_THREAD_START, SUBMILLI_A64_EXEC_IMPORT, SUBMILLI_A64_GENERATED_IMPORT,
     SUBMILLI_A64_RESUME_IMPORT, SUBMILLI_MODULE, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL,
-    TARGET_SECTION_NAME,
+};
+use wasmos_wasm_compile::{
+    ConstExpr, ConstOp, DataKind, DataSegment, ElementItems, ElementKind, ElementSegment, Export, ExternKind,
+    Extensions, FuncType, GlobalType, Import, ImportKind, MemoryType, ModuleDesc, RefType, TableType, ValType,
 };
 
 mod linux;
@@ -73,13 +67,22 @@ enum Flavor {
 }
 
 fn register_type(index: u32) -> GlobalType {
-    let val_type = if link::is_vector(index) { ValType::V128 } else { ValType::I64 };
-    GlobalType { val_type, mutable: true, shared: false }
+    let content = if link::is_vector(index) { ValType::V128 } else { ValType::I64 };
+    GlobalType { content, mutable: true }
+}
+
+fn i64_const(value: u64) -> ConstExpr {
+    ConstExpr { ops: vec![ConstOp::I64Const(value as i64)] }
+}
+
+fn import(module: &str, name: &str, kind: ImportKind) -> Import {
+    Import { module: module.to_string(), name: name.to_string(), kind }
 }
 
 /// The directory's type: it grows as the process maps code higher up.
-const DIRECTORY_TYPE: TableType =
-    TableType { element_type: RefType::FUNCREF, table64: true, minimum: 0, maximum: None, shared: false };
+fn directory_type() -> TableType {
+    TableType::new64(RefType::FuncRef, 0, None)
+}
 /// Largest passive data segment; a longer run of file bytes is split.
 const MAX_DATA_SEGMENT: usize = 1 << 30;
 
@@ -92,15 +95,22 @@ pub const TARGET_HEADER: TargetHeader = TargetHeader {
     flags: TargetHeader::FLAG_FORK_INSTRUMENTED,
 };
 
-pub struct Envelope {
-    pub wasm: Vec<u8>,
+pub struct Described {
+    pub desc: ModuleDesc,
     pub layout: Layout,
     /// Address and length of each passive data segment, in segment order.
     pub segments: Vec<(u64, u32)>,
+    /// The name of every function of the module, by its index: the guest's own for its
+    /// functions, so that a backtrace carries them.
+    pub names: Vec<String>,
+    /// The address each function of the guest's starts at, as the file was linked, by the
+    /// function's index; `None` for a function of the module's own.
+    pub starts: Vec<Option<u64>>,
 }
 
 /// `native`: the module also gets the functions of its native code (`crate::native`).
-pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
+/// `registers_at`: the cell of a thread's block the register file starts at, if known.
+pub fn build(program: &Program, tables: &Tables, native: bool, registers_at: Option<u32>) -> Described {
     let image = &program.image;
     let flavor = match image.kind {
         Kind::Object => Flavor::Object,
@@ -192,134 +202,129 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
         native,
     };
 
-    let mut types = TypeSection::new();
-    types.ty().function([ValType::I64], [ValType::I64]);
-    types.ty().function([], []);
-    types.ty().function([ValType::I64], []);
-    types.ty().function([], [ValType::I64]);
+    let i64s = |count: usize| vec![ValType::I64; count];
+    let mut desc = ModuleDesc {
+        types: vec![
+            FuncType::new(i64s(1), i64s(1)),
+            FuncType::new([], []),
+            FuncType::new(i64s(1), []),
+            FuncType::new([], i64s(1)),
+        ],
+        ..ModuleDesc::default()
+    };
     let mut signatures: Vec<&'static [WasmScalar]> = Vec::new();
-    let mut imports = ImportSection::new();
-    imports.import(
-        "submilli",
-        "memory",
-        // An object is mapped into a process that has its memory already.
-        MemoryType {
-            minimum: if flavor == Flavor::Object { 0 } else { stack_top / PAGE },
-            maximum: None,
-            memory64: true,
-            shared: false,
-            page_size_log2: None,
-        },
-    );
-    imports.import(
-        "submilli",
-        "__kernel_block",
-        EntityType::Global(GlobalType { val_type: ValType::I64, mutable: true, shared: false }),
-    );
+    // An object is mapped into a process that has its memory already.
+    let memory = MemoryType::new64(if flavor == Flavor::Object { 0 } else { stack_top / PAGE }, None);
+    desc.imports.push(import(SUBMILLI_MODULE, "memory", ImportKind::Memory(memory)));
+    desc.memories.push(memory);
+    let kernel_block = GlobalType { content: ValType::I64, mutable: true };
+    desc.imports.push(import(SUBMILLI_MODULE, "__kernel_block", ImportKind::Global(kernel_block)));
+    desc.globals.push(kernel_block);
+    let constant = GlobalType { content: ValType::I64, mutable: false };
     if flavor == Flavor::Object {
         // The register file is the executable's, and so are the directory and the address a
         // handler returns to. The indices are the ones an executable's own globals have.
         for index in Layout::FIRST_DEFINED_GLOBAL..Layout::GLOBAL_END {
-            imports.import(link::MODULE, &link::register_name(index), EntityType::Global(register_type(index)));
+            let ty = register_type(index);
+            desc.imports.push(import(link::MODULE, &link::register_name(index), ImportKind::Global(ty)));
+            desc.globals.push(ty);
         }
-        imports.import(
-            link::MODULE,
-            link::SIGRETURN,
-            EntityType::Global(GlobalType { val_type: ValType::I64, mutable: false, shared: false }),
-        );
-        imports.import(link::MODULE, link::DIRECTORY, EntityType::Table(DIRECTORY_TYPE));
+        desc.imports.push(import(link::MODULE, link::SIGRETURN, ImportKind::Global(constant)));
+        desc.globals.push(constant);
+        desc.imports.push(import(link::MODULE, link::DIRECTORY, ImportKind::Table(directory_type())));
+        desc.tables.push(directory_type());
         if code_directory.is_some() {
-            imports.import(link::MODULE, link::CODE_DIRECTORY, EntityType::Table(DIRECTORY_TYPE));
+            desc.imports.push(import(link::MODULE, link::CODE_DIRECTORY, ImportKind::Table(directory_type())));
+            desc.tables.push(directory_type());
         }
     }
+    desc.imported_memories = 1;
+    desc.imported_globals = desc.globals.len() as u32;
+    desc.imported_tables = desc.tables.len() as u32;
     for spec in &linux.specs {
         let index = signatures.iter().position(|params| *params == spec.params).unwrap_or_else(|| {
             let params = spec.params.iter().map(|param| match param {
                 WasmScalar::I32 => ValType::I32,
                 WasmScalar::I64 => ValType::I64,
             });
-            types.ty().function(params, [ValType::I64]);
+            desc.types.push(FuncType::new(params, i64s(1)));
             signatures.push(spec.params);
             signatures.len().saturating_sub(1)
         });
         let ty = FIRST_SYSCALL_TYPE.saturating_add(index as u32);
-        imports.import(syscalls::LINUX_MODULE, spec.import_name, EntityType::Function(ty));
+        desc.imports.push(import(syscalls::LINUX_MODULE, spec.import_name, ImportKind::Func(ty)));
+        desc.funcs.push(ty);
     }
     // `(state, word, x1, x2) -> result` (`lower::slow`) and `(pc) -> next_pc` (`lower::fault`).
     let exec_type = FIRST_SYSCALL_TYPE.saturating_add(signatures.len() as u32);
-    types.ty().function([ValType::I64, ValType::I32, ValType::I64, ValType::I64], [ValType::I64]);
-    imports.import(SUBMILLI_MODULE, SUBMILLI_A64_EXEC_IMPORT, EntityType::Function(exec_type));
-    imports.import(SUBMILLI_MODULE, SUBMILLI_A64_RESUME_IMPORT, EntityType::Function(TYPE_GUEST));
-    imports.import(SUBMILLI_MODULE, SUBMILLI_A64_GENERATED_IMPORT, EntityType::Function(TYPE_GUEST));
+    desc.types.push(FuncType::new([ValType::I64, ValType::I32, ValType::I64, ValType::I64], i64s(1)));
+    for (name, ty) in [
+        (SUBMILLI_A64_EXEC_IMPORT, exec_type),
+        (SUBMILLI_A64_RESUME_IMPORT, TYPE_GUEST),
+        (SUBMILLI_A64_GENERATED_IMPORT, TYPE_GUEST),
+    ] {
+        desc.imports.push(import(SUBMILLI_MODULE, name, ImportKind::Func(ty)));
+        desc.funcs.push(ty);
+    }
+    desc.imported_funcs = desc.funcs.len() as u32;
 
     let guest_funcs = program.functions.len().saturating_add(program.twins.len());
-    let mut functions = FunctionSection::new();
-    functions.function(TYPE_START).function(TYPE_ENTER).function(TYPE_GUEST);
-    functions.function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_GUEST);
-    functions.function(TYPE_ENTER).function(TYPE_GUEST).function(TYPE_GUEST).function(TYPE_STATE).function(TYPE_GUEST);
-    functions.function(TYPE_GUEST).function(TYPE_ENTER);
-    for _ in 0..guest_funcs {
-        functions.function(TYPE_GUEST);
-    }
-    let native_funcs = if native.is_some() { Funcs::COUNT } else { 0 };
+    desc.funcs.extend([TYPE_START, TYPE_ENTER, TYPE_GUEST, TYPE_GUEST, TYPE_GUEST, TYPE_GUEST]);
+    desc.funcs.extend([TYPE_ENTER, TYPE_GUEST, TYPE_GUEST, TYPE_STATE, TYPE_GUEST, TYPE_GUEST, TYPE_ENTER]);
+    desc.funcs.extend(std::iter::repeat_n(TYPE_GUEST, guest_funcs));
     if let Some(funcs) = native {
         // `(i64, i64) -> i64`, for fault, trap, and fast clock helpers: the type after `exec_type`.
-        types.ty().function([ValType::I64, ValType::I64], [ValType::I64]);
+        desc.types.push(FuncType::new(i64s(2), i64s(1)));
         let two_arg = [funcs.compiled(Helper::Fault), funcs.compiled(Helper::Trap), funcs.clock_gettime()];
         for func in funcs.first..funcs.first.saturating_add(Funcs::COUNT) {
-            functions.function(if two_arg.contains(&func) { exec_type.saturating_add(1) } else { TYPE_GUEST });
+            desc.funcs.push(if two_arg.contains(&func) { exec_type.saturating_add(1) } else { TYPE_GUEST });
         }
     }
 
-    let mut table_section = TableSection::new();
     for span in &tables.spans {
-        table_section.table(TableType {
-            element_type: RefType::FUNCREF,
-            table64: true,
-            minimum: span.slots,
-            maximum: Some(span.slots),
-            shared: false,
-        });
+        desc.tables.push(TableType::new64(RefType::FuncRef, span.slots, Some(span.slots)));
     }
     if flavor == Flavor::Dynamic {
-        table_section.table(DIRECTORY_TYPE);
+        desc.tables.push(directory_type());
         if code_directory.is_some() {
-            table_section.table(DIRECTORY_TYPE);
+            desc.tables.push(directory_type());
         }
     }
 
     // The register file. Only `sp` starts non-zero. An object has the executable's.
-    let mut globals = GlobalSection::new();
     let registers = if flavor == Flavor::Object { 0..0 } else { Layout::FIRST_DEFINED_GLOBAL..Layout::GLOBAL_END };
     for index in registers {
         let ty = register_type(index);
-        let init = if ty.val_type == ValType::V128 {
-            ConstExpr::v128_const(0)
+        let init = if ty.content == ValType::V128 {
+            ConstExpr { ops: vec![ConstOp::V128Const(0)] }
         } else if index == Layout::SP {
-            ConstExpr::i64_const(stack_top as i64)
+            i64_const(stack_top)
         } else if index == Layout::RESERVED_ADDR {
-            ConstExpr::i64_const(-1)
+            i64_const(u64::MAX)
         } else {
-            ConstExpr::i64_const(0)
+            i64_const(0)
         };
-        globals.global(ty, &init);
+        desc.globals.push(ty);
+        desc.global_inits.push(init);
     }
-    let constant = GlobalType { val_type: ValType::I64, mutable: false, shared: false };
+    let mut global = |ty: GlobalType, value: u64| {
+        desc.globals.push(ty);
+        desc.global_inits.push(i64_const(value));
+    };
     // An executable's last global: the address of its `svc` slot, for the host (`link::SVC`).
     let svc_global = match flavor {
         Flavor::Static => Some(Layout::GLOBAL_END),
         Flavor::Dynamic => {
-            globals.global(constant, &ConstExpr::i64_const(tables.return_addr as i64));
+            global(constant, tables.return_addr);
             Some(Layout::SIGRETURN.saturating_add(1))
         }
         Flavor::Object => {
-            let ty = GlobalType { val_type: ValType::I64, mutable: true, shared: false };
-            globals.global(ty, &ConstExpr::i64_const(0));
+            global(GlobalType { content: ValType::I64, mutable: true }, 0);
             None
         }
     };
     if svc_global.is_some() {
-        globals.global(constant, &ConstExpr::i64_const(tables.svc_addr as i64));
+        global(constant, tables.svc_addr);
     }
     let base_pc_global = match flavor {
         Flavor::Static => Layout::GLOBAL_END.saturating_add(1),
@@ -327,164 +332,142 @@ pub fn build(program: &Program, tables: &Tables, native: bool) -> Envelope {
         Flavor::Object => Layout::BIAS.saturating_add(1),
     };
     let base_pc = program.functions.first().map_or(0, |f| f.start);
-    globals.global(constant, &ConstExpr::i64_const(base_pc as i64));
+    global(constant, base_pc);
+    // What a thread has of its own: the kernel block and the register file, which an
+    // executable defines and an object imports at the same indices.
+    // An object's register file is the executable's whole one in its order, so its cells
+    // are one after the other, which the engine checks when the object is linked.
+    let imported_file = (flavor == Flavor::Object).then_some((Layout::FIRST_DEFINED_GLOBAL, Layout::GLOBAL_END));
+    desc.extensions = Extensions {
+        thread_globals: std::iter::once(Layout::KERNEL_BLOCK).chain(link::REGISTERS).collect(),
+        thread_run: imported_file,
+        thread_cell: registers_at.map(|cell| (Layout::FIRST_DEFINED_GLOBAL, cell)),
+        // A slot for every sixteen bytes of code, of which a process calls few: the
+        // engine gives a slot its function when something first goes there, not every
+        // slot at every `fork` and `exec`.
+        lazy_tables: (first_table..first_table.saturating_add(own_tables)).collect(),
+        ..Extensions::default()
+    };
 
-    // The names the kernel looks for on a static image, plus the whole register file: `fork`
-    // copies a process's exported mutable globals, and these are its registers.
-    let mut exports = ExportSection::new();
+    // The names the kernel looks for on a static image, plus the whole register file, by
+    // which the host reads and writes a thread's registers.
     let linked = |name: &str| format!("{}.{name}", link::MODULE);
+    let mut export = |name: &str, kind: ExternKind, index: u32| {
+        desc.exports.push(Export { name: name.to_string(), kind, index });
+    };
     if flavor != Flavor::Object {
-        exports.export("_start", ExportKind::Func, func_start);
-        exports.export(EXPORT_THREAD_START, ExportKind::Func, func_thread_start);
-        exports.export("__stack_pointer", ExportKind::Global, Layout::SP);
-        exports.export("__tls_base", ExportKind::Global, Layout::TPIDR);
+        export("_start", ExternKind::Func, func_start);
+        export(EXPORT_THREAD_START, ExternKind::Func, func_thread_start);
+        export("__stack_pointer", ExternKind::Global, Layout::SP);
+        export("__tls_base", ExternKind::Global, Layout::TPIDR);
         for index in Layout::FIRST_DEFINED_GLOBAL..Layout::GLOBAL_END {
-            exports.export(&linked(&link::register_name(index)), ExportKind::Global, index);
+            export(&linked(&link::register_name(index)), ExternKind::Global, index);
         }
     }
     if let Some(global) = svc_global {
-        exports.export(&linked(link::SVC), ExportKind::Global, global);
+        export(&linked(link::SVC), ExternKind::Global, global);
     }
-    exports.export(&linked(link::BASE_PC), ExportKind::Global, base_pc_global);
+    export(&linked(link::BASE_PC), ExternKind::Global, base_pc_global);
     // What the modules of a dynamically linked process are bound to each other by, and what
     // delivers a signal to generated code (`docs/abi.md` §18.12).
     match flavor {
         Flavor::Static => {
-            exports.export(&linked(link::SIGNAL), ExportKind::Func, func_signal);
-            exports.export(&linked(link::FAULT_RESUME), ExportKind::Func, func_fault_resume);
+            export(&linked(link::SIGNAL), ExternKind::Func, func_signal);
+            export(&linked(link::FAULT_RESUME), ExternKind::Func, func_fault_resume);
         }
         Flavor::Dynamic => {
-            exports.export(&linked(link::SIGRETURN), ExportKind::Global, Layout::SIGRETURN);
-            exports.export(&linked(link::SIGNAL), ExportKind::Func, func_signal);
-            exports.export(&linked(link::FAULT_RESUME), ExportKind::Func, func_fault_resume);
-            exports.export(&linked(link::DIRECTORY), ExportKind::Table, own_tables);
-            exports.export(&linked(link::ARRIVE), ExportKind::Func, func_arrive);
+            export(&linked(link::SIGRETURN), ExternKind::Global, Layout::SIGRETURN);
+            export(&linked(link::SIGNAL), ExternKind::Func, func_signal);
+            export(&linked(link::FAULT_RESUME), ExternKind::Func, func_fault_resume);
+            export(&linked(link::DIRECTORY), ExternKind::Table, own_tables);
+            export(&linked(link::ARRIVE), ExternKind::Func, func_arrive);
         }
         Flavor::Object => {
-            exports.export(&linked(link::BIAS), ExportKind::Global, Layout::BIAS);
-            exports.export(&linked(link::ARRIVE), ExportKind::Func, func_arrive);
+            export(&linked(link::BIAS), ExternKind::Global, Layout::BIAS);
+            export(&linked(link::ARRIVE), ExternKind::Func, func_arrive);
         }
     }
     if let (Some(table), Some(funcs)) = (code_directory, native) {
         if flavor == Flavor::Dynamic {
-            exports.export(&linked(link::CODE_DIRECTORY), ExportKind::Table, table);
+            export(&linked(link::CODE_DIRECTORY), ExternKind::Table, table);
         }
-        exports.export(&linked(link::CODE), ExportKind::Func, funcs.code());
+        export(&linked(link::CODE), ExternKind::Func, funcs.code());
     }
 
     // What each slot holds is decided in `tables`. The slots between two pieces of code stay
     // null, so a jump there faults.
-    let mut elements = ElementSection::new();
+    let mut active = |table: u32, first: u64, funcs: Vec<u32>| {
+        desc.elements.push(ElementSegment {
+            kind: ElementKind::Active { table, offset: i64_const(first) },
+            ty: RefType::FuncRef,
+            items: ElementItems::Funcs(funcs),
+        });
+    };
     for (table, &span) in (first_table..).zip(&tables.spans) {
         for (first, mut funcs) in tables::contents(span, &program.functions) {
             for func in &mut funcs {
                 *func = first_guest.saturating_add(*func);
             }
-            let offset = ConstExpr::i64_const(first as i64);
-            elements.active(Some(table), &offset, Elements::Functions(Cow::Owned(funcs)));
+            active(table, first, funcs);
         }
     }
     // A handler returns to `return_addr` as it returns to any address: through its slot. In
     // a dynamically linked process that is the executable's, whichever module delivered.
     if let Some((table, slot)) = tables.slot_of(tables.return_addr).filter(|_| flavor != Flavor::Object) {
-        let offset = ConstExpr::i64_const(slot as i64);
-        elements.active(Some(table as u32), &offset, Elements::Functions(Cow::Owned(vec![func_sigreturn])));
+        active(table as u32, slot, vec![func_sigreturn]);
     }
     // So does code the process generated reach the `svc` it hands to translated code.
     if let Some((table, slot)) = tables.slot_of(tables.svc_addr).filter(|_| flavor != Flavor::Object) {
-        let offset = ConstExpr::i64_const(slot as i64);
-        elements.active(Some(table as u32), &offset, Elements::Functions(Cow::Owned(vec![func_svc])));
-    }
-
-    let mut code = CodeSection::new();
-    let mut placeholder = Function::new([]);
-    placeholder.instruction(&Instruction::Unreachable).instruction(&Instruction::End);
-    for _ in 0..guest_funcs.saturating_add(SYNTHETIC_FUNCS.saturating_add(native_funcs) as usize) {
-        code.function(&placeholder);
+        active(table as u32, slot, vec![func_svc]);
     }
 
     // An object's bytes are put in memory by whoever maps the file.
-    let mut data = DataSection::new();
     let mut segments = Vec::new();
     for segment in image.segments.iter().filter(|_| flavor != Flavor::Object) {
         let mut vaddr = segment.vaddr;
         for chunk in segment.data.chunks(MAX_DATA_SEGMENT) {
-            data.passive(chunk.iter().copied());
+            desc.data.push(DataSegment { kind: DataKind::Passive, bytes: chunk.to_vec() });
             segments.push((vaddr, chunk.len() as u32));
             vaddr = vaddr.saturating_add(chunk.len() as u64);
         }
     }
 
     // Function names: the guest's own, so compiled-code symbols and backtraces carry them.
-    let mut func_names = NameMap::new();
-    for (spec, func) in linux.specs.iter().zip(0u32..) {
-        func_names.append(func, spec.import_name);
-    }
-    func_names.append(func_exec, SUBMILLI_A64_EXEC_IMPORT);
-    func_names.append(func_resume_import, SUBMILLI_A64_RESUME_IMPORT);
-    func_names.append(func_generated_import, SUBMILLI_A64_GENERATED_IMPORT);
-    func_names.append(func_start, "__a64_start");
-    func_names.append(func_enter, "__a64_enter");
-    func_names.append(func_unknown, "__a64_unknown_target");
-    func_names.append(func_signal, "__a64_signal");
-    func_names.append(func_sigreturn, "__a64_sigreturn");
-    func_names.append(func_thread_clone, "__a64_thread_clone");
-    func_names.append(func_thread_start, "__a64_thread_start");
-    func_names.append(func_route, "__a64_route");
-    func_names.append(func_arrive, "__a64_arrive");
-    func_names.append(func_state, "__a64_state");
-    func_names.append(func_resume, "__a64_resume");
-    func_names.append(func_svc, "__a64_svc");
-    func_names.append(func_fault_resume, "__a64_fault_resume");
-    for (func, index) in program.functions.iter().zip(first_guest..) {
-        func_names.append(index, &func.name);
-    }
-    for (func, index) in program.twins.iter().filter_map(|&twin| program.functions.get(twin)).zip(first_twin..) {
-        func_names.append(index, &format!("{}$any", func.name));
-    }
-    for (func, ordinal) in native.iter().flat_map(|funcs| funcs.first..).zip(0..Funcs::COUNT) {
-        if let Some(role) = Funcs::role(ordinal as usize) {
-            func_names.append(func, &role.name());
-        }
-    }
-    let mut names = NameSection::new();
-    names.functions(&func_names);
-
-    let mut module = Module::new();
-    module
-        .section(&types)
-        .section(&imports)
-        .section(&functions)
-        .section(&table_section)
-        .section(&globals)
-        .section(&exports)
-        .section(&elements)
-        .section(&DataCountSection { count: segments.len() as u32 })
-        .section(&code)
-        .section(&data)
-        .section(&names)
-        .section(&CustomSection { name: Cow::Borrowed(TARGET_SECTION_NAME), data: Cow::Borrowed(&TARGET_HEADER.encode()) });
-    for (name, bytes) in &image.debug_sections {
-        module.section(&CustomSection { name: Cow::Borrowed(name), data: Cow::Borrowed(bytes) });
+    let mut names: Vec<String> = linux.specs.iter().map(|spec| spec.import_name.to_string()).collect();
+    names.extend([SUBMILLI_A64_EXEC_IMPORT, SUBMILLI_A64_RESUME_IMPORT, SUBMILLI_A64_GENERATED_IMPORT].map(String::from));
+    names.extend(
+        [
+            "__a64_start",
+            "__a64_enter",
+            "__a64_unknown_target",
+            "__a64_signal",
+            "__a64_sigreturn",
+            "__a64_thread_clone",
+            "__a64_thread_start",
+            "__a64_route",
+            "__a64_arrive",
+            "__a64_state",
+            "__a64_resume",
+            "__a64_svc",
+            "__a64_fault_resume",
+        ]
+        .map(String::from),
+    );
+    let mut starts: Vec<Option<u64>> = vec![None; names.len()];
+    names.extend(program.functions.iter().map(|func| func.name.clone()));
+    starts.extend(program.functions.iter().map(|func| func.start.checked_sub(image.bias)));
+    names.extend(program.twins.iter().map(|&twin| {
+        format!("{}$any", program.functions.get(twin).map_or("", |func| func.name.as_str()))
+    }));
+    starts.extend(program.twins.iter().map(|&twin| program.functions.get(twin)?.start.checked_sub(image.bias)));
+    if native.is_some() {
+        names.extend((0..Funcs::COUNT).map(|ordinal| Funcs::role(ordinal as usize).map_or_else(String::new, |role| role.name())));
     }
 
-    let wasm = module.finish();
-    layout.srcloc_bias = code_section_offset(&wasm).filter(|base| {
-        // Every instruction's location has to fit in 32 bits, below the ones set aside for
-        // functions that have no address in the executable, or none is recorded.
-        let highest = text_end.saturating_sub(image.bias).saturating_add(*base);
-        let reserved = (program.twins.len() as u64).saturating_add(u64::from(SYNTHETIC_FUNCS)).saturating_add(u64::from(native_funcs)).saturating_add(1);
-        highest < u64::from(u32::MAX).saturating_sub(reserved)
-    });
-    Envelope { wasm, layout, segments }
-}
-
-/// Where the code section's contents start in `wasm`: the origin the engine measures debug
-/// addresses from.
-fn code_section_offset(wasm: &[u8]) -> Option<u64> {
-    use wasmtime_environ::wasmparser::{Parser, Payload};
-    Parser::new(0).parse_all(wasm).find_map(|payload| match payload {
-        Ok(Payload::CodeSectionStart { range, .. }) => Some(range.start),
-        _ => None,
-    })
+    // Every instruction's location is its link-time address, the one the executable's own
+    // debug information has; it has to fit in 32 bits, or none is recorded.
+    let highest = text_end.saturating_sub(image.bias);
+    layout.srcloc_bias = (highest < u64::from(u32::MAX)).then_some(0);
+    starts.resize(names.len(), None);
+    Described { desc, layout, segments, names, starts }
 }

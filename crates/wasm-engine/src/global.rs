@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Weak};
 
-use wasmos_wasm_compile::{CompileError, GlobalType};
+use wasmos_wasm_compile::{CompileError, GlobalType, ValType};
 
 use crate::cells::Cells;
 use crate::context::Pair;
@@ -106,6 +106,16 @@ impl GlobalData {
     }
 }
 
+/// Where every thread of a store has its value of one thread-scoped global of numbers
+/// ([`Global::thread_cell`]). The value is two 64-bit words: a number of up to 64 bits is
+/// the low bits of the first, and a vector is both, low half first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadCell {
+    /// The store the global is of.
+    pub(crate) store: u64,
+    pub(crate) slot: u32,
+}
+
 /// A handle to a global of a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Global(pub(crate) Handle);
@@ -133,6 +143,19 @@ impl Global {
         }
         let slot = store.add_scoped(value.to_cell_in(store)?)?;
         store.add_global(Arc::new(GlobalData::scoped(ty, slot))).map(Self)
+    }
+
+    /// The cell of a thread-scoped global of numbers: what a thread's value of it is read
+    /// and written through with no lookup ([`Thread::cell`](crate::Thread::cell)), for an
+    /// embedder that does so often. `None` for a global that is not thread-scoped, or that
+    /// holds references, whose bits are not an embedder's to write.
+    pub fn thread_cell(&self, store: &Store) -> Result<Option<ThreadCell>, Error> {
+        let data = store.global(self.0)?;
+        let numbers = matches!(
+            data.ty().content,
+            ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64 | ValType::V128
+        );
+        Ok(data.slot().filter(|_| numbers).map(|slot| ThreadCell { store: store.id(), slot }))
     }
 
     /// Whether each thread of the store has a value of its own for the global.

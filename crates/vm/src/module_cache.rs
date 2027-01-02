@@ -11,8 +11,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 use sha2::{Digest, Sha256};
 use wasmos_abi::TargetHeader;
-use wasmtime::{Engine, Module};
+use wasmos_wasm_engine::{Engine, Module};
 
+use crate::symbols::ModuleSymbols;
 use crate::aarch64_report::{self, A64NativeInfo};
 use crate::disk_store::DiskModuleCache;
 use crate::fault::{VmResult, classify_compile_error};
@@ -240,12 +241,7 @@ impl ModuleCacheInner {
 /// Estimates the host memory footprint of a compiled [`Module`] image.
 #[must_use]
 pub(crate) fn estimate_module_bytes(module: &Module, wasm_bytes_len: usize) -> usize {
-    let range = module.image_range();
-    let image_bytes = range.end.addr().saturating_sub(range.start.addr());
-    image_bytes
-        .max(module.text().len())
-        .max(wasm_bytes_len)
-        .max(1)
+    module.code_len().max(wasm_bytes_len).max(1)
 }
 
 /// Thread-safe, byte-budgeted LRU cache of validated ABI v2 [`Module`]s.
@@ -378,10 +374,14 @@ impl ModuleCache {
                 Some(arch) => arch.target_header(),
                 None => extract_target_header(wasm_bytes)?,
             };
-            let (compiled, a64_native) = if let Some(loaded) =
-                ctx.disk_cache.and_then(|dc| dc.load(ctx.engine, key.content_sha256))
-            {
+            // A translated module's names are kept beside it (`symbols`): one stored without
+            // them is compiled again.
+            let stored = ctx.disk_cache.and_then(|dc| dc.load(ctx.engine, key.content_sha256, elf.is_some()));
+            let (compiled, a64_native) = if let Some(loaded) = stored {
                 validate_v2_module(wasm_bytes, &loaded)?;
+                if elf.is_none() {
+                    ModuleSymbols::of_wasm(wasm_bytes, &loaded).attach(&loaded);
+                }
                 let mut info = elf.and_then(|_| ctx.disk_cache.and_then(|dc| dc.load_a64_native(key.content_sha256)));
                 if info.is_none() && aarch64_report::log_enabled() {
                     info = elf.and_then(|arch| arch.analyze_native(wasm_bytes, what, ctx.task_size));
@@ -393,7 +393,12 @@ impl ModuleCache {
             } else {
                 let (fresh, info) = match elf {
                     Some(arch) => arch.compile(ctx.engine, wasm_bytes, what)?,
-                    None => (Module::new(ctx.engine, wasm_bytes).map_err(classify_compile_error)?, None),
+                    None => {
+                        let module = Module::with_options(ctx.engine, wasm_bytes, &crate::validate::module_options())
+                            .map_err(classify_compile_error)?;
+                        ModuleSymbols::of_wasm(wasm_bytes, &module).attach(&module);
+                        (module, None)
+                    }
                 };
                 validate_v2_module(wasm_bytes, &fresh)?;
                 if let Some(dc) = ctx.disk_cache {
@@ -405,9 +410,6 @@ impl ModuleCache {
                 }
                 (fresh, info)
             };
-            if elf.is_some() {
-                crate::aarch64::register_safepoints(&compiled);
-            }
             let est_bytes = estimate_module_bytes(&compiled, wasm_bytes.len());
             Ok((compiled, header, a64_native, est_bytes))
         })?;
@@ -479,33 +481,6 @@ impl ModuleCache {
         // concurrent cache lookups on other vCPUs.
         drop(evicted);
         Ok(((compiled, header, a64_native), true))
-    }
-
-    #[cfg(test)]
-    fn insert_sized_for_test(
-        &self,
-        key: ModuleCacheKey,
-        module: Module,
-        header: TargetHeader,
-        bytes: usize,
-    ) {
-        let evicted = {
-            let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            cache.insert(key, module, header, None, bytes)
-        };
-        drop(evicted);
-    }
-
-    #[cfg(test)]
-    fn lookup_for_test(&self, key: ModuleCacheKey) -> Option<Module> {
-        let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((m, _, _)) = cache.touch_and_get(key) {
-            cache.hits = cache.hits.saturating_add(1);
-            Some(m)
-        } else {
-            cache.misses = cache.misses.saturating_add(1);
-            None
-        }
     }
 }
 

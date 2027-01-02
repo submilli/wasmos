@@ -6,7 +6,7 @@
 //! read, write, instruction fetch, zero check, and atomic word operation on guest memory in this
 //! crate goes through this module, which delegates directly to [`Reservation`]'s permission-checked,
 //! race-tolerant atomic copies and word operations. No `&[u8]` or `&mut [u8]` reference into guest
-//! memory is ever formed, and Wasmtime's slice accessors are never used (`docs/arch.md` I6).
+//! memory is ever formed, and the engine hands none out (`docs/arch.md` I6).
 //!
 //! This is also the one place where the address space reaches the host: [`ProcMem`] implements
 //! [`GuestMem::protect_pages`] and [`GuestMem::discard_pages`] with the reservation's commit,
@@ -19,13 +19,14 @@ use wasmos_abi::{Errno, GuestAddr, PAGE_SIZE};
 use wasmos_hostmem::{Access, PageState, Reservation};
 use wasmos_kernel::mem::{GuestMem, PagePerm};
 use wasmos_kernel::mm::SharedObjectRef;
-use wasmtime::{AsContext, Caller, Memory, Store, StoreContextMut};
+use wasmos_wasm_engine::Memory;
 
 use crate::error::KernelBug;
 use crate::fault::HostTrap;
 use crate::guest_mem_pages::{
     access_of, discard, errno_of, for_each_run, page_range, set_access, set_exec,
 };
+use crate::proc_store::{Caller, Cx, Store};
 use crate::state::StoreData;
 
 pub(crate) use crate::guest_mem_pages::committed_runs;
@@ -45,46 +46,58 @@ fn guest_range(addr: u64, len: u64, mem_len: u64) -> Result<(usize, usize, u64),
     Ok((offset, len, end))
 }
 
-/// Whether `mem` in `store` is backed by `pages`: the permission table that is asked must be the
-/// one that guards the bytes, checked by raw base address and size without forming a slice.
-fn guards(pages: &Reservation, store: impl AsContext, mem: Memory) -> bool {
-    let store = store.as_context();
-    mem.data_ptr(&store).addr() == pages.base_addr() && mem.data_size(&store) <= pages.size()
+/// The length of `mem` in bytes, as the engine has it.
+fn byte_len(cx: &(impl Cx + ?Sized), mem: Memory) -> u64 {
+    mem.size(cx.engine_store()).map_or(0, |pages| pages.saturating_mul(PAGE_SIZE))
 }
 
 /// Read-write view of one process memory for kernel code: the [`GuestMem`] of a live process.
 ///
 /// Every copy and atomic word operation goes directly through the underlying [`Reservation`]
 /// without ever forming a Rust slice or reference into guest memory (`docs/arch.md` I6, §11.3).
+/// The memory does not grow while a view of it lives: only the kernel grows it, and not from
+/// under a view.
 pub(crate) struct ProcMem<'a> {
-    store: StoreContextMut<'a, StoreData>,
-    mem: Memory,
+    store: &'a wasmos_wasm_engine::Store,
+    data: &'a StoreData,
+    /// The permission table that guards the bytes of the memory.
+    pages: &'a Reservation,
+    len: u64,
 }
 
 impl<'a> ProcMem<'a> {
-    /// The memory `mem` of the process that owns `store`.
-    pub(crate) fn new(
-        store: impl Into<StoreContextMut<'a, StoreData>>,
-        mem: Memory,
-    ) -> Result<Self, KernelBug> {
-        let store = store.into();
-        let pages = store.data().address_space().ok_or(NO_RESERVATION)?;
-        if !guards(pages, &store, mem) {
+    /// The memory `mem` of the process that owns the store of `cx`.
+    pub(crate) fn new(cx: &'a (impl Cx + ?Sized), mem: Memory) -> Result<Self, KernelBug> {
+        let data = cx.data();
+        let pages = data.address_space_of(mem).ok_or(NO_RESERVATION)?;
+        let len = byte_len(cx, mem);
+        if usize::try_from(len).map_or(true, |len| len > pages.size()) {
             return Err(NO_RESERVATION);
         }
-        Ok(Self { store, mem })
+        Ok(Self { store: cx.engine_store(), data, pages, len })
     }
 
     /// [`Self::new`] for a host import, where a broken invariant is reported as a trap.
-    pub(crate) fn for_caller(
-        caller: &'a mut Caller<'_, StoreData>,
-        mem: Memory,
-    ) -> Result<Self, HostTrap> {
+    pub(crate) fn for_caller(caller: &'a Caller<'_, '_>, mem: Memory) -> Result<Self, HostTrap> {
         Self::new(caller, mem).map_err(|bug| HostTrap::KernelBug(bug.to_string()))
     }
+}
 
-    fn pages(&self) -> Result<&Reservation, Errno> {
-        self.store.data().address_space().ok_or(Errno::Efault)
+impl Cx for ProcMem<'_> {
+    fn engine_store(&self) -> &wasmos_wasm_engine::Store {
+        self.store
+    }
+
+    fn data(&self) -> &StoreData {
+        self.data
+    }
+}
+
+impl ProcMem<'_> {
+
+    #[allow(clippy::unnecessary_wraps)]
+    const fn pages(&self) -> Result<&Reservation, Errno> {
+        Ok(self.pages)
     }
 
     /// Whether every byte of `[addr, addr + len)` is zero. The range must be readable.
@@ -169,7 +182,7 @@ impl<'a> ProcMem<'a> {
 
 impl GuestMem for ProcMem<'_> {
     fn mem_len(&self) -> u64 {
-        u64::try_from(self.mem.data_size(&self.store)).unwrap_or(0)
+        self.len
     }
 
     fn check_access(&self, addr: u64, len: u64, write: bool) -> Result<u64, Errno> {
@@ -234,7 +247,7 @@ impl GuestMem for ProcMem<'_> {
 
     /// Drops what the decode cache holds of the range, too (`docs/arch.md` §8.8).
     fn protect_pages(&mut self, addr: u64, len: u64, perm: PagePerm) -> Result<(), Errno> {
-        self.store.data_mut().code_mut().invalidate(addr, len);
+        self.data.code().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, pages_len) = page_range(pages, addr, len, self.mem_len())?;
         let had_existing = set_access(pages, start, pages_len, access_of(perm))?;
@@ -245,7 +258,7 @@ impl GuestMem for ProcMem<'_> {
         // In a translated AArch64 process, a jump to these pages now runs what they hold
         // (`docs/arch.md` §8.16).
         if want_exec {
-            crate::elf_dyn::cover(&mut self.store, addr, len);
+            crate::elf_dyn::cover(&*self, addr, len);
         }
         Ok(())
     }
@@ -262,7 +275,7 @@ impl GuestMem for ProcMem<'_> {
 
     /// Drops what the decode cache holds of the range, too (`docs/arch.md` §8.8).
     fn discard_pages(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
-        self.store.data_mut().code_mut().invalidate(addr, len);
+        self.data.code().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         discard(pages, start, len)
@@ -278,7 +291,7 @@ impl GuestMem for ProcMem<'_> {
         object_offset: u64,
         perm: PagePerm,
     ) -> Result<(), Errno> {
-        self.store.data_mut().code_mut().invalidate(addr, len);
+        self.data.code().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         let obj_off = usize::try_from(object_offset).map_err(|_| Errno::Einval)?;
@@ -300,7 +313,7 @@ impl GuestMem for ProcMem<'_> {
         object_offset: u64,
         perm: PagePerm,
     ) -> Result<(), Errno> {
-        self.store.data_mut().code_mut().invalidate(addr, len);
+        self.data.code().invalidate(addr, len);
         let pages = self.pages()?;
         let (start, len) = page_range(pages, addr, len, self.mem_len())?;
         let obj_off = usize::try_from(object_offset).map_err(|_| Errno::Einval)?;
@@ -333,7 +346,7 @@ impl GuestMem for ProcMem<'_> {
     }
 
     fn flush_icache(&mut self, start: u64, end: u64) {
-        self.store.data_mut().code_mut().flush(start, end);
+        self.data.code().flush(start, end);
     }
 }
 
@@ -341,22 +354,22 @@ impl GuestMem for ProcMem<'_> {
 /// a `fork`, and the writeback of a process that has ended. Never hands out a slice or reference
 /// into guest memory (`docs/arch.md` I6, §11.3).
 pub(crate) struct GuestView<'a> {
-    store: &'a Store<StoreData>,
-    mem: Memory,
+    len: u64,
     pages: &'a Reservation,
 }
 
 impl<'a> GuestView<'a> {
     /// The memory `mem` of the process that owns `store`, or `None` if it has no reservation.
-    pub(crate) fn new(store: &'a Store<StoreData>, mem: Memory) -> Option<Self> {
-        let pages = store.data().address_space()?;
-        guards(pages, store, mem).then_some(Self { store, mem, pages })
+    pub(crate) fn new(store: &'a Store, mem: Memory) -> Option<Self> {
+        let pages = store.data().address_space_of(mem)?;
+        let len = byte_len(store, mem);
+        usize::try_from(len).is_ok_and(|len| len <= pages.size()).then_some(Self { len, pages })
     }
 
     /// Bytes of guest linear memory in bounds for compiled code.
     #[must_use]
-    pub(crate) fn len(&self) -> u64 {
-        u64::try_from(self.mem.data_size(self.store)).unwrap_or(0)
+    pub(crate) const fn len(&self) -> u64 {
+        self.len
     }
 
     /// The reservation behind the memory.

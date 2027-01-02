@@ -111,6 +111,24 @@ impl Reservation {
         AccessScope::repaired() == repaired
     }
 
+    /// [`Self::move_within`] for host code outside this crate: false, with nothing moved,
+    /// unless [`Self::host_may_touch`] says yes for both ranges.
+    #[must_use]
+    pub fn host_move(&self, dst: usize, src: usize, len: usize) -> bool {
+        // With no host file mapped that answer is the table's, which the move asks itself.
+        let asked = self.backing().faults().is_none()
+            || (self.host_may_touch(src, len, Access::Read) && self.host_may_touch(dst, len, Access::ReadWrite));
+        asked && self.move_within(dst, src, len).is_ok()
+    }
+
+    /// [`Self::fill_with`] for host code outside this crate: false, with nothing written,
+    /// unless [`Self::host_may_touch`] says yes for the range.
+    #[must_use]
+    pub fn host_fill(&self, offset: usize, byte: u8, len: usize) -> bool {
+        let asked = self.backing().faults().is_none() || self.host_may_touch(offset, len, Access::ReadWrite);
+        asked && self.fill_with(offset, byte, len).is_ok()
+    }
+
     /// The maximal runs of `pages` whose table entries record one access.
     fn access_runs(&self, pages: Range<usize>) -> Vec<(Range<usize>, Access)> {
         let mut runs: Vec<(Range<usize>, Access)> = Vec::new();

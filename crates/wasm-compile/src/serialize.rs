@@ -18,6 +18,8 @@ use crate::module::{
 use crate::trap::TrapCode;
 use crate::types::{AddrType, FuncType, GlobalType, Limits, MemoryType, RefType, TableType, ValType};
 
+mod trampolines;
+
 const BROKEN: CompileError = CompileError::Internal("a stored artifact that cannot be read");
 
 #[derive(Default)]
@@ -87,7 +89,25 @@ impl<'a> Reader<'a> {
         (0..len).map(|_| each(self)).collect()
     }
     fn u32s(&mut self) -> Result<Vec<u32>, CompileError> {
-        self.list(Self::u32)
+        self.records(|record: &[u8; 4]| Ok(u32::from_le_bytes(*record)))
+    }
+    /// A list of items of `N` bytes each, taken in one piece: a module has hundreds of
+    /// thousands of such records, and they are read at every load.
+    fn records<const N: usize, T>(
+        &mut self,
+        each: impl Fn(&[u8; N]) -> Result<T, CompileError>,
+    ) -> Result<Vec<T>, CompileError> {
+        let len = usize::try_from(self.u64()?).map_err(|_| BROKEN)?;
+        let bytes = self.take(len.checked_mul(N).ok_or(BROKEN)?)?;
+        let (records, rest) = bytes.as_chunks::<N>();
+        if !rest.is_empty() {
+            return Err(BROKEN);
+        }
+        let mut items = Vec::with_capacity(len);
+        for record in records {
+            items.push(each(record)?);
+        }
+        Ok(items)
     }
     fn option(&mut self) -> Result<Option<u64>, CompileError> {
         let (some, value) = (self.u8()?, self.u64()?);
@@ -304,8 +324,15 @@ fn desc(w: &mut Writer, desc: &ModuleDesc) {
     w.u32s(&desc.tags);
     w.u32(desc.imported_tags);
     w.u32s(&desc.extensions.thread_globals);
+    let run = desc.extensions.thread_run;
+    w.option(run.map(|(first, _)| u64::from(first)));
+    w.option(run.map(|(_, end)| u64::from(end)));
+    let cell = desc.extensions.thread_cell;
+    w.option(cell.map(|(global, _)| u64::from(global)));
+    w.option(cell.map(|(_, cell)| u64::from(cell)));
     w.option(desc.extensions.poll.map(u64::from));
     w.u32s(&desc.extensions.unpolled);
+    w.u32s(&desc.extensions.lazy_tables);
 }
 
 fn index(value: Option<u64>) -> Result<Option<u32>, CompileError> {
@@ -362,8 +389,12 @@ fn read_desc(r: &mut Reader<'_>) -> Result<ModuleDesc, CompileError> {
     let (imported_funcs, imported_tables) = (r.u32()?, r.u32()?);
     let (imported_memories, imported_globals) = (r.u32()?, r.u32()?);
     let (tags, imported_tags) = (r.u32s()?, r.u32()?);
-    let extensions =
-        Extensions { thread_globals: r.u32s()?, poll: index(r.option()?)?, unpolled: r.u32s()? };
+    let thread_globals = r.u32s()?;
+    let thread_run = index(r.option()?)?.zip(index(r.option()?)?);
+    let thread_cell = index(r.option()?)?.zip(index(r.option()?)?);
+    let poll = index(r.option()?)?;
+    let (unpolled, lazy_tables) = (r.u32s()?, r.u32s()?);
+    let extensions = Extensions { thread_globals, thread_run, thread_cell, poll, unpolled, lazy_tables };
     Ok(ModuleDesc {
         types,
         imports,
@@ -428,17 +459,27 @@ impl Artifact {
         desc.validate()?;
         let funcs = r.u32s()?;
         let align = r.u32()?;
-        let traps = r.list(|r| {
-            Ok(TrapSite { offset: r.u32()?, code: untag(&TrapCode::ALL, r.u8()?)? })
+        let word = |bytes: [u8; 4]| u32::from_le_bytes(bytes);
+        let traps = r.records(|&[a, b, c, d, code]: &[u8; 5]| {
+            Ok(TrapSite { offset: word([a, b, c, d]), code: untag(&TrapCode::ALL, code)? })
         })?;
-        let libcalls = r.list(|r| {
-            Ok(LibcallSite { offset: r.u32()?, libcall: untag(&LIBCALLS, r.u8()?)? })
+        let libcalls = r.records(|&[a, b, c, d, libcall]: &[u8; 5]| {
+            Ok(LibcallSite { offset: word([a, b, c, d]), libcall: untag(&LIBCALLS, libcall)? })
         })?;
-        let redirects = r.list(|r| Ok(Redirect { from: r.u32()?, to: r.u32()? }))?;
-        let locations =
-            r.list(|r| Ok(Location { start: r.u32()?, end: r.u32()?, loc: r.u32()? }))?;
-        let handlers =
-            r.list(|r| Ok(Handler { ret: r.u32()?, frame: r.u32()?, handler: r.u32()? }))?;
+        let redirects = r.records(|&[a, b, c, d, e, f, g, h]: &[u8; 8]| {
+            Ok(Redirect { from: word([a, b, c, d]), to: word([e, f, g, h]) })
+        })?;
+        let three = |&[a, b, c, d, e, f, g, h, i, j, k, l]: &[u8; 12]| {
+            (word([a, b, c, d]), word([e, f, g, h]), word([i, j, k, l]))
+        };
+        let locations = r.records(|record| {
+            let (start, end, loc) = three(record);
+            Ok(Location { start, end, loc })
+        })?;
+        let handlers = r.records(|record| {
+            let (ret, frame, handler) = three(record);
+            Ok(Handler { ret, frame, handler })
+        })?;
         if !r.0.is_empty() || usize::try_from(desc.defined_funcs()).ok() != Some(funcs.len()) {
             return Err(BROKEN);
         }

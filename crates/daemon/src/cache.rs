@@ -1,12 +1,12 @@
 //! Daemon on-disk compilation cache ownership and permission enforcement
 //! (`docs/arch.md` §3.4, §13.5, §16; `docs/arch-plan.md` M8-11).
 //!
-//! Compiled `.cwasm` files hold native machine code loaded via `wasmos-cwasm`, so the cache
-//! directory is part of the trusted computing base. At daemon start-up:
+//! Compiled `.cwasm` files hold native machine code, which the engine maps and runs unchecked
+//! (`docs/wasm-engine.md` §5.4), so the cache directory is part of the trusted computing base. At daemon start-up:
 //! - The directory must be a real directory (never a symbolic link).
 //! - On Unix it must be owned by the daemon's effective UID and never group- or world-writable
 //!   (`mode & 0o022 == 0`); if it is owner-writable only (e.g. `0755`), it is tightened to `0700`.
-//! - Any existing tree under `cwasm-v1/` is checked against the same rules (no symlinks,
+//! - Any existing tree of compiled modules under it (`wasmos_vm::DISK_CACHE_FORMAT_SUBDIR`) is checked against the same rules (no symlinks,
 //!   owner-only UID, no group/other write bits; tightened to `0700`/`0600`).
 
 #![forbid(unsafe_code)]
@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{DaemonError, ErrorCode};
 
-const CACHE_FORMAT_SUBDIR: &str = "cwasm-v1";
+/// The tree the VM keeps compiled modules in: the one that is checked, whatever its name.
+use wasmos_vm::DISK_CACHE_FORMAT_SUBDIR as CACHE_FORMAT_SUBDIR;
 
 /// Prepares and validates the daemon's on-disk compilation cache directory, returning its
 /// canonical path so mount validation (`rootfs::validate_mounts`) can reject any overlapping
@@ -277,8 +278,8 @@ mod tests {
         };
         assert_eq!(err.code(), Some(ErrorCode::InvalidConfig));
 
-        // 5. Group-writable `.cwasm` file or symlink inside `cwasm-v1/` is refused.
-        let nested = ok_cache.join("cwasm-v1").join("ns").join("aa");
+        // 5. Group-writable `.cwasm` file or symlink inside the tree of compiled modules is refused.
+        let nested = ok_cache.join(CACHE_FORMAT_SUBDIR).join("ns").join("aa");
         fs::create_dir_all(&nested).unwrap_or_else(|e| panic!("mkdir nested: {e}"));
         let cwasm = nested.join("deadbeef.cwasm");
         fs::write(&cwasm, b"fake").unwrap_or_else(|e| panic!("write cwasm: {e}"));
@@ -296,7 +297,7 @@ mod tests {
         std::os::unix::fs::symlink(&file, &bad_link).unwrap_or_else(|e| panic!("symlink: {e}"));
         let err = match prepare_and_verify_daemon_cache_dir(&ok_cache) {
             Err(e) => e,
-            Ok(_) => panic!("symlink inside cwasm-v1 must be refused"),
+            Ok(_) => panic!("symlink inside the tree of compiled modules must be refused"),
         };
         assert_eq!(err.code(), Some(ErrorCode::InvalidConfig));
 

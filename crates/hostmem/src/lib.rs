@@ -18,12 +18,13 @@
 //! one question for every request, namely whether the range lies inside a reservation it
 //! created, and then does exactly what was asked.
 //!
-//! With the `wasmtime` feature, [`HostMemoryCreator`] plugs reservations into the engine's
-//! memory-creator hook, so every linear memory the engine allocates is a `Reservation`.
+//! With the `engine` feature, [`HostMemoryProvider`] gives reservations to the Wasm engine as
+//! the memories of a store, so every linear memory compiled code runs on is a `Reservation`.
 //!
 //! # `unsafe` policy
 //!
-//! This is the one crate in the workspace where `unsafe` is allowed (`docs/arch.md` I9). It is
+//! This is the one crate of the kernel's side where `unsafe` is allowed (`docs/arch.md` I9; the
+//! Wasm engine has three modules of its own for it, and `wasmos-ffi` its foreign boundary). It is
 //! kept honest by these rules, which `crates/vm/tests/architecture_guards.rs` checks:
 //!
 //! 1. **Opt-in per module.** `unsafe_code` is denied crate-wide and re-allowed, by name, on the
@@ -36,7 +37,6 @@
 //!    | `sys` (and its `unix`/`windows` backends) | the host virtual-memory calls |
 //!    | `sys::fault` | the `SIGBUS` handler that repairs a fault on a page of a host file |
 //!    | `backing` | viewing the table's bytes as `&[AtomicU8]`, plus race-tolerant atomic copies and word operations on the data range |
-//!    | `creator` (feature `wasmtime`) | the engine's `unsafe trait`s |
 //!
 //! 2. **Every `unsafe` block and `unsafe impl` carries a `// SAFETY:` comment**, and every
 //!    `unsafe fn` a `# Safety` section. One block holds one unsafe operation. Clippy enforces
@@ -64,15 +64,14 @@ mod access;
 #[allow(unsafe_code)]
 mod backing;
 mod copy;
-#[cfg(feature = "wasmtime")]
-#[allow(unsafe_code)]
-mod creator;
 mod error;
 mod heal;
 mod layout;
 mod limits;
-#[cfg(any(test, feature = "wasmtime"))]
+#[cfg(any(test, feature = "engine"))]
 mod pool;
+#[cfg(feature = "engine")]
+mod provider;
 mod registry;
 mod reservation;
 mod shared;
@@ -83,11 +82,13 @@ mod table;
 pub use access::{
     Access, PERM_COMMITTED, PERM_EXEC, PERM_FILE, PERM_READ, PERM_SHARED, PERM_WRITE, PageState,
 };
-#[cfg(feature = "wasmtime")]
-pub use creator::HostMemoryCreator;
 pub use error::HostMemError;
 pub use layout::ReservationSpec;
 pub use limits::{host_address_space, host_mapping_limit, host_memory};
+#[cfg(feature = "engine")]
+pub use pool::ReservationPool;
+#[cfg(feature = "engine")]
+pub use provider::{HostMemoryProvider, ReservedMemory};
 pub use registry::ReservationRegistry;
 pub use reservation::Reservation;
 pub use shared::SharedObject;

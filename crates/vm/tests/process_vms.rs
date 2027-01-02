@@ -1,5 +1,5 @@
 //! M1-08 integration and architecture tests: per-process `ProcessVm`s owning one
-//! `wasmtime::Store` each, immediate `Store` + budget reclamation on exit (including while an
+//! store of the engine each, immediate `Store` + budget reclamation on exit (including while an
 //! un-reaped zombie), `execve` `Store` replacement, and background `ProcessVm` teardown.
 
 #![allow(clippy::panic)]
@@ -366,16 +366,29 @@ fn pid1_exit_drops_background_process_vms_and_architecture_has_no_shared_store()
 
     let vm_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let pvm_rs = fs::read_to_string(vm_src.join("process_vm.rs")).unwrap_or_default();
+    // The store is a field of the process's VM, by value, and is the VM layer's own
+    // (`proc_store::Store`: the engine's store with its memories and the process's data).
+    let (_, fields) = pvm_rs
+        .split_once("pub(crate) struct ProcessVm {")
+        .unwrap_or_else(|| panic!("process_vm.rs must define `ProcessVm`"));
+    let fields = fields.split_once("\n}\n").map_or(fields, |(fields, _)| fields);
     assert!(
-        pvm_rs.contains("pub(crate) struct ProcessVm {")
-            && pvm_rs.contains("pub(crate) store: Store<StoreData>,"),
-        "ProcessVm must directly own `store: Store<StoreData>` (M1-08)"
+        pvm_rs.contains("use crate::proc_store::{Caller, Store};")
+            && fields.lines().any(|line| line.trim() == "pub(crate) store: Store,"),
+        "ProcessVm must directly own `store: Store`, the `proc_store::Store` of its process (M1-08)"
     );
-    let session_rs = fs::read_to_string(vm_src.join("session.rs")).unwrap_or_default();
-    assert!(
-        !session_rs.contains("Store<StoreData>"),
-        "session.rs must not hold an OS-wide Store<StoreData>"
-    );
+    // Nothing that outlives a process holds a store, or so much as names one: not the
+    // session, the OS, the Host, or what a store carries of its process.
+    for file in ["session.rs", "os_instance.rs", "os.rs", "host.rs", "state.rs"] {
+        let src = fs::read_to_string(vm_src.join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"));
+        let code = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        for (idx, line) in code.lines().enumerate() {
+            let line = line.split("//").next().unwrap_or("");
+            let names_store =
+                line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|word| word == "Store");
+            assert!(!names_store, "{file}:{} names a store outside a `ProcessVm`: `{line}`", idx.saturating_add(1));
+        }
+    }
     let mem_rs = fs::read_to_string(vm_src.join("memory.rs")).unwrap_or_default();
     for forbidden in ["free_memories", "recycle_memory_slot", "allocate_or_reuse_memory"] {
         assert!(

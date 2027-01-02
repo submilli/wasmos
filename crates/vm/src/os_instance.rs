@@ -23,7 +23,7 @@ use wasmos_kernel::net::SocketTaskRegistry;
 use wasmos_kernel::oom::{OomDiagnosis, OomPolicy};
 use wasmos_kernel::sched::ProcRunState;
 use wasmos_kernel::state::KernelState;
-use wasmtime::{Engine, Linker, Module};
+use wasmos_wasm_engine::{Engine, Module};
 
 use crate::epoch::{HostYieldHook, slice_ticks_to_duration};
 use crate::error::{KernelBug, OsOutcome};
@@ -37,7 +37,7 @@ use crate::os_registry::{Admission, OsId, Registration};
 use crate::process_vm::ProcessVm;
 use crate::run_queue::{OsRunQueue, VmRunState};
 use crate::session::BootSpec;
-use crate::state::{StoreData, StoreResourceLimits};
+use crate::state::StoreResourceLimits;
 pub(crate) use crate::vm_handles::PendingDlfcn;
 use crate::vm_handles::OsVmHandles;
 
@@ -337,7 +337,7 @@ impl Os {
         self.bump_epoch_for_shutdown();
     }
 
-    /// Returns the exact number of undropped `wasmtime::Store` instances owned by this [`Os`]
+    /// Returns the exact number of undropped stores of the engine owned by this [`Os`]
     /// (`docs/arch.md` §3.1, §3.3; `docs/arch-plan.md` M1-08).
     #[must_use]
     pub fn live_store_count(&self) -> usize {
@@ -513,7 +513,7 @@ impl Os {
     }
 
     #[must_use]
-    pub(crate) fn linker(&self) -> &Linker<StoreData> {
+    pub(crate) fn linker(&self) -> &crate::linker::Linker {
         self.host.linker()
     }
 

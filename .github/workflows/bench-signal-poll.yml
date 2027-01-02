@@ -38,9 +38,6 @@ jobs:
           sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" || true
           sudo sysctl -w kernel.perf_event_paranoid=1 || true
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Build wasmos
         run: cargo build --release -p wasmos-cli --bin wasmos
 

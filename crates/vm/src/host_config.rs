@@ -33,8 +33,8 @@ pub const FIBER_STACK_CHARGE_CAP: usize = 4 << 20;
 /// Minimum allowed host fiber stack size (`256 KiB`). Must be a multiple of [`PAGE_SIZE`].
 pub const MIN_FIBER_STACK_SIZE: usize = 256 << 10;
 
-/// Computes Wasmtime's `max_wasm_stack` budget inside a host fiber stack of `fiber_stack_size`
-/// bytes: half the fiber stack is reserved for Wasm frames and half for synchronous host calls
+/// How much of a thread's stack of `fiber_stack_size` bytes compiled code may use: half is
+/// for its frames and half for synchronous host calls (the engine's `Config::host_stack`)
 /// (including nested `dyncall` / `dylink` callouts, `docs/arch.md` §3.6).
 #[must_use]
 pub const fn max_wasm_stack_for_fiber(fiber_stack_size: usize) -> usize {

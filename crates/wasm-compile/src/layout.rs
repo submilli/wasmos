@@ -8,9 +8,12 @@
 //!
 //! Every field is 8 bytes and little-endian. A context is an array of such words.
 
+mod memory;
+
+pub use memory::MemoryPlan;
+
 use crate::error::CompileError;
 use crate::module::ModuleDesc;
-use crate::types::AddrType;
 
 /// The size of one word of a context, in bytes.
 pub const WORD: u32 = 8;
@@ -28,12 +31,14 @@ pub mod thread {
     pub const ENTRY_FP: i32 = 24;
     /// Where that entry continues when the code it called traps.
     pub const ENTRY_PC: i32 = 32;
-    /// The address of the engine's epoch: a 64-bit counter the embedder advances. The same
-    /// for as long as the thread lives.
+    /// The address of the engine's clock of safepoints: a 64-bit counter that advances at
+    /// every tick of the epoch and whenever something is asked of a thread. The same for
+    /// as long as the thread lives.
     pub const EPOCH: i32 = 40;
-    /// The epoch at which the thread leaves compiled code at its next safepoint, all ones
-    /// for never. A request from outside (a poll, a trap, a yield) writes zero here, so one
-    /// comparison finds both (`docs/wasm-engine.md` §3.7).
+    /// The value of that clock at which the thread leaves the fast path of a safepoint:
+    /// one more than the clock was when the thread last looked, so every advance is found,
+    /// or zero while something is asked of this thread. Compiled code may keep what it
+    /// read here for as long as it runs without looking (`docs/wasm-engine.md` §3.7).
     pub const DEADLINE: i32 = 48;
     /// The address of the thread's cells for thread-scoped globals. The same for as long
     /// as the thread lives (`docs/wasm-engine.md` §3.8).
@@ -42,8 +47,18 @@ pub mod thread {
     /// that can be read unless something is asked of the thread. A body given as machine
     /// code reads it to reach a safepoint by a fault (`docs/wasm-engine.md` §3.7).
     pub const SAFEPOINT_PAGE: i32 = 64;
+    /// The address of the slow half of a safepoint as compiled code calls it, or zero with
+    /// safepoints off: code of the engine's, `fn(instance context, thread context, can
+    /// poll, poll function)` in the convention whose callee preserves every register. It
+    /// leaves one of [`safepoint`](super::safepoint) in [`SAFEPOINT_ANSWER`], and when
+    /// that is a poll and the last argument is the address of a function's record, not
+    /// zero, it has called that function. The same for as long as the thread lives
+    /// (`docs/wasm-engine.md` §3.7).
+    pub const SAFEPOINT_CALL: i32 = 72;
+    /// What the slow half of a safepoint last answered, in 32 bits.
+    pub const SAFEPOINT_ANSWER: i32 = 80;
     /// How many words compiled code knows of. The runtime may keep more after them.
-    pub const WORDS: usize = 9;
+    pub const WORDS: usize = 11;
 }
 
 /// What the safepoint builtin answers ([`builtin::SAFEPOINT`]).
@@ -51,7 +66,7 @@ pub mod safepoint {
     /// Go on.
     pub const CONTINUE: i32 = 0;
     /// The embedder asked for a poll, and the caller said it can run one: run it, then go
-    /// on.
+    /// on. It has been run already if the caller said which function it is.
     pub const POLL: i32 = 1;
     /// Stop: the caller executes a trap of code `Host`, and what ends the call is in the
     /// thread.
@@ -151,8 +166,12 @@ pub mod builtin {
     /// one, or in its entry trampoline. If it does return, the caller executes a trap of
     /// code `Host`.
     pub const EXCEPTION_UNWIND: u32 = 13;
+    /// An indirect call found a null element in a table that is filled lazily:
+    /// `fn(instance, thread, table: u32, index: u64) -> u64`. The element after the module's
+    /// segments are applied to it, which the runtime has written; zero if it is null.
+    pub const TABLE_ELEMENT: u32 = 14;
     /// How many builtins there are.
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 15;
 }
 
 /// Offsets within one entry of the imported-functions array of an instance context.
@@ -204,8 +223,16 @@ pub struct InstanceLayout {
     size: u32,
     counts: Counts,
     escaping: Vec<u32>,
+    /// For each function up to the last one with a record, the offset of its record, or
+    /// zero, which is no record's: an element segment can name the same few functions
+    /// tens of thousands of times, and the runtime asks for each.
+    record_of: Vec<u32>,
     /// The thread-scoped globals, sorted.
     thread_globals: Vec<u32>,
+    /// The imported ones whose cells are one after the other ([`Extensions::thread_run`]).
+    thread_run: Option<(u32, u32)>,
+    /// The global whose cell is known, and the cell ([`Extensions::thread_cell`]).
+    thread_cell: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,6 +288,15 @@ impl InstanceLayout {
         let tags = array(func_refs, count(escaping.len())?, func_ref::SIZE)?;
         let size = array(tags, counts.tags, 8)?;
         let size = size.checked_next_multiple_of(16).ok_or(CompileError::TooLarge("instance context"))?;
+        let functions = escaping.last().and_then(|last| usize::try_from(*last).ok()?.checked_add(1));
+        let mut record_of = vec![0u32; functions.unwrap_or(0)];
+        for (slot, func) in escaping.iter().enumerate() {
+            let offset = Self::entry(func_refs, count(slot)?, count(escaping.len())?, func_ref::SIZE);
+            let place = usize::try_from(*func).ok().and_then(|func| record_of.get_mut(func));
+            if let (Some(offset), Some(place)) = (offset, place) {
+                *place = offset.cast_unsigned();
+            }
+        }
         Ok(Self {
             type_ids,
             imported_funcs,
@@ -273,7 +309,10 @@ impl InstanceLayout {
             size,
             counts,
             escaping,
+            record_of,
             thread_globals: desc.extensions.thread_globals.clone(),
+            thread_run: desc.extensions.thread_run,
+            thread_cell: desc.extensions.thread_cell,
         })
     }
 
@@ -282,6 +321,7 @@ impl InstanceLayout {
         self.size
     }
 
+    #[inline]
     fn entry(start: u32, index: u32, limit: u32, entry_size: u32) -> Option<i32> {
         if index >= limit {
             return None;
@@ -327,11 +367,91 @@ impl InstanceLayout {
         Some(if scoped { GlobalPlace::Thread(offset) } else { GlobalPlace::Inline(offset) })
     }
 
-    /// Where the record of function `func` is, if the module keeps one for it.
+    /// For a thread-scoped global whose cell is at a known distance from another's: where
+    /// the place of that other one is, and how many bytes after its cell this one's is.
+    /// Compiled code then reads one place for all of them.
+    ///
+    /// The thread-scoped globals a module defines have cells one after the other in the
+    /// order of their indices, which is how the runtime gives them out, and so have the
+    /// imported ones of [`Extensions::thread_run`], which the runtime checks.
+    pub fn thread_run(&self, global: u32) -> Option<(i32, i32)> {
+        let (first, ahead) = self.run_of(global)?;
+        let GlobalPlace::Thread(place) = self.global(first)? else { return None };
+        Some((place, i32::try_from(ahead.checked_mul(VALUE_SLOT)?).ok()?))
+    }
+
+    /// The first global of the run thread-scoped global `global` is in, and how many cells
+    /// after that one's its cell is.
+    fn run_of(&self, global: u32) -> Option<(u32, u32)> {
+        let imported = self.counts.imported_globals;
+        if global < imported {
+            let (first, end) = self.thread_run?;
+            return Some(((first..end).contains(&global).then_some(first)?, global.checked_sub(first)?));
+        }
+        // The defined ones are the end of the sorted list.
+        let defined = self.thread_globals.partition_point(|scoped| *scoped < imported);
+        let defined = self.thread_globals.get(defined..)?;
+        let rank = defined.binary_search(&global).ok()?;
+        Some((*defined.first()?, u32::try_from(rank).ok()?))
+    }
+
+    /// The cell of thread-scoped global `global`, if the module says which it is
+    /// ([`Extensions::thread_cell`]): that of the global it names, and of each one in the
+    /// same run, which is as many cells from it in a block as in the run.
+    fn thread_cell_of(&self, global: u32) -> Option<u32> {
+        let (known, cell) = self.thread_cell?;
+        let run = |global: u32| self.run_of(global).unwrap_or((global, 0));
+        let ((first, ahead), (known_first, known_ahead)) = (run(global), run(known));
+        if first != known_first || self.thread_globals.binary_search(&global).is_err() {
+            return None;
+        }
+        cell.checked_sub(known_ahead)?.checked_add(ahead)
+    }
+
+    /// How far the cell of thread-scoped global `global` is from the start of a thread's
+    /// block, if that is known when the module is compiled. The runtime makes it true or
+    /// refuses the instance ([`InstanceLayout::imported_thread_cell`],
+    /// [`InstanceLayout::defined_thread_cell`]).
+    pub fn thread_fixed(&self, global: u32) -> Option<i32> {
+        i32::try_from(self.thread_cell_of(global)?.checked_mul(VALUE_SLOT)?).ok()
+    }
+
+    /// The imported global whose cell the module states, and the cell, for the runtime to
+    /// check.
+    pub fn imported_thread_cell(&self) -> Option<(u32, u32)> {
+        self.thread_cell.filter(|(global, _)| *global < self.counts.imported_globals)
+    }
+
+    /// The cell the first thread-scoped global the module defines has to get, if the module
+    /// states the cell of one of them: `Some(None)` is a cell no block has.
+    pub fn defined_thread_cell(&self) -> Option<Option<u32>> {
+        let (known, cell) = self.thread_cell.filter(|(global, _)| *global >= self.counts.imported_globals)?;
+        Some(self.run_of(known).and_then(|(_, ahead)| cell.checked_sub(ahead)))
+    }
+
+    /// The imported thread-scoped globals whose cells have to be one after the other, for
+    /// the runtime to check.
+    pub fn imported_thread_run(&self) -> Option<(u32, u32)> {
+        self.thread_run
+    }
+
+    /// Where the record of function `func` is, if the module keeps one for it. Inlined
+    /// into the runtime's loop over an element segment, which asks it once an element.
+    #[inline]
     pub fn func_ref(&self, func: u32) -> Option<i32> {
-        let slot = self.escaping.binary_search(&func).ok()?;
-        let slot = u32::try_from(slot).ok()?;
-        Self::entry(self.func_refs, slot, u32::try_from(self.escaping.len()).ok()?, func_ref::SIZE)
+        let offset = *self.record_of.get(usize::try_from(func).ok()?)?;
+        // No record is at offset zero, where the context's header is.
+        i32::try_from(offset).ok().filter(|offset| *offset != 0)
+    }
+
+    /// The function whose record is at `offset`: the inverse of [`InstanceLayout::func_ref`].
+    pub fn func_of_record(&self, offset: i32) -> Option<u32> {
+        let within = u32::try_from(offset).ok()?.checked_sub(self.func_refs)?;
+        if !within.is_multiple_of(func_ref::SIZE) {
+            return None;
+        }
+        let slot = usize::try_from(within.checked_div(func_ref::SIZE)?).ok()?;
+        self.escaping.get(slot).copied()
     }
 
     /// Where the identity of tag `tag` is.
@@ -355,77 +475,4 @@ pub enum GlobalPlace {
     /// The global is thread-scoped: the instance context has, at this offset, how far the
     /// cell is from the start of a thread's block of cells ([`thread::GLOBALS`]).
     Thread(i32),
-}
-
-/// What the compiler assumes of every memory (`docs/wasm-engine.md` §3.4).
-///
-/// A memory is a reservation of address space that never moves. Its **reservation** is the
-/// bytes from byte 0 that the memory can ever have: 4 GiB for a memory indexed by `i32`,
-/// which is everything such an index can name, and `reservation64` bytes for one indexed by
-/// `i64`. After it come `guard` bytes. Nothing past the memory's current length is
-/// accessible, in the reservation or in the guard, so an access there faults.
-///
-/// Compiled code relies on exactly that, and on nothing of a memory's type but the type of
-/// its index, so that any memory of an engine can stand in for any other of the same index
-/// type. A runtime that gives compiled code a memory has to check it against the plan
-/// first ([`MemoryPlan::admits`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MemoryPlan {
-    /// The bytes after a memory's reservation that no access can succeed in.
-    pub guard: u64,
-    /// The reservation of a memory indexed by `i64`, in bytes: a power of two, and at
-    /// least one page of memory.
-    pub reservation64: u64,
-}
-
-impl MemoryPlan {
-    /// The bytes an `i32` index can name, which is the reservation of such a memory.
-    pub const ADDRESSABLE: u64 = 1 << 32;
-
-    /// A guard past which no access of an `i32` memory can land, whatever its offset: the
-    /// largest offset, the largest access, rounded up to a page of memory.
-    pub const FULL_GUARD: u64 = (1 << 32) + 65536;
-
-    /// The reservation of an `i64` memory unless the embedder says another: 16 GiB.
-    pub const RESERVATION64: u64 = 1 << 34;
-
-    /// The bytes from byte 0 that a memory with indices of this type can ever have.
-    pub fn reservation(&self, addr: AddrType) -> u64 {
-        match addr {
-            AddrType::I32 => Self::ADDRESSABLE,
-            AddrType::I64 => self.reservation64,
-        }
-    }
-
-    /// Whether an index of this type can name a byte at or past the end of the reservation.
-    /// An `i32` index cannot: the reservation is all it can name.
-    pub fn index_can_pass(&self, addr: AddrType) -> bool {
-        addr == AddrType::I64
-    }
-
-    /// The address space one memory takes: its reservation and the guard.
-    pub fn mapping(&self, addr: AddrType) -> Option<u64> {
-        self.reservation(addr).checked_add(self.guard)
-    }
-
-    /// Whether a memory laid out as `reservation` bytes followed by `guard` inaccessible
-    /// bytes is one that code compiled with this plan may be given.
-    ///
-    /// The reservation has to be the plan's exactly, because compiled code clamps a 64-bit
-    /// index to it. It is a power of two of at least a page of memory, so that it ends on a
-    /// page of any host and everything after it can be kept inaccessible. The guard may be
-    /// longer than the plan's, never shorter.
-    pub fn admits(&self, addr: AddrType, reservation: u64, guard: u64) -> bool {
-        reservation == self.reservation(addr)
-            && reservation.is_power_of_two()
-            && reservation >= crate::types::PAGE_SIZE
-            && guard >= self.guard
-            && reservation.checked_add(guard).is_some()
-    }
-}
-
-impl Default for MemoryPlan {
-    fn default() -> Self {
-        Self { guard: Self::FULL_GUARD, reservation64: Self::RESERVATION64 }
-    }
 }

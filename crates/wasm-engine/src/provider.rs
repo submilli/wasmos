@@ -1,6 +1,7 @@
 //! What an embedder can take over from a store: who provides its memories, and who is
 //! asked before the engine allocates for it (`docs/wasm-engine.md` §4.6).
 
+use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -108,6 +109,9 @@ pub struct StoreOptions {
     pub memory: Option<Arc<dyn MemoryProvider>>,
     /// Who is asked before the engine allocates for the store. `None`: nobody.
     pub limiter: Option<Arc<dyn Limiter>>,
+    /// Something of the embedder's that the store keeps and gives back ([`Store::data`](crate::Store::data)):
+    /// what its host functions know the store by.
+    pub data: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 /// What a store's limiter allowed and has not been given back. Shared by the store and by

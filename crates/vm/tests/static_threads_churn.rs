@@ -1,5 +1,8 @@
-//! M1-11 static thread instance pooling tests (`docs/arch.md` §3.7, §9.2;
-//! `docs/arch-plan.md` M1-11).
+//! Threads of a statically linked process, made and ended many times (`docs/arch.md` §3.7,
+//! §9.2). A thread is a thread of the engine in the process's one instance: its stack pointer,
+//! `__tls_base` and kernel block are thread-scoped globals, so each thread has its own and a
+//! new thread adds no instance to the store, however many came before it. What a thread held
+//! goes back with it: pages to the host, its stack's charge to the budget.
 
 #![allow(clippy::panic)]
 
@@ -103,16 +106,17 @@ fn make_tty_cfg(
 }
 
 #[test]
-fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_and_waves() {
+fn threads_have_their_own_stack_pointer_and_tls_across_1200_sequential_threads_and_waves() {
     const {
         assert!(
-            DEFAULT_PROCESS_STORE_LIMITS.instances < 10_000
+            DEFAULT_PROCESS_STORE_LIMITS.instances < 1_200
                 && DEFAULT_PROCESS_STORE_LIMITS.tables < 10_000
                 && DEFAULT_PROCESS_STORE_LIMITS.memories == 1
         );
     }
 
-    const SEQ_ITERS: i64 = 1_200; // exceeds DEFAULT_PROCESS_STORE_LIMITS.instances (1,024)
+    // More threads than the store may hold instances: a thread is none.
+    const SEQ_ITERS: i64 = 1_200;
     let mut p = WasmProg::new().with_mem_pages(10).with_kernel_block();
     let tty_buf = p.scratch(8);
     let boot = p.scratch(32 * 4);
@@ -280,9 +284,9 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
     let wasm = p.finish();
 
     let mut base = BaseImage::new();
-    base.insert_file("/bin/pool_test", 0o755, wasm);
+    base.insert_file("/bin/thread_churn", 0o755, wasm);
     let (in_tx, in_rx) = wasmos_vm::console_input();
-    let cfg = make_tty_cfg(base, "/bin/pool_test", 64 << 20, in_rx);
+    let cfg = make_tty_cfg(base, "/bin/thread_churn", 64 << 20, in_rx);
     let (out, budget) = test_runtime().block_on(async {
         let handle = start_os(&new_host(), cfg).await;
         let budget = Arc::clone(handle.budget());
@@ -292,8 +296,8 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
             assert_exited_threads_left_no_pages(&os);
             assert_eq!(
                 os.process_instance_count(1),
-                Some(2),
-                "1,200 sequential static threads must reuse 1 pooled worker instance (total 2)"
+                Some(1),
+                "1,200 sequential threads must leave the process with its one instance"
             );
             let _ = in_tx.try_write(b"1\n");
 
@@ -301,8 +305,8 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
             assert_exited_threads_left_no_pages(&os);
             assert_eq!(
                 os.process_instance_count(1),
-                Some(5),
-                "wave 1 (4 concurrent workers) must hold 1 main + 4 worker instances"
+                Some(1),
+                "4 concurrent threads run in the process's one instance"
             );
             let _ = in_tx.try_write(b"2\n");
 
@@ -310,8 +314,8 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
             assert_exited_threads_left_no_pages(&os);
             assert_eq!(
                 os.process_instance_count(1),
-                Some(5),
-                "wave 2 (4 concurrent workers) must reuse all 4 pooled instances"
+                Some(1),
+                "a second wave of 4 threads adds no instance either"
             );
             let _ = in_tx.try_write(b"3\n");
         });
@@ -327,8 +331,10 @@ fn static_thread_instance_pool_reuses_instances_across_1200_sequential_threads_a
     assert_eq!(budget.used(), 0);
 }
 
+/// The main thread exits while a thread it made goes on, and that thread makes another: the
+/// process keeps its one instance and runs to `exit_group`.
 #[test]
-fn exited_main_thread_instance_is_recycled_into_pool() {
+fn a_process_outlives_its_main_thread_and_its_threads_still_make_threads() {
     let mut p = WasmProg::new().with_mem_pages(8).with_kernel_block();
     let tty_buf = p.scratch(8);
     let main_ctid = p.scratch(8);
@@ -412,9 +418,9 @@ fn exited_main_thread_instance_is_recycled_into_pool() {
     let wasm = p.finish_raw();
 
     let mut base = BaseImage::new();
-    base.insert_file("/bin/main_recycle", 0o755, wasm);
+    base.insert_file("/bin/main_exits", 0o755, wasm);
     let (in_tx, in_rx) = wasmos_vm::console_input();
-    let cfg = make_tty_cfg(base, "/bin/main_recycle", 32 << 20, in_rx);
+    let cfg = make_tty_cfg(base, "/bin/main_exits", 32 << 20, in_rx);
     let (out, budget) = test_runtime().block_on(async {
         let handle = start_os(&new_host(), cfg).await;
         let budget = Arc::clone(handle.budget());
@@ -423,8 +429,8 @@ fn exited_main_thread_instance_is_recycled_into_pool() {
             wait_for_checkpoint(&os, 2, 4).await;
             assert_eq!(
                 os.process_instance_count(1),
-                Some(2),
-                "worker B must reuse the exited main thread's pooled instance (total 2, not 3)"
+                Some(1),
+                "a thread made after the main thread exited runs in the process's one instance"
             );
             let _ = in_tx.try_write(b"x\n");
         });

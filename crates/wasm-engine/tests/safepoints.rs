@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use wasmos_wasm_engine::{
     Config, Engine, Error, Extern, Func, FuncType, Instance, Module, ModuleOptions, Progress,
-    Store, Thread, TrapCode, Val,
+    Store, Thread, TrapCode, Val, ValType,
 };
 
 const GUEST: &str = r#"(module
@@ -24,6 +24,23 @@ const GUEST: &str = r#"(module
       (local.set 1 (i64.add (local.get 1) (i64.const 1)))
       (br_if $next (i64.lt_u (local.get 1) (local.get 0))))
     (local.get 1))
+  ;; A loop with a value of every kind alive in it, and no call.
+  (func (export "mix") (param i64) (result i64)
+    (local $i i64) (local $a i64) (local $b i64) (local $c i64) (local $x f64) (local $y f32) (local $v v128)
+    (local.set $a (i64.const 1))
+    (local.set $x (f64.const 1.5))
+    (loop $next
+      (local.set $a (i64.add (i64.mul (local.get $a) (i64.const 6364136223846793005)) (local.get $i)))
+      (local.set $b (i64.xor (local.get $b) (i64.rotl (local.get $a) (i64.const 13))))
+      (local.set $c (i64.add (local.get $c) (local.get $b)))
+      (local.set $x (f64.add (local.get $x) (f64.const 0.5)))
+      (local.set $y (f32.add (local.get $y) (f32.const 0.125)))
+      (local.set $v (i64x2.add (local.get $v) (i64x2.replace_lane 1 (i64x2.splat (local.get $a)) (local.get $b))))
+      (local.set $i (i64.add (local.get $i) (i64.const 1)))
+      (br_if $next (i64.lt_u (local.get $i) (local.get 0))))
+    (i64.xor
+      (i64.xor (local.get $c) (i64.xor (i64x2.extract_lane 0 (local.get $v)) (i64x2.extract_lane 1 (local.get $v))))
+      (i64.add (i64.trunc_sat_f64_s (local.get $x)) (i64.trunc_sat_f32_s (local.get $y)))))
   (func (export "ticking") (param i32) (result i32) (local i32)
     (loop $next
       (call $tick)
@@ -138,6 +155,76 @@ fn a_loop_that_never_ends_is_stopped_from_another_host_thread() {
     handle.request_trap();
 }
 
+/// A loop keeps what it compares the clock with in a register, and still finds what is
+/// asked of its thread while it runs, without a tick and without a call.
+#[test]
+fn a_loop_that_makes_no_call_runs_a_poll_asked_for_meanwhile() {
+    let f = Fixture::new(true, &poll());
+    let mut thread = Thread::new(&f.store).unwrap();
+    let handle = thread.handle();
+    let count = f.func("count");
+    let running = std::thread::spawn(move || thread.call(count, &[Val::I64(-1)]).unwrap_err());
+    for asked in 1..=3 {
+        std::thread::sleep(Duration::from_millis(5));
+        handle.request_poll();
+        let seen = (0..2000).any(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            f.polls() == Val::I32(asked)
+        });
+        assert!(seen, "poll {asked}");
+    }
+    handle.request_trap();
+    assert_eq!(running.join().unwrap().as_trap().unwrap().code(), TrapCode::Interrupted);
+}
+
+/// The slow half of a safepoint is reached by a call that preserves every register, and
+/// runs the poll function from there: whatever the loop had in registers, of every kind,
+/// is what it goes on with, also when the thread comes back on another stack of the host.
+#[test]
+fn what_a_loop_has_in_registers_is_there_after_a_poll_and_a_yield() {
+    let f = Fixture::new(true, &poll());
+    let rounds = Val::I64(20_000_000);
+    let mut quiet = Thread::new(&f.store).unwrap();
+    let expected = quiet.call(f.func("mix"), std::slice::from_ref(&rounds)).unwrap();
+    // Until a run was interrupted both ways: the host decides when the other thread runs.
+    for _ in 0..50 {
+        let mut thread = Thread::new(&f.store).unwrap();
+        let (handle, before) = (thread.handle(), f.polls());
+        let done = Arc::new(AtomicU32::new(0));
+        let asking = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                while done.load(Ordering::Relaxed) == 0 {
+                    handle.request_poll();
+                    handle.request_yield();
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            })
+        };
+        let mut progress = thread.start(f.func("mix"), std::slice::from_ref(&rounds)).unwrap();
+        let mut yields = 0;
+        while progress == Progress::Yielded {
+            yields += 1;
+            let (moved, func) = (thread, f.func("count"));
+            // The thread goes on from another host thread, which ran compiled code before.
+            let resumed = std::thread::spawn(move || {
+                let mut other = Thread::new(moved.store()).unwrap();
+                other.call(func, &[Val::I64(1000)]).unwrap();
+                let mut moved = moved;
+                (moved.resume().unwrap(), moved)
+            });
+            (progress, thread) = resumed.join().unwrap();
+        }
+        done.store(1, Ordering::Relaxed);
+        asking.join().unwrap();
+        assert_eq!(progress, Progress::Returned(expected.clone()));
+        if yields > 1 && f.polls() != before {
+            return;
+        }
+    }
+    panic!("no run was interrupted");
+}
+
 #[test]
 fn a_thread_that_yielded_in_a_loop_can_be_dropped() {
     let f = Fixture::new(true, &ModuleOptions::default());
@@ -209,6 +296,51 @@ fn a_trap_that_was_asked_for_ends_the_call_and_not_the_thread() {
     let error = thread.call(f.func("count"), &[Val::I64(1)]).unwrap_err();
     assert!(matches!(&error, Error::Trap(trap) if trap.code() == TrapCode::Interrupted));
     assert_eq!(thread.call(f.func("count"), &[Val::I64(7)]).unwrap(), vec![Val::I64(7)]);
+}
+
+#[test]
+fn a_host_function_takes_a_safepoint_of_its_own() {
+    // `look` asks something of its own thread, then takes two safepoints and says what
+    // each found of a poll.
+    const LOOKING: &str = r#"(module
+      (import "host" "look" (func $look (param i32) (result i32)))
+      (func (export "run") (param i32) (result i32) (call $look (local.get 0))))"#;
+    let engine = Engine::new(&Config { safepoints: true, ..Config::default() }).unwrap();
+    let store = Store::new(&engine);
+    let ty = FuncType::new([ValType::I32], [ValType::I32]);
+    let look = Func::new(&store, ty, move |caller, args, results| {
+        match args[0] {
+            Val::I32(1) => caller.handle().request_poll(),
+            Val::I32(2) => caller.handle().request_yield(),
+            Val::I32(3) => caller.handle().request_trap(),
+            Val::I32(4) => caller.yield_after(Some(0)),
+            _ => {}
+        }
+        let first = caller.safepoint()?;
+        let second = caller.safepoint()?;
+        results[0] = Val::I32(i32::from(first) | i32::from(second) << 1);
+        Ok(())
+    })
+    .unwrap();
+    let module = Module::new(&engine, &wat::parse_str(LOOKING).unwrap()).unwrap();
+    let mut thread = Thread::new(&store).unwrap();
+    let instance = Instance::new(&store, &module, &[Extern::Func(look)], &mut thread).unwrap();
+    let run = instance.func(&store, "run").unwrap().unwrap();
+
+    // Nothing asked: nothing found. A poll is found once, and is then the host function's.
+    assert_eq!(thread.call(run, &[Val::I32(0)]).unwrap(), vec![Val::I32(0)]);
+    assert_eq!(thread.call(run, &[Val::I32(1)]).unwrap(), vec![Val::I32(1)]);
+    assert_eq!(thread.call(run, &[Val::I32(0)]).unwrap(), vec![Val::I32(0)]);
+    // A yield that was asked for, and a deadline that has passed, are taken inside the host
+    // function, which goes on when the thread is resumed.
+    for how in [2, 4] {
+        assert_eq!(thread.start(run, &[Val::I32(how)]).unwrap(), Progress::Yielded);
+        assert_eq!(thread.resume().unwrap(), Progress::Returned(vec![Val::I32(0)]));
+    }
+    // A trap that was asked for is the error the host function returns.
+    let error = thread.call(run, &[Val::I32(3)]).unwrap_err();
+    assert!(matches!(&error, Error::Trap(trap) if trap.code() == TrapCode::Interrupted));
+    assert_eq!(thread.call(run, &[Val::I32(0)]).unwrap(), vec![Val::I32(0)]);
 }
 
 #[test]

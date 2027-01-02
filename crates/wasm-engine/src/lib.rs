@@ -45,7 +45,9 @@ mod func;
 mod global;
 mod instance;
 mod instantiate;
+mod lazy;
 mod libcalls;
+mod locations;
 mod memory;
 mod module;
 mod provider;
@@ -54,6 +56,7 @@ mod safepoint;
 #[allow(unsafe_code)]
 mod stack;
 mod store;
+mod stored;
 #[allow(unsafe_code)]
 mod sys;
 mod table;
@@ -66,13 +69,13 @@ mod unwind;
 mod val;
 
 pub use caller::Caller;
-pub use capture::{Frame, Registers, GPRS, VECTORS};
+pub use capture::{code_at, CodePlace, Frame, Registers, GPRS, VECTORS};
 pub use config::{Capture, Config, MIN_HOST_STACK};
 pub use engine::Engine;
 pub use error::Error;
 pub use exception::Exception;
-pub use func::{Func, HostFn};
-pub use global::Global;
+pub use func::{Func, HostFn, RawHostFn, SharedFunc};
+pub use global::{Global, ThreadCell};
 pub use instance::{Extern, Instance};
 pub use memory::Memory;
 pub use module::{ExportType, ImportType, Module};
@@ -85,7 +88,7 @@ pub use table::Table;
 pub use tag::Tag;
 pub use thread::{Progress, Thread};
 pub use trap::Trap;
-pub use val::{ExternRef, Val};
+pub use val::{ExternRef, RawVal, Val};
 pub use wasmos_wasm_compile::{
     AddrType, CompileError, ExternType, FuncType, GlobalType, Limits, MemoryType, RefType,
     TableType, TrapCode, ValType, MAX_PAGES, MAX_PAGES64, PAGE_SIZE,

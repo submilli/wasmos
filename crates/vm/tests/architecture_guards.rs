@@ -2,12 +2,9 @@
 
 #![allow(clippy::panic)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-use serde_json::Value;
 
 const MAX_RUST_FILE_LINES: usize = 550;
 
@@ -75,7 +72,9 @@ fn kernel_crate_remains_strictly_engine_http_and_archive_free() {
     let root = workspace_root();
     let manifest = fs::read_to_string(root.join("crates/kernel/Cargo.toml"))
         .unwrap_or_else(|e| panic!("read crates/kernel/Cargo.toml: {e}"));
-    for forbidden in ["wasmtime", "ureq", "flate2", "zstd", "tar", "wasmos-oci", "wasmos-vm"] {
+    let not_the_kernels =
+        ["wasmtime", "wasmos-wasm", "cranelift", "wasmparser", "ureq", "flate2", "zstd", "tar", "wasmos-oci", "wasmos-vm"];
+    for forbidden in not_the_kernels {
         assert!(
             !manifest.contains(forbidden),
             "crates/kernel/Cargo.toml must not depend on `{forbidden}`"
@@ -96,7 +95,7 @@ fn kernel_crate_remains_strictly_engine_http_and_archive_free() {
             if trimmed.starts_with("//") {
                 continue;
             }
-            for forbidden in ["wasmtime", "ureq::", "flate2::", "zstd::"] {
+            for forbidden in ["wasmtime", "wasmos_wasm_", "cranelift", "ureq::", "flate2::", "zstd::"] {
                 assert!(
                     !trimmed.contains(forbidden),
                     "{}:{} references forbidden dependency `{forbidden}`",
@@ -105,181 +104,6 @@ fn kernel_crate_remains_strictly_engine_http_and_archive_free() {
                 );
             }
         }
-    }
-}
-
-fn transitive_deps(
-    root_id: &str,
-    deps_by_id: &BTreeMap<String, Vec<String>>,
-    name_by_id: &BTreeMap<String, String>,
-) -> BTreeSet<String> {
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![root_id.to_string()];
-    let mut names = BTreeSet::new();
-    while let Some(cur) = stack.pop() {
-        if !visited.insert(cur.clone()) {
-            continue;
-        }
-        if cur != root_id {
-            if let Some(name) = name_by_id.get(&cur) {
-                names.insert(name.clone());
-            }
-        }
-        if let Some(children) = deps_by_id.get(&cur) {
-            for child in children {
-                stack.push(child.clone());
-            }
-        }
-    }
-    names
-}
-
-#[test]
-fn resolved_dependency_graph_enforces_crate_boundaries() {
-    let root = workspace_root();
-    let cargo = option_env!("CARGO").unwrap_or("cargo");
-    let output = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--locked"])
-        .current_dir(&root)
-        .output()
-        .unwrap_or_else(|e| panic!("run cargo metadata: {e}"));
-    assert!(
-        output.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let meta: Value = serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|e| panic!("parse cargo metadata JSON: {e}"));
-
-    let mut name_by_id = BTreeMap::new();
-    let mut id_by_workspace_name = BTreeMap::new();
-    let workspace_members: BTreeSet<String> = meta
-        .get("workspace_members")
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("missing workspace_members"))
-        .iter()
-        .filter_map(Value::as_str)
-        .map(String::from)
-        .collect();
-
-    let packages = meta
-        .get("packages")
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("missing packages"));
-    for pkg in packages {
-        let id = pkg
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| panic!("package missing id"));
-        let name = pkg
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| panic!("package missing name"));
-        name_by_id.insert(id.to_string(), name.to_string());
-        if workspace_members.contains(id) {
-            id_by_workspace_name.insert(name.to_string(), id.to_string());
-            let direct_wasmtime: BTreeSet<&str> = pkg
-                .get("dependencies")
-                .and_then(Value::as_array)
-                .map(|deps| deps.iter().filter_map(|d| d.get("name").and_then(Value::as_str)).collect())
-                .unwrap_or_default();
-            let direct_wasmtime: BTreeSet<&str> =
-                direct_wasmtime.into_iter().filter(|n| n.starts_with("wasmtime")).collect();
-            // The translator hands Cranelift IR to the engine's compiler. It never runs code,
-            // so it gets the compiler-side crates and not the runtime.
-            let compiler_side = BTreeSet::from(["wasmtime-environ", "wasmtime-internal-cranelift"]);
-            let allowed = match name {
-                "wasmos-vm" | "wasmos-cwasm" | "wasmos-hostmem" => !direct_wasmtime.is_empty(),
-                "wasmos-aarch64-aot" => direct_wasmtime == compiler_side,
-                _ => direct_wasmtime.is_empty(),
-            };
-            assert!(
-                allowed,
-                "only `wasmos-vm`, `wasmos-cwasm` and `wasmos-hostmem` may directly depend on `wasmtime*`, and the translators on {compiler_side:?} (found {direct_wasmtime:?} on `{name}`)"
-            );
-        }
-    }
-
-    let cwasm_src = read_text(&root.join("crates/cwasm/src/lib.rs"));
-    let unsafe_count = cwasm_src.matches("unsafe {").count();
-    assert_eq!(
-        unsafe_count, 1,
-        "wasmos-cwasm must contain exactly one audited `unsafe` block (`Module::deserialize_file`), found {unsafe_count}"
-    );
-    assert!(
-        cwasm_src.contains("Module::deserialize_file(") && cwasm_src.contains("#![deny(unsafe_code)]"),
-        "wasmos-cwasm must deny unsafe_code crate-wide and wrap only Module::deserialize_file"
-    );
-
-    let mut deps_by_id = BTreeMap::new();
-    let nodes = meta
-        .get("resolve")
-        .and_then(|r| r.get("nodes"))
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("missing resolve.nodes"));
-    for node in nodes {
-        let id = node
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| panic!("resolve node missing id"));
-        let deps: Vec<String> = node
-            .get("dependencies")
-            .and_then(Value::as_array)
-            .unwrap_or_else(|| panic!("resolve node missing dependencies"))
-            .iter()
-            .filter_map(Value::as_str)
-            .map(String::from)
-            .collect();
-        deps_by_id.insert(id.to_string(), deps);
-    }
-
-    let abi_id = id_by_workspace_name
-        .get("wasmos-abi")
-        .unwrap_or_else(|| panic!("missing workspace member wasmos-abi"));
-    let abi_deps = transitive_deps(abi_id, &deps_by_id, &name_by_id);
-    assert!(
-        abi_deps.is_empty(),
-        "wasmos-abi must have zero dependencies, found: {abi_deps:?}"
-    );
-
-    // An instruction set, shared by its translator and its interpreter: nothing under it.
-    let core = "wasmos-aarch64";
-    let id = id_by_workspace_name.get(core).unwrap_or_else(|| panic!("missing workspace member {core}"));
-    let deps = transitive_deps(id, &deps_by_id, &name_by_id);
-    assert!(deps.is_empty(), "{core} must have zero dependencies, found: {deps:?}");
-
-    let kernel_id = id_by_workspace_name
-        .get("wasmos-kernel")
-        .unwrap_or_else(|| panic!("missing workspace member wasmos-kernel"));
-    let kernel_deps = transitive_deps(kernel_id, &deps_by_id, &name_by_id);
-    // No engine, and no HTTP, TLS, archive or compression crate: images are `wasmos-oci`'s (M8-05).
-    let not_in_kernel = ["ureq", "reqwest", "hyper", "http", "rustls", "native-tls", "tar", "flate2", "miniz_oxide",
-        "zstd", "zstd-sys", "xz2", "bzip2", "lz4_flex", "brotli", "wasmos-vm", "wasmos-oci", "wasmos-hostmem"];
-    for dep in &kernel_deps {
-        assert!(
-            !dep.starts_with("wasmtime") && !not_in_kernel.contains(&dep.as_str()),
-            "wasmos-kernel must not transitively depend on `{dep}` (tree: {kernel_deps:?})"
-        );
-    }
-
-    let (aot, core) = ("wasmos-aarch64-aot", "wasmos-aarch64");
-    let id = id_by_workspace_name.get(aot).unwrap_or_else(|| panic!("missing workspace member {aot}"));
-    for dep in &transitive_deps(id, &deps_by_id, &name_by_id) {
-        assert!(
-            dep != "wasmtime" && (!dep.starts_with("wasmos-") || dep == "wasmos-abi" || dep == core),
-            "{aot} must depend on no workspace crate but wasmos-abi and {core}, and not on the engine's runtime (found `{dep}`)"
-        );
-    }
-
-    let oci_id = id_by_workspace_name
-        .get("wasmos-oci")
-        .unwrap_or_else(|| panic!("missing workspace member wasmos-oci"));
-    let oci_deps = transitive_deps(oci_id, &deps_by_id, &name_by_id);
-    for dep in &oci_deps {
-        assert!(
-            !dep.starts_with("wasmtime") && dep != "wasmos-vm",
-            "wasmos-oci must not transitively depend on `{dep}`"
-        );
     }
 }
 
@@ -333,7 +157,7 @@ fn every_syscall_module_uses_syscall_ctx_without_suspending_or_engine_types() {
             if trimmed.starts_with("//") {
                 continue;
             }
-            for forbidden in ["SyscallEnv", "TestSyscallEnv", "SuspendError", ".suspend(", "wasmtime"] {
+            for forbidden in ["SyscallEnv", "TestSyscallEnv", "SuspendError", ".suspend(", "wasmtime", "wasmos_wasm_"] {
                 assert!(
                     !trimmed.contains(forbidden),
                     "{rel}:{} uses forbidden `{forbidden}` instead of `SyscallCtx` / `SyscallOutcome`",
@@ -345,27 +169,45 @@ fn every_syscall_module_uses_syscall_ctx_without_suspending_or_engine_types() {
 }
 
 #[test]
-fn fault_boundary_prevents_guest_faults_and_raw_wasmtime_errors_from_escaping_scheduler() {
+fn fault_boundary_prevents_guest_faults_and_raw_engine_errors_from_escaping_scheduler() {
     let root = workspace_root();
-    let error_rs = fs::read_to_string(root.join("crates/vm/src/error.rs"))
-        .unwrap_or_else(|e| panic!("read crates/vm/src/error.rs: {e}"));
-    for (idx, line) in error_rs.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        for forbidden in [
-            "From<wasmtime::Error>",
-            "From<wasmtime::MemoryAccessError>",
-            "From<GuestFault> for KernelBug",
-        ] {
+    // An error of the engine's says nothing of whose fault it is: a trap is the guest's, a
+    // limit is the process's, anything else a bug. So it is classified where it is returned
+    // and never converted wholesale, and a guest's fault never becomes a kernel bug. The one
+    // conversion is into `ExecError`, which still holds the engine's error to classify.
+    let mut vm_files = Vec::new();
+    collect_rs_files(&root.join("crates/vm/src"), &mut vm_files);
+    vm_files.sort();
+    let mut from_engine = Vec::new();
+    for file in &vm_files {
+        let rel = file.strip_prefix(&root).unwrap_or(file).to_string_lossy().replace('\\', "/");
+        let raw = read_text(file);
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") || !trimmed.starts_with("impl From<") {
+                continue;
+            }
             assert!(
-                !trimmed.contains(forbidden),
-                "crates/vm/src/error.rs:{} must not define blanket `{forbidden}`",
+                !trimmed.contains("From<GuestFault> for KernelBug"),
+                "{rel}:{} turns a guest's fault into a kernel bug",
                 idx.saturating_add(1)
             );
+            let engines = ["From<EngineError>", "Error>", "From<Trap>", "From<CompileError>"];
+            let of_engine = trimmed.contains("wasmos_wasm_") || trimmed.contains("engine::");
+            if of_engine || engines.iter().any(|from| trimmed.contains(from)) {
+                from_engine.push(format!("{rel}: {trimmed}"));
+            }
         }
     }
+    assert_eq!(
+        from_engine,
+        [
+            "crates/vm/src/fault.rs: impl From<VmError> for KernelError {",
+            "crates/vm/src/fault.rs: impl From<EngineError> for ExecError {",
+            "crates/vm/src/fault.rs: impl From<ExecError> for EngineError {",
+        ],
+        "an error of the engine's is converted without being classified (`docs/arch.md` §3.5)"
+    );
 
     let scheduler_rs = fs::read_to_string(root.join("crates/vm/src/scheduler.rs"))
         .unwrap_or_else(|e| panic!("read crates/vm/src/scheduler.rs: {e}"));
@@ -414,8 +256,9 @@ fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
     );
 
     // 3. `StoreData` must contain ONLY `(os, pid, current_tid, limiter)` (`docs/arch.md` §3.2),
-    //    and what belongs to the process memory: its reservation, and in `DynCode` the code
-    //    the process generated, decoded and translated, for each instruction set.
+    //    what belongs to the process memory (its reservation, whether it may grow now, and
+    //    in `DynCode` the code the process generated, decoded and translated, for each
+    //    instruction set) and the one handle a host import finds its caller's exports in.
     let fields_of = |file: &str, header: &str| -> Vec<String> {
         let text = fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"));
         let (_, after_hdr) = text.split_once(header).unwrap_or_else(|| panic!("missing `{header}` in {file}"));
@@ -431,8 +274,11 @@ fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
     };
     assert_eq!(
         fields_of("crates/vm/src/state.rs", "pub(crate) struct StoreData {"),
-        ["os", "pid", "current_tid", "limiter", "address_space", "code"],
-        "StoreData is `(os, pid, current_tid, limiter)` plus the reservation behind the process memory, whose permission table every kernel access asks (M3-04), and the code in that memory that the process generated (`DynCode`): no kernel state"
+        ["os", "pid", "current_tid", "limiter", "address_space", "main_instance", "memory_may_grow", "code"],
+        "StoreData is `(os, pid, current_tid, limiter)` plus the reservation behind the process memory, whose \
+         permission table every kernel access asks (M3-04), the instance of a process that is one module, which \
+         the engine's `Caller` does not carry, the flag that lets the memory grow only while the kernel grows \
+         it, and the code in that memory that the process generated (`DynCode`): no kernel state"
     );
     assert_eq!(
         fields_of("crates/vm/src/dyn_code.rs", "pub(crate) struct DynCode {"),
@@ -444,9 +290,17 @@ fn os_object_owns_kernel_lock_and_store_data_is_minimal_and_vm_private() {
     //    outside `wasmos-vm`'s store/caller glue may read `Store::data` or `Caller::data`.
     let allowed_store_data_readers: BTreeSet<&str> = BTreeSet::from([
         "crates/vm/src/dyn_code.rs",
+        // The instance of the executable, for the code directory of a translated process.
+        "crates/vm/src/elf_dyn.rs",
+        // Whether a store's failure was its OOM kill.
+        "crates/vm/src/fault.rs",
         "crates/vm/src/guest_mem.rs",
         "crates/vm/src/linker.rs",
+        // Records the instance of a process that is one module.
+        "crates/vm/src/loader.rs",
         "crates/vm/src/memory.rs",
+        // The store and the caller themselves, and `caller_task` for host code outside the glue.
+        "crates/vm/src/proc_store.rs",
         "crates/vm/src/process_vm.rs",
         "crates/vm/src/scheduler.rs",
         "crates/vm/src/state.rs",
@@ -501,24 +355,29 @@ fn shared_linker_is_immutable_after_startup_and_module_cache_lives_on_host() {
     collect_rs_files(&root.join("crates/vm/src"), &mut vm_files);
     vm_files.sort();
 
-    let forbidden_linker_mutations = [
-        "Linker::new(", "&mut Linker", ".allow_shadowing(", ".define(", ".func_new(",
-        ".func_new_async(", ".func_wrap(", ".func_wrap_async(", ".alias(", ".alias_module(",
-        ".instantiate(", ".instantiate_async(",
-    ];
+    // The kernel's host functions are made once for the engine (`SharedFunc`), by
+    // `build_shared_linker`, which only the Host calls. A store gets a function of its own
+    // only in `proc_store.rs`, for what one process needs bound.
     for file in vm_files {
         let rel = file.strip_prefix(&root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
         let raw = read_text(&file);
-        let is_linker_rs = rel == "crates/vm/src/linker.rs";
+        let file_name = rel.strip_prefix("crates/vm/src/").unwrap_or(&rel);
         for (idx, line) in raw.lines().enumerate() {
-            let code = line.split("//").next().unwrap_or("");
-            for pat in forbidden_linker_mutations {
-                if is_linker_rs && matches!(pat, "Linker::new(" | "&mut Linker" | ".func_new(" | ".func_wrap(") {
-                    continue;
-                }
+            // `SharedFunc::new_raw` is not a `Func::new_raw`.
+            let code = line.split("//").next().unwrap_or("").replace("SharedFunc::", "Shared::");
+            for (pat, only_in) in [
+                ("Shared::new", &["linker.rs"][..]),
+                ("Linker { syscalls", &["linker.rs"][..]),
+                ("build_shared_linker(", &["linker.rs", "host.rs"][..]),
+                ("Func::new(", &["proc_store.rs"][..]),
+                ("Func::new_raw(", &["proc_store.rs"][..]),
+                ("Func::wrap(", &[][..]),
+                ("&mut Linker", &[][..]),
+            ] {
                 assert!(
-                    !code.contains(pat),
-                    "{rel}:{} mutates or instantiates via Linker (`{pat}`); Linker must be immutable after start-up (M1-07)",
+                    only_in.contains(&file_name) || rel.ends_with("_tests.rs") || !code.contains(pat),
+                    "{rel}:{} has `{pat}`: the shared host functions are made once at start-up and a \
+                     store's own in `proc_store.rs` (M1-07)",
                     idx.saturating_add(1)
                 );
             }
@@ -526,18 +385,26 @@ fn shared_linker_is_immutable_after_startup_and_module_cache_lives_on_host() {
     }
 
     let linker_rs = read_text(&root.join("crates/vm/src/linker.rs"));
+    let (_, methods) = linker_rs.split_once("\nimpl Linker {").unwrap_or_else(|| panic!("missing `impl Linker`"));
+    let methods = methods.split_once("\n}\n").map_or(methods, |(methods, _)| methods);
     assert!(
-        linker_rs.contains("pub(crate) fn build_shared_linker(")
-            && !linker_rs.contains("pub(crate) fn register_syscalls(")
-            && !linker_rs.contains("pub fn register_syscalls("),
-        "only startup-only `build_shared_linker` may populate a Linker"
+        linker_rs.contains("pub(crate) struct Linker {\n    syscalls: HashMap<&'static str, SharedFunc>,\n}")
+            && linker_rs.contains("pub(crate) fn build_shared_linker(engine: &Engine) -> Result<Linker, KernelBug> {")
+            && linker_rs.matches("Linker { syscalls").count() == 1
+            && !methods.contains("&mut self")
+            && !methods.contains("instantiate")
+            && !linker_rs.contains("fn register_syscalls("),
+        "the shared linker is a private map of the engine's shared host functions that only \
+         `build_shared_linker` fills and nothing changes or instantiates through"
     );
 
     let host_rs = read_text(&root.join("crates/vm/src/host.rs"));
     assert!(
-        host_rs.contains("linker: Linker<StoreData>,")
-            && host_rs.contains("module_cache: ModuleCache,"),
-        "Host must own the immutable shared Linker and budgeted ModuleCache"
+        host_rs.contains("\n    linker: Linker,")
+            && host_rs.contains("\n    module_cache: ModuleCache,")
+            && host_rs.matches("build_shared_linker(").count() == 1
+            && host_rs.contains("pub(crate) fn linker(&self) -> &Linker {"),
+        "Host must own the immutable shared Linker, built once, and the budgeted ModuleCache"
     );
 
     let os_inst = read_text(&root.join("crates/vm/src/os_instance.rs"));

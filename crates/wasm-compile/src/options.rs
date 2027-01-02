@@ -17,6 +17,10 @@ pub struct ModuleOptions {
     /// The imported globals that are thread-scoped, by module name and name. One the module
     /// imports has to be a mutable global.
     pub thread_imports: Vec<(String, String)>,
+    /// Module names whose every mutable global is thread-scoped where the module imports
+    /// it: for a namespace of globals whose names the embedder does not know beforehand. An
+    /// immutable global imported from one stays an ordinary global.
+    pub thread_import_modules: Vec<String>,
     /// The name of the function to call when a poll is asked for at a safepoint: an export
     /// of the module, or the name of a function it imports. It counts only with the type
     /// `[] -> []`.
@@ -36,7 +40,9 @@ impl ModuleOptions {
                 .thread_imports
                 .iter()
                 .any(|(module, name)| *module == import.module && *name == import.name);
-            if named {
+            if !named && ty.mutable && self.thread_import_modules.contains(&import.module) {
+                thread_globals.push(global);
+            } else if named {
                 if !ty.mutable {
                     return Err(CompileError::Invalid {
                         message: format!(
@@ -75,6 +81,8 @@ impl ModuleOptions {
         let mut unpolled: Vec<u32> = self.unpolled.iter().filter_map(|name| export(name)).collect();
         unpolled.sort_unstable();
         unpolled.dedup();
-        Ok(Extensions { thread_globals, poll, unpolled })
+        // A table of a Wasm binary is filled as the specification says.
+        let lazy_tables = Vec::new();
+        Ok(Extensions { thread_globals, thread_run: None, thread_cell: None, poll, unpolled, lazy_tables })
     }
 }

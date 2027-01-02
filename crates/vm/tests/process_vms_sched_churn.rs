@@ -2,8 +2,8 @@
 //! §4.2, §4.7, Appendix A G1):
 //! - Round-robin scheduling over `ProcessVm`s (a multi-threaded process does not get N turns per
 //!   single-threaded peer process).
-//! - 2,600 sequential 4-module `dylink.0` spawns (10,400 Wasm instances > Wasmtime's 10,000
-//!   single-Store cap) inside a tight 32 MiB OS budget with zero leaked Stores or budget bytes.
+//! - 2,600 sequential 4-module `dylink.0` spawns (10,400 Wasm instances, each
+//!   process a store of its own) inside a tight 32 MiB OS budget with zero leaked Stores or budget bytes.
 
 #![allow(clippy::panic)]
 

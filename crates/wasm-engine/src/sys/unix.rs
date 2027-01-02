@@ -19,6 +19,18 @@ pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
     NonNull::new(base.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))
 }
 
+/// Maps `len` bytes that can be read and written, and read as zero.
+pub(super) fn map_accessible(len: usize) -> io::Result<NonNull<u8>> {
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
+    let access = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: an anonymous mapping at an address the system picks aliases nothing.
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), len, access, flags, -1, 0) };
+    if base == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    NonNull::new(base.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))
+}
+
 pub(super) fn commit(start: NonNull<u8>, len: usize) -> io::Result<()> {
     let access = libc::PROT_READ | libc::PROT_WRITE;
     // SAFETY: the caller checked that the range lies inside a mapping this module made;

@@ -19,6 +19,12 @@ fn copy_len_addr(dst: AddrType, src: AddrType) -> AddrType {
 }
 
 impl FuncEnv<'_> {
+    /// Whether the instance has a record of the function, which [`FuncEnv::ref_func`]
+    /// gives the address of.
+    pub(crate) fn has_record(&self, func: u32) -> bool {
+        self.desc.is_imported_func(func) || self.layout.func_ref(func).is_some()
+    }
+
     /// `ref.func`: the address of the function's record, either loaded from the imported
     /// function entry or computed as an offset into this instance's context.
     pub(crate) fn ref_func(

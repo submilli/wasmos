@@ -1,19 +1,19 @@
-//! Architecture guards for `wasmos-hostmem` (`docs/arch.md` I9, §6.2, §11.2, §15;
-//! `docs/arch-plan.md` M3-02): where `unsafe` may appear, the lints behind the crate's `unsafe`
-//! policy, and the single path by which a process memory is created.
+//! Architecture guards for `wasmos-hostmem` (`docs/arch.md` I9, §6.2, §11.2;
+//! `docs/arch-plan.md` M3-02): where `unsafe` may appear on the kernel's side, the lints behind
+//! the crate's `unsafe` policy, the single path by which a process memory is created, and how
+//! the engine's own accesses to such a memory are answered. Who reads and writes guest memory
+//! is `architecture_guards_guest_mem.rs`; the engine's `unsafe` is `architecture_guards_engine.rs`.
 
 #![allow(clippy::panic)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The only files in the workspace that may contain `unsafe` code.
+/// The only files of the workspace, outside the engine, that may contain `unsafe` code.
 const UNSAFE_ALLOWED: &[&str] = &[
-    "crates/cwasm/src/lib.rs",
     "crates/ffi/src/c_api.rs",
     "crates/ffi/src/napi_api.rs",
     "crates/hostmem/src/backing.rs",
-    "crates/hostmem/src/creator.rs",
     "crates/hostmem/src/sys/fault.rs",
     "crates/hostmem/src/sys/fault_none.rs",
     "crates/hostmem/src/sys/mod.rs",
@@ -63,7 +63,7 @@ fn unsafe_code_lines(src: &str) -> Vec<&str> {
 }
 
 #[test]
-fn unsafe_code_exists_only_in_the_listed_hostmem_modules_and_the_cwasm_block() {
+fn unsafe_code_exists_only_in_the_listed_hostmem_and_ffi_modules() {
     let root = workspace_root();
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates"), &mut files);
@@ -102,7 +102,7 @@ fn hostmem_denies_unsafe_crate_wide_and_reallows_it_module_by_module() {
     let hostmem = root.join("crates/hostmem");
     let lib = read_text(&hostmem.join("src/lib.rs"));
     assert!(lib.contains("#![deny(unsafe_code)]"), "hostmem must deny unsafe_code crate-wide");
-    for module in ["mod backing;", "mod creator;", "mod sys;"] {
+    for module in ["mod backing;", "mod sys;"] {
         let allowed = lib
             .find(module)
             .and_then(|at| lib.get(..at))
@@ -116,7 +116,7 @@ fn hostmem_denies_unsafe_crate_wide_and_reallows_it_module_by_module() {
         .iter()
         .map(|f| read_text(f).matches("allow(unsafe_code)").count())
         .sum();
-    assert_eq!(allows, 3, "hostmem re-allows unsafe_code on exactly `backing`, `creator` and `sys`");
+    assert_eq!(allows, 2, "hostmem re-allows unsafe_code on exactly `backing` and `sys`");
 
     let manifest = read_text(&hostmem.join("Cargo.toml"));
     for lint in [
@@ -136,26 +136,29 @@ fn hostmem_denies_unsafe_crate_wide_and_reallows_it_module_by_module() {
 fn hostmem_knows_no_kernel_and_takes_the_engine_only_as_an_optional_feature() {
     let root = workspace_root();
     let manifest = read_text(&root.join("crates/hostmem/Cargo.toml"));
-    assert!(
-        !manifest.lines().any(|l| l.trim_start().starts_with("wasmos-")),
-        "hostmem must not depend on another workspace crate"
+    let ours: Vec<&str> = manifest.lines().map(str::trim).filter(|l| l.starts_with("wasmos-")).collect();
+    assert_eq!(
+        ours,
+        ["wasmos-wasm-engine = { path = \"../wasm-engine\", optional = true }"],
+        "hostmem depends on no workspace crate but the engine, and on that only as a feature"
     );
-    let wasmtime_dep = manifest
-        .lines()
-        .find(|l| l.trim_start().starts_with("wasmtime = {"))
-        .unwrap_or_else(|| panic!("hostmem must declare its optional wasmtime dependency"));
-    assert!(wasmtime_dep.contains("optional = true"), "hostmem's engine glue must stay optional");
-    assert!(manifest.contains("wasmtime = [\"dep:wasmtime\"]"));
+    assert!(manifest.contains("engine = [\"dep:wasmos-wasm-engine\"]") && !manifest.contains("default = ["));
 
-    // Nothing but `creator` names the engine, and nothing in the crate forms a slice of guest
-    // bytes: the only slice it builds is the table of atomics in `backing`.
+    // Nothing but `provider` names the engine, and that module has no `unsafe`: it answers
+    // the engine through the reservation's checked accessors. Nothing in the crate forms a
+    // slice of guest bytes: the only slice it builds is the table of atomics in `backing`.
+    let lib = read_text(&root.join("crates/hostmem/src/lib.rs"));
+    assert!(
+        lib.contains("#[cfg(feature = \"engine\")]\nmod provider;"),
+        "the engine's memory provider is built only with the `engine` feature"
+    );
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates/hostmem/src"), &mut files);
     for file in files {
         let rel = file.strip_prefix(&root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
         let src = read_text(&file);
-        if !rel.ends_with("/creator.rs") {
-            assert!(!src.contains("wasmtime::"), "{rel} must not use the engine");
+        if !rel.ends_with("/provider.rs") && !rel.ends_with("/provider_tests.rs") {
+            assert!(!src.contains("wasmos_wasm_") && !src.contains("wasmtime"), "{rel} must not use an engine");
         }
         if !rel.ends_with("/backing.rs") {
             assert!(!src.contains("from_raw_parts"), "{rel} must not build a slice from raw memory");
@@ -169,138 +172,169 @@ fn hostmem_knows_no_kernel_and_takes_the_engine_only_as_an_optional_feature() {
 }
 
 #[test]
-fn process_memories_are_created_only_through_the_hostmem_creator() {
+fn process_memories_are_created_only_through_the_hostmem_provider() {
     let root = workspace_root();
-    let host_rs = read_text(&root.join("crates/vm/src/host.rs"));
+    // The store of a process is given a provider of kernel-managed reservations, in which
+    // the engine commits nothing, with a guard before each as well as the engine's after it,
+    // and the Host's pool, which a reservation leaves only as a new object.
+    let store_rs = read_text(&root.join("crates/vm/src/proc_store.rs"));
     assert!(
-        host_rs.contains("HostMemoryCreator::kernel_managed()")
-            && host_rs.contains("cfg.with_host_memory("),
-        "Host must install the kernel-managed hostmem memory creator on its engine"
+        store_rs.contains("HostMemoryProvider::kernel_managed_in(Arc::clone(host.address_spaces()))")
+            && store_rs.contains(".with_guard_before(before)")
+            && store_rs.contains(".with_pool(Arc::clone(host.address_space_pool()));")
+            && store_rs.contains("memory: Some(Arc::clone(&memories) as Arc<dyn MemoryProvider>),")
+            && store_rs.contains("let inner = self.host.new_memory(ty, layout)?;"),
+        "a process's store must take its memories from the kernel-managed hostmem provider"
     );
-
-    // `Memory::new` appears once, in `kernel_memory_new`, and the process allocator checks what
-    // came back against the registry.
+    // What leaves the pool is a reservation nothing else holds, as a new object: a handle from
+    // the process it was (`Weak<Reservation>` in `vm_handles.rs`) cannot be upgraded to it.
+    let pool_rs = read_text(&root.join("crates/hostmem/src/pool.rs"));
+    assert!(
+        pool_rs.contains("if let Ok(reservation) = Arc::try_unwrap(pooled) {")
+            && pool_rs.contains("return Some(Arc::new(reservation));")
+            && pool_rs.matches("idle.swap_remove(").count().saturating_add(pool_rs.matches("idle.remove(").count()) == 1,
+        "a pooled reservation is handed out in one place, `ReservationPool::take`, as a new `Arc`"
+    );
     let mut vm_files = Vec::new();
     collect_rs_files(&root.join("crates/vm/src"), &mut vm_files);
+    vm_files.sort();
+    let rel_of = |f: &PathBuf| f.strip_prefix(&root).unwrap_or(f).to_string_lossy().replace('\\', "/");
+    for file in &vm_files {
+        let src = read_text(file);
+        // The engine must not commit a process memory: the kernel maps every page.
+        assert!(
+            !src.contains("HostMemoryProvider::new()") && !src.contains("HostMemoryProvider::kernel_managed()"),
+            "{}: a process memory comes from the Host's registry, kernel-managed",
+            rel_of(file)
+        );
+        // A store without a provider would get a memory of the engine's own, all of it
+        // accessible: every store of the VM is made with one.
+        assert!(
+            rel_of(file) == "crates/vm/src/proc_store.rs" || rel_of(file).ends_with("_tests.rs")
+                || (!src.contains("Store::with(") && !src.contains("engine::Store::new(") && !src.contains("StoreOptions {")),
+            "{}: a store of the engine is made only by `proc_store::Store::new`, with the provider",
+            rel_of(file)
+        );
+    }
+
+    // `Memory::new` appears once, in `kernel_memory_new`, and the process allocator checks what
+    // came back: one reservation of `TASK_SIZE`, nothing committed, guarded below.
     let ctor = "Memory::new(";
-    let sites: Vec<String> = vm_files
-        .iter()
-        .filter(|f| read_text(f).contains(ctor))
-        .map(|f| f.strip_prefix(&root).unwrap_or(f).to_string_lossy().replace('\\', "/"))
-        .collect();
+    let sites: Vec<String> =
+        vm_files.iter().filter(|f| read_text(f).contains(ctor)).map(rel_of).collect();
     assert_eq!(sites, ["crates/vm/src/memory.rs"], "only `kernel_memory_new` may create a Memory");
     let memory_rs = read_text(&root.join("crates/vm/src/memory.rs"));
     assert_eq!(memory_rs.matches(ctor).count(), 1);
     let alloc = memory_rs
         .find("pub(crate) fn allocate_process_memory(")
         .and_then(|at| memory_rs.get(at..))
+        .and_then(|rest| rest.split_once("\n}\n").map(|(body, _)| body))
         .unwrap_or_else(|| panic!("allocate_process_memory is missing"));
-    assert!(
-        alloc.contains("address_spaces()") && alloc.contains(".lookup(mem.data_ptr("),
-        "allocate_process_memory must verify the memory is a hostmem reservation"
-    );
-    assert!(alloc.contains("size == task_size"), "the reservation must span TASK_SIZE");
-
-    // The fork change that makes `Memory::new` honour the creator ships with the patch.
-    let patch = read_text(&root.join("patches/wasmtime-49.0.6-submilli.patch"));
-    assert!(
-        patch.contains("+++ b/src/runtime/trampoline/memory.rs")
-            && patch.contains("store.engine().config().mem_creator.clone()"),
-        "the Wasmtime patch must route host-created memories through the memory creator"
-    );
+    for check in [
+        "let reservations = store.reservations();",
+        "let [reservation] = reservations.as_slice() else {",
+        "size == task_size",
+        "if reservation.committed_bytes() != 0 {",
+        "reservation.guard_before()",
+    ] {
+        assert!(alloc.contains(check), "allocate_process_memory must verify the reservation (`{check}`)");
+    }
 }
 
 /// M3-03: the engine never touches a protected page from host code, and a module cannot make
-/// it write to memory while it instantiates (`docs/arch.md` §6.2, §15).
+/// it write to memory while it instantiates (`docs/arch.md` §6.2; `docs/wasm-engine.md` §3.4).
 #[test]
-fn bulk_memory_operations_are_fault_safe_and_active_data_is_refused() {
+fn the_engines_own_accesses_are_answered_from_the_permission_table_and_active_data_is_refused() {
     let root = workspace_root();
-    let added = |patch: &str| -> String {
-        read_text(&root.join("patches").join(patch))
-            .lines()
-            .filter(|l| l.starts_with('+'))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
 
-    // Host calls: both builtins can fail, and both ask the memory before they touch it. The
-    // third vendored crate changes only for that, for the foreign-code hook's trait methods,
-    // for the size up to which a table is computed at compile time, and for the address map's
-    // decoding of a large position delta (`docs/arch.md` §15).
-    let environ_patch = read_text(&root.join("patches/wasmtime-environ-49.0.6-submilli.patch"));
-    let environ_files: Vec<&str> =
-        environ_patch.lines().filter_map(|l| l.strip_prefix("diff --git a/")).collect();
-    assert_eq!(
-        environ_files,
-        [
-            "src/address_map.rs b/src/address_map.rs",
-            "src/builtin.rs b/src/builtin.rs",
-            "src/compile/address_map.rs b/src/compile/address_map.rs",
-            "src/compile/mod.rs b/src/compile/mod.rs",
-            "src/compile/module_environ.rs b/src/compile/module_environ.rs",
-            "src/tunables.rs b/src/tunables.rs",
-        ]
-    );
-    let environ = added("wasmtime-environ-49.0.6-submilli.patch");
-    // The table limit is a setting with Wasmtime's default, raised only by the VM.
-    assert!(environ.contains("pub precomputed_table_limit: u64,") && environ.contains("precomputed_table_limit: 1 << 20,"));
-    assert!(added("wasmtime-49.0.6-submilli.patch").contains("pub fn precomputed_table_limit(&mut self, elements: u64)"));
-    assert!(read_text(&root.join("crates/vm/src/host.rs")).contains("cfg.precomputed_table_limit(wasmos_abi::DYN_BASE);"));
-    for builtin in [
-        "memory_copy(vmctx: vmctx, dst: pointer, src: pointer, len: size) -> bool;",
-        "memory_fill(vmctx: vmctx, dst: pointer, val: u32, len: size) -> bool;",
+    // The engine: what it does itself to a memory it was given (`memory.copy`, `memory.fill`,
+    // `memory.init`, `Memory::read` and `write`) it asks of the provider, and the memory's
+    // address goes to compiled code and nowhere else.
+    let engine_memory = read_text(&root.join("crates/wasm-engine/src/memory.rs"));
+    for through in [
+        "Backing::Given(given) => given.read(offset, bytes).then_some(()),",
+        "Backing::Given(given) => given.write(offset, bytes).then_some(()),",
+        "return given.copy_within(dst, src, len);",
+        "Backing::Given(given) => given.fill(dst, byte, len),",
+        "self.write(dst, slice).is_some()",
     ] {
-        assert!(environ.contains(builtin), "the builtin must return a trap flag: `{builtin}`");
+        assert!(engine_memory.contains(through), "the engine must ask the provider: `{through}`");
     }
-    let runtime = added("wasmtime-49.0.6-submilli.patch");
-    assert_eq!(
-        runtime.matches(".host_access_allowed(").count(),
-        3,
-        "memory_copy checks its source and its destination, memory_fill its destination"
-    );
-    assert_eq!(runtime.matches("return Err(Trap::MemoryOutOfBounds.into());").count(), 2);
-    assert!(runtime.contains("fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {"));
-    assert!(runtime.contains("return memory.is_accessible(offset, len, write);"));
+    let mut engine_files = Vec::new();
+    collect_rs_files(&root.join("crates/wasm-engine/src"), &mut engine_files);
+    let given: usize = engine_files.iter().map(|f| read_text(f).matches("given.base()").count()).sum();
+    let outside: Vec<&PathBuf> = engine_files
+        .iter()
+        .filter(|f| !f.ends_with("memory.rs") && read_text(f).contains("Backing::Given"))
+        .collect();
+    assert!(given == 1 && outside.is_empty(), "a provider's memory is handled in `memory.rs`, its address read once");
 
-    // Inlined copies: an access to a linear memory keeps the heap trap code.
-    let cranelift = added("wasmtime-internal-cranelift-49.0.6-submilli.patch");
-    assert!(
-        cranelift.contains("CheckedEntity::Memory(_) if self.clif_memory_traps_enabled() =>")
-            && cranelift.contains("ir::MemFlagsData::new()")
-            && cranelift.contains("let load_flags = self.inline_copy_memflags(builder.func, src_entity);")
-            && cranelift.contains("let store_flags = self.inline_copy_memflags(builder.func, dst_entity);"),
-        "an inlined copy must be able to trap on a linear memory"
-    );
-
-    // The answer comes from the permission table, and for a page of a host file from the file.
-    let creator = read_text(&root.join("crates/hostmem/src/creator.rs"));
+    // The provider: every access is the reservation's, after the permission table said yes,
+    // and for a page of a host file after the file did.
+    let provider = read_text(&root.join("crates/hostmem/src/provider.rs"));
     let heal = read_text(&root.join("crates/hostmem/src/heal.rs"));
+    let (_, accessors) = provider
+        .split_once("impl LinearMemory for ReservedMemory {")
+        .unwrap_or_else(|| panic!("provider.rs must implement `LinearMemory` for `ReservedMemory`"));
+    let accessors = accessors.split_once("\n}\n").map_or(accessors, |(accessors, _)| accessors);
     assert!(
-        creator.contains("fn is_accessible(&self, offset: usize, len: usize, write: bool) -> bool {")
-            && creator.contains("self.reservation.host_may_touch(offset, len, required)")
+        provider.contains("self.reservation.host_may_touch(offset, len, required).then_some((offset, len))")
+            && accessors.matches("self.may_touch(").count() == 2
+            && unsafe_code_lines(&provider).is_empty()
             && heal.matches("if self.check_access(offset, len, required).is_err() {").count() == 2,
-        "FlatMemory must answer the engine from the reservation's permission table"
+        "ReservedMemory must answer the engine from the reservation's permission table: `read` and `write` ask once"
     );
+    let body_of = |text: &str, accessor: &str| {
+        text.find(accessor)
+            .and_then(|at| text.get(at..))
+            .and_then(|rest| rest.split_once("\n    }").map(|(body, _)| body.to_string()))
+            .unwrap_or_else(|| panic!("`{accessor}` is missing"))
+    };
+    for accessor in ["fn read(", "fn write("] {
+        let body = body_of(accessors, accessor);
+        let (asks, touches) = (body.find("self.may_touch("), body.find("self.reservation."));
+        assert!(
+            matches!((asks, touches), (Some(asks), Some(touches)) if asks < touches),
+            "`{accessor}` of `ReservedMemory` must ask the permission table before it touches a byte"
+        );
+    }
+    // A fill and a copy are the reservation's own, which ask the table once for the whole
+    // range under the lock they write under, and the host file first if one is mapped.
+    let copy = read_text(&root.join("crates/hostmem/src/copy.rs"));
+    for (accessor, through, inner, asks) in [
+        ("fn fill(", "self.reservation.host_fill(offset, byte, len)", "pub fn fill_with(", 1),
+        ("fn copy_within(", "self.reservation.host_move(dst, src, len)", "pub fn move_within(", 2),
+    ] {
+        let body = body_of(accessors, accessor);
+        assert!(
+            body.contains(through) && body.matches("self.reservation.").count() == 1,
+            "`{accessor}` of `ReservedMemory` must go through `{through}` and touch nothing else"
+        );
+        let code = body_of(&copy, inner);
+        let (lock, first, touches) = (code.find("self.lock_data()"), code.find("self.check_access("), code.find("self.backing()"));
+        assert!(
+            code.matches("self.check_access(").count() == asks
+                && matches!((lock, first, touches), (Some(lock), Some(first), Some(touches)) if lock < first && first < touches),
+            "`{inner}` must take the lock and ask the permission table before it touches a byte"
+        );
+    }
+    for (outer, inner) in [("pub fn host_fill(", "self.fill_with("), ("pub fn host_move(", "self.move_within(")] {
+        let body = body_of(&heal, outer);
+        let (asks, touches) = (body.find("self.host_may_touch("), body.find(inner));
+        assert!(
+            body.contains("self.backing().faults().is_none()")
+                && matches!((asks, touches), (Some(asks), Some(touches)) if asks < touches),
+            "`{outer}` must ask whether the host may touch the range, unless no host file is mapped, before `{inner}`"
+        );
+    }
 
-    // The loader refuses active data segments before the engine sees the module, and all three
-    // vendored crates are the patched ones.
+    // The loader refuses active data segments before the engine sees the module.
     let validate = read_text(&root.join("crates/vm/src/validate.rs"));
     assert!(validate.contains("reject_active_data_segments(section, next_pos)?;"));
     let cache = read_text(&root.join("crates/vm/src/module_cache.rs"));
-    let (check, compile) = (cache.find("extract_target_header(wasm_bytes)?"), cache.find("Module::new("));
+    let (check, compile) = (cache.find("extract_target_header(wasm_bytes)?"), cache.find("Module::with_options("));
     assert!(matches!((check, compile), (Some(check), Some(compile)) if check < compile));
-    let manifest = read_text(&root.join("Cargo.toml"));
-    let script = read_text(&root.join("scripts/apply-wasmtime-patch.py"));
-    for krate in ["wasmtime", "wasmtime-internal-cranelift", "wasmtime-environ"] {
-        assert!(
-            manifest.contains(&format!("{krate} = {{ path = \"vendor/{krate}-49.0.6\" }}")),
-            "Cargo.toml must patch in the vendored `{krate}`"
-        );
-        assert!(
-            script.contains(&format!("patches/{krate}-49.0.6-submilli.patch")),
-            "the vendoring script must apply the `{krate}` patch"
-        );
-    }
+    assert!(!cache.contains("Module::new("), "a program is compiled once, after its header was checked");
 }
 
 #[test]
@@ -308,169 +342,11 @@ fn ci_runs_hostmem_on_every_host_family_it_has_a_backend_for() {
     let ci = read_text(&workspace_root().join(".github/workflows/ci.yml"));
     assert!(ci.contains("cargo test --workspace --all-targets"), "Unix hosts run the workspace tests");
     assert!(
-        ci.contains("windows-latest") && ci.contains("cargo test -p wasmos-hostmem --features wasmtime"),
-        "CI must run the hostmem tests on Windows, where no other job exercises its backend"
+        ci.contains("windows-latest")
+            && ci.contains("cargo test -p wasmos-hostmem --features engine")
+            && ci.contains("cargo clippy -p wasmos-hostmem --all-targets --features engine -- -D warnings"),
+        "CI must lint and run hostmem with its provider on Windows, where no other job exercises its backend"
     );
-}
-
-/// M3-04 & M6-02: a process memory has pages host code cannot touch and shared pages another
-/// vCPU may mutate concurrently, so guest memory is reached only through `guest_mem.rs` on top of
-/// `hostmem`'s permission-checked, race-tolerant atomic copies and word operations — never through
-/// Wasmtime's slice accessors, and never forming a reference into guest memory (`docs/arch.md`
-/// I6, §5.3, §6.2, §11.2, §11.3).
-#[test]
-fn guest_memory_is_touched_only_through_the_permission_checked_view() {
-    let root = workspace_root();
-    let host_rs = read_text(&root.join("crates/vm/src/host.rs"));
-    assert!(
-        !host_rs.contains("HostMemoryCreator::new()"),
-        "the engine must not commit process memories: the kernel maps every page"
-    );
-
-    // Every Wasmtime accessor that forms `&[u8]` or `&mut [u8]` over linear memory (`Memory::data`,
-    // `data_mut`, `data_and_store_mut`, `read`, `write`, `SharedMemory::*`) is banned everywhere in
-    // `crates/vm/src` (including `guest_mem.rs`!), `crates/hostmem`, and `crates/cwasm`.
-    let accessors = [
-        ".data(",
-        ".data_mut(",
-        ".read(&",
-        ".write(&mut",
-        "data_and_store_mut",
-        "SharedMemory::",
-    ];
-    let mut checked_files = Vec::new();
-    for dir in ["crates/vm/src", "crates/hostmem", "crates/cwasm"] {
-        collect_rs_files(&root.join(dir), &mut checked_files);
-    }
-    checked_files.sort();
-    for file in &checked_files {
-        let rel = file.strip_prefix(&root).unwrap_or(file).to_string_lossy().replace('\\', "/");
-        // Strip line comments and collapse `newline + whitespace + '.'` so multiline method chains
-        // (`mem\n.data_mut(&mut store)`) are caught identically to single-line calls.
-        let stripped = read_text(file)
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or("").trim())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .replace("\n.", ".");
-        assert!(
-            !stripped.contains("SliceGuestMem"),
-            "{rel}: `SliceGuestMem` is only for engine-free kernel unit tests, never real guest memory"
-        );
-        for (idx, code) in stripped.lines().enumerate() {
-            for pat in accessors {
-                // `store.data()` and `caller.data()` take zero arguments and return `&StoreData`.
-                let hit = code.match_indices(pat).any(|(at, _)| {
-                    !pat.starts_with(".data")
-                        || !code
-                            .get(at.saturating_add(pat.len())..)
-                            .is_some_and(|rest| rest.starts_with(')'))
-                });
-                assert!(
-                    !hit,
-                    "{rel}:{}: `{pat}` forms a slice over guest memory (banned by M6-02 / I6); use `Reservation` / `ProcMem`",
-                    idx.saturating_add(1)
-                );
-            }
-        }
-    }
-
-    // Verify `crates/vm/tests` never calls `Memory::data`/`data_mut`/`read`/`write` either.
-    let mut vm_tests = Vec::new();
-    collect_rs_files(&root.join("crates/vm/tests"), &mut vm_tests);
-    vm_tests.sort();
-    for file in &vm_tests {
-        let rel = file.strip_prefix(&root).unwrap_or(file).to_string_lossy().replace('\\', "/");
-        if rel.contains("/tests/architecture_guards") {
-            continue;
-        }
-        let stripped = read_text(file)
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or("").trim())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .replace("\n.", ".");
-        for pat in ["mem.data(", "memory.data(", "mem.data_mut(", "memory.data_mut(", "mem.read(", "memory.read(", "mem.write(", "memory.write(", "data_and_store_mut"] {
-            assert!(!stripped.contains(pat), "{rel}: `{pat}` uses a Wasmtime slice accessor on guest memory (M6-02)");
-        }
-    }
-
-    // `guest_mem.rs` never hands out a slice or reference into guest memory, refuses addresses in
-    // the null page, and delegates copies and atomics directly to `Reservation`.
-    let guest_mem = read_text(&root.join("crates/vm/src/guest_mem.rs"));
-    for forbidden_ret in ["-> &[u8]", "-> &mut [u8]", "-> &'a [u8]", "Option<&", "fn bytes("] {
-        assert!(
-            !guest_mem.contains(forbidden_ret),
-            "guest_mem.rs must never return a slice or reference into guest memory (`{forbidden_ret}`)"
-        );
-    }
-    let range_fn = guest_mem
-        .find("fn guest_range(")
-        .and_then(|at| guest_mem.get(at..))
-        .unwrap_or_else(|| panic!("guest_range is missing from guest_mem.rs"));
-    assert!(range_fn.contains("addr < PAGE_SIZE"), "the kernel must refuse addresses in the null page");
-    for (method, delegate) in [
-        ("fn read_into(", ".read_into(offset, dst)"),
-        ("fn write_bytes(", ".write_from(offset, src)"),
-        ("pub(crate) fn fetch_into(", ".fetch_into(offset, dst)"),
-        ("pub(crate) fn is_zero(", ".is_zero(offset, len)"),
-        ("fn atomic_load_u32(", ".atomic_load_u32(offset)"),
-        ("fn atomic_cmpxchg_u32(", ".atomic_cmpxchg_u32(offset, expected, desired)"),
-        ("pub(crate) fn atomic_cmpxchg_u64(", ".atomic_cmpxchg_u64(offset, expected, desired)"),
-    ] {
-        let body = guest_mem
-            .find(method)
-            .and_then(|at| guest_mem.get(at..))
-            .and_then(|rest| rest.split_once("\n    }\n").map(|(body, _)| body))
-            .unwrap_or_else(|| panic!("`{method}` is missing from guest_mem.rs"));
-        assert!(
-            body.contains(delegate),
-            "`{method}` in guest_mem.rs must delegate to `Reservation` (`{delegate}`)"
-        );
-    }
-
-    // `GuestBus::compare_exchange` uses real 32- and 64-bit atomic compare-exchange on `ProcMem`.
-    let bus_rs = read_text(&root.join("crates/vm/src/dyncall/bus.rs"));
-    assert!(
-        bus_rs.contains(".atomic_cmpxchg_u32(") && bus_rs.contains(".atomic_cmpxchg_u64("),
-        "dyncall GuestBus::compare_exchange must use ProcMem's real atomic compare-exchange (M6-02)"
-    );
-
-    // The kernel crate reaches pages only through the two `GuestMem` operations, and the
-    // syscalls that change the address space all mirror the change.
-    let mem_rs = read_text(&root.join("crates/kernel/src/mem.rs"));
-    assert!(mem_rs.contains("fn protect_pages(") && mem_rs.contains("fn discard_pages("));
-    let mm = [
-        read_text(&root.join("crates/kernel/src/syscall/mm.rs")),
-        read_text(&root.join("crates/kernel/src/syscall/mm_ops.rs")),
-    ]
-    .concat();
-    assert!(!mm.contains("zero_range("), "an unmapped page holds nothing: mappings are never zeroed by hand");
-    // `sys_mmap` is `mmap_pages` for a caller that asks for whole pages.
-    assert!(mm.contains("    mmap_pages(ctx, addr, len, prot, flags, fd, offset, None)\n}"));
-    for handler in ["pub fn sys_brk(", "pub fn sys_munmap(", "pub(super) fn mmap_pages(", "pub fn sys_mprotect(", "pub fn sys_madvise(", "pub fn sys_mremap("] {
-        let body = mm
-            .find(handler)
-            .and_then(|at| mm.get(at..))
-            .and_then(|rest| rest.split_once("\n}\n").map(|(body, _)| body))
-            .unwrap_or_else(|| panic!("`{handler}` is missing"));
-        assert!(
-            ["mirror(ctx", "back_new_mapping(", "finish_munmap(ctx"].iter().any(|m| body.contains(m)),
-            "`{handler}` must carry its change into page protection"
-        );
-    }
-    // The layer that gives a process 4 KiB pages (`docs/arch.md` §6.6) changes the address
-    // space only by calling those handlers.
-    let small = read_text(&root.join("crates/kernel/src/syscall/small_pages.rs"));
-    assert!(!small.contains("plan_mmap(") && !small.contains("commit_m") && !small.contains(".munmap("));
-    for handler in ["sys_mmap", "sys_munmap", "sys_mprotect", "sys_madvise", "sys_mremap", "sys_msync"] {
-        let body = small
-            .find(&format!("pub fn {handler}("))
-            .and_then(|at| small.get(at..))
-            .and_then(|rest| rest.split_once("\n}\n").map(|(body, _)| body))
-            .unwrap_or_else(|| panic!("`{handler}` is missing from small_pages.rs"));
-        assert!(body.contains(&format!("mm::{handler}(ctx")), "`{handler}` must pass a plain process through");
-    }
 }
 
 /// M6-01: shared objects enforce the never-shrink rule at both the public and `sys` layers, and

@@ -7,13 +7,16 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use wasmos_wasm_compile::{Handler, Location, Redirect, TrapCode, TrapSite};
+use wasmos_wasm_compile::{Handler, Redirect, TrapCode};
+
+use crate::locations::Locations;
+use crate::stored::Traps;
 
 /// What is known of a range of published code.
 #[derive(Default)]
 pub(crate) struct CodeInfo {
     /// Every trap site, sorted by offset.
-    pub(crate) traps: Vec<TrapSite>,
+    pub(crate) traps: Traps,
     /// Every redirection, sorted by the offset of the fault.
     pub(crate) redirects: Vec<Redirect>,
     /// The module the code is of, and the first function it defines; `None` for code of
@@ -21,8 +24,8 @@ pub(crate) struct CodeInfo {
     pub(crate) module: Option<(u64, u32)>,
     /// The offset of each function the module defines, in order.
     pub(crate) funcs: Vec<u32>,
-    /// The source locations that were recorded, sorted by offset.
-    pub(crate) locations: Vec<Location>,
+    /// The source locations that were recorded.
+    pub(crate) locations: Locations,
     /// The calls that have a handler, sorted by the offset they return to.
     pub(crate) handlers: Vec<Handler>,
 }
@@ -77,8 +80,7 @@ pub(crate) fn site_at(pc: usize) -> Option<Site> {
         let to = usize::try_from(info.redirects.get(at)?.to).ok()?;
         return start.checked_add(to).map(Site::Redirect);
     }
-    let site = info.traps.binary_search_by_key(&offset, |site| site.offset).ok()?;
-    info.traps.get(site).map(|site| Site::Trap(site.code))
+    info.traps.at(offset).map(Site::Trap)
 }
 
 /// If the call that returns to `ret` has a handler: its address, and how far below its
@@ -111,9 +113,7 @@ pub(crate) fn describe(pc: usize) -> Option<Place> {
     let defined = after.checked_sub(1);
     let start = defined.and_then(|defined| info.funcs.get(defined)).copied();
     let func = defined.and_then(|defined| u32::try_from(defined).ok()?.checked_add(first));
-    let next = info.locations.partition_point(|location| location.start <= offset);
-    let location = next.checked_sub(1).and_then(|at| info.locations.get(at));
-    let location = location.filter(|location| offset < location.end).map(|location| location.loc);
+    let location = info.locations.of(offset);
     let offset = start.and_then(|start| offset.checked_sub(start));
     Some(Place { module: Some(module), func, offset, location })
 }

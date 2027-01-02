@@ -1,5 +1,5 @@
 //! Process image replacement (`SYS_execve`) and direct process creation (`SYS_spawn`),
-//! constructing a dedicated `wasmtime::Store` inside a new [`ProcessVm`] (`docs/arch.md` §3.3,
+//! constructing a dedicated store inside a new [`ProcessVm`] (`docs/arch.md` §3.3,
 //! §7.3; `docs/arch-plan.md` M1-08, M1-10).
 
 #![forbid(unsafe_code)]
@@ -106,7 +106,7 @@ pub(crate) async fn exec_replace_process(
     let kb_addr = prepared.spawned.thread_ctx.kb_addr();
     let old_mem = old_proc_vm.memory;
     let mut teardown =
-        with_os_kernel_and_mem(os, &mut old_proc_vm.store, old_mem, |kernel, slice_mem| {
+        with_os_kernel_and_mem(os, &old_proc_vm.store, old_mem, |kernel, slice_mem| {
             if let Some((mem_id, tasks)) = kernel.processes.get(&pid).map(|p| {
                 let tasks: Vec<(i32, u64)> = p
                     .threads
@@ -261,7 +261,7 @@ fn finish_spawn_caller(k: &mut KernelState, parent_tid: i32, ret: i64) {
 }
 
 /// Finishes a `SYS_spawn` (`docs/abi.md` §9): builds a fresh [`ProcessVm`] with its own
-/// `wasmtime::Store`, registers it in [`crate::run_queue::OsRunQueue`] before queueing it under
+/// store, registers it in [`crate::run_queue::OsRunQueue`] before queueing it under
 /// the kernel lock, and resumes `parent_tid` with the child's PID or a negative errno.
 pub(crate) async fn spawn_new_process(
     os: &Arc<Os>,

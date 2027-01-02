@@ -8,11 +8,10 @@
 
 #![forbid(unsafe_code)]
 
-use wasmtime::{AsContext, AsContextMut, Caller};
-
 use crate::aarch64_tier::A64Tier;
 use crate::elf_dyn::ElfDynamic;
-use crate::state::{StoreData, StoreResourceLimits};
+use crate::proc_store::{Caller, Cx};
+use crate::state::StoreResourceLimits;
 
 pub(crate) struct DynCode {
     a64_cache: wasmos_aarch64::DecodeCache,
@@ -66,44 +65,41 @@ impl DynCode {
     }
 }
 
-/// What the process `store` is of runs generated code with, if it is one of translated
-/// AArch64 code.
-pub(crate) fn elf_of(store: &impl AsContext<Data = StoreData>) -> Option<&ElfDynamic> {
-    let store = store.as_context();
-    store.data().code().elf()
+/// What `f` reads of the ELF process's generated-code state, if the process of `cx` is one.
+/// The code is locked meanwhile: `f` calls nothing of the guest's.
+pub(crate) fn elf_of<R>(cx: &impl Cx, f: impl FnOnce(&ElfDynamic) -> R) -> Option<R> {
+    cx.data().code().elf().map(f)
 }
 
-/// Runs `f` on the code state of the process `store` is of.
-pub(crate) fn with_code<R>(store: &mut impl AsContextMut<Data = StoreData>, f: impl FnOnce(&mut DynCode) -> R) -> R {
-    let mut store = store.as_context_mut();
-    f(store.data_mut().code_mut())
+/// Runs `f` on the generated code of the process of `cx`, which is locked meanwhile: `f`
+/// calls nothing of the guest's.
+pub(crate) fn with_code<R>(cx: &impl Cx, f: impl FnOnce(&mut DynCode) -> R) -> R {
+    f(&mut cx.data().code())
 }
 
-/// Runs `f` with the AArch64 decode cache of the caller's process, which `f` may use while it
-/// borrows the process memory through `caller` too: the cache is taken out of the `Store`
-/// meanwhile and put back afterwards, whatever `f` returns (`docs/arch.md` §8.8, §8.16), and
-/// so are the counts of what ran. Nothing `f` does may want the cache: `run_cached` calls
-/// back into nothing.
+/// Runs `f` with the decode cache and the heat of the process taken out of its store, so
+/// that `f` can run the interpreter, which calls the guest and may suspend; nothing is
+/// locked meanwhile, and an invalidation that comes in between finds empty ones, which is
+/// why the cache is cleared by whoever changes code under a running interpreter
+/// (`dyncall/a64`).
 pub(crate) fn with_a64_cache<R>(
-    caller: &mut Caller<'_, StoreData>,
-    f: impl FnOnce(&mut Caller<'_, StoreData>, &mut wasmos_aarch64::DecodeCache, &mut wasmos_aarch64::Heat) -> R,
+    caller: &mut Caller<'_, '_>,
+    f: impl FnOnce(&mut Caller<'_, '_>, &mut wasmos_aarch64::DecodeCache, &mut wasmos_aarch64::Heat) -> R,
 ) -> R {
-    let code = caller.data_mut().code_mut();
-    let mut cache = std::mem::take(&mut code.a64_cache);
-    let mut heat = std::mem::replace(code.a64_tier.heat_mut(), wasmos_aarch64::Heat::new(0));
+    let (mut cache, mut heat) = {
+        let mut code = caller.data().code();
+        let cache = std::mem::take(&mut code.a64_cache);
+        let heat = std::mem::replace(code.a64_tier.heat_mut(), wasmos_aarch64::Heat::new(0));
+        (cache, heat)
+    };
     let out = f(caller, &mut cache, &mut heat);
-    let code = caller.data_mut().code_mut();
+    let mut code = caller.data().code();
     code.a64_cache = cache;
     *code.a64_tier.heat_mut() = heat;
     out
 }
 
-/// The translating tier of the caller's process for AArch64 code (`docs/arch.md` §8.16), for
-/// `dyncall`.
-pub(crate) fn a64_tier_of<'a>(caller: &'a Caller<'_, StoreData>) -> &'a A64Tier {
-    &caller.data().code().a64_tier
-}
-
-pub(crate) fn a64_tier_of_mut<'a>(caller: &'a mut Caller<'_, StoreData>) -> &'a mut A64Tier {
-    &mut caller.data_mut().code_mut().a64_tier
+/// Runs `f` on the tier of the process of `cx`, which is locked meanwhile.
+pub(crate) fn with_a64_tier<R>(cx: &impl Cx, f: impl FnOnce(&mut A64Tier) -> R) -> R {
+    f(&mut cx.data().code().a64_tier)
 }

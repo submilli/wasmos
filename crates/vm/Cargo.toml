@@ -6,13 +6,14 @@ license.workspace = true
 
 [dependencies]
 wasmos-abi = { path = "../abi" }
-wasmos-cwasm = { path = "../cwasm" }
-wasmos-hostmem = { path = "../hostmem", features = ["wasmtime"] }
+wasmos-hostmem = { path = "../hostmem", features = ["engine"] }
 wasmos-kernel = { path = "../kernel" }
 wasmos-aarch64 = { path = "../aarch64" }
 wasmos-aarch64-aot = { path = "../aarch64-aot" }
-wasmtime = { version = "49.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc", "parallel-compilation", "threads", "addr2line", "demangle"] }
+wasmos-wasm-engine = { path = "../wasm-engine" }
+addr2line = { version = "0.26", default-features = false, features = ["std"] }
 cpp_demangle = "0.5"
+gimli = { version = "0.33", default-features = false, features = ["read", "std"] }
 getrandom = "0.4"
 rustc-demangle = "0.1"
 sha2 = "0.10"
@@ -24,8 +25,6 @@ rustix = { version = "1.1", features = ["fs", "net", "process"] }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["net", "uio"] }
 
-[build-dependencies]
-sha2 = "0.10"
 
 [dev-dependencies]
 futures = { version = "0.3", default-features = false, features = ["executor", "std"] }

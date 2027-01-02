@@ -3,13 +3,17 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
+mod common;
+
+use std::hint::black_box;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use wasmos_wasm_engine::cranelift_codegen::ir::InstBuilder;
 use wasmos_wasm_engine::{
-    Config, Engine, Error, Extern, Func, FuncType, Instance, Module, Progress, Store, Thread,
-    TrapCode, Val, ValType,
+    BodyCx, CompileError, Config, Engine, Error, Extern, Func, FuncType, FunctionSource, Instance,
+    MachineCode, MachineCx, Module, Progress, Store, Thread, TrapCode, Val, ValType,
 };
 
 fn is_send<T: Send>() {}
@@ -48,6 +52,8 @@ struct Fixture {
     instance: Instance,
     cancelled: Arc<AtomicBool>,
     yields: Arc<AtomicU32>,
+    /// Where on its stack the thread that last called `yield` was.
+    at: Arc<AtomicUsize>,
 }
 
 /// `yield` suspends the thread and returns its argument. `back` calls the export its
@@ -57,11 +63,14 @@ fn fixture() -> Fixture {
     let store = Store::new(&engine);
     let cancelled = Arc::new(AtomicBool::new(false));
     let yields = Arc::new(AtomicU32::new(0));
+    let at = Arc::new(AtomicUsize::new(0));
     let ty = FuncType::new([ValType::I32], [ValType::I32]);
     let yield_ = {
-        let (cancelled, yields) = (Arc::clone(&cancelled), Arc::clone(&yields));
+        let (cancelled, yields, at) = (Arc::clone(&cancelled), Arc::clone(&yields), Arc::clone(&at));
         Func::new(&store, ty.clone(), move |caller, args, results| {
             yields.fetch_add(1, Ordering::Relaxed);
+            let here = 0u8;
+            at.store(black_box(std::ptr::from_ref(&here)) as usize, Ordering::Relaxed);
             if let Err(err) = caller.suspend() {
                 cancelled.store(true, Ordering::Relaxed);
                 return Err(err);
@@ -92,7 +101,7 @@ fn fixture() -> Fixture {
     let instance = Instance::new(&store, &module, &imports, &mut thread).unwrap();
     let export = |name: &str| instance.func(&store, name).unwrap().unwrap();
     exports.set((export("square"), export("trap"))).unwrap();
-    Fixture { store, instance, cancelled, yields }
+    Fixture { store, instance, cancelled, yields, at }
 }
 
 impl Fixture {
@@ -203,6 +212,61 @@ fn dropping_a_suspended_thread_ends_its_call() {
     assert_eq!(f.yields.load(Ordering::Relaxed), 1);
 }
 
+/// A store keeps the stack of the last of its threads to end and gives it to its next one,
+/// however the thread ended. On Linux and macOS that shows: the same call is at the same
+/// address. (On Windows a stack is a fiber, which is not kept.)
+#[test]
+fn a_store_gives_its_next_thread_the_stack_of_the_last_one_to_end() {
+    let f = fixture();
+    let sum = f.func("sum");
+    // Where `sum` calls `yield` on a new thread of the store.
+    let runs = |thread: &mut Thread| {
+        assert_eq!(thread.call(sum, &[Val::I32(3)]).unwrap(), vec![Val::I32(6)]);
+        f.at.load(Ordering::Relaxed)
+    };
+    let mut first = Thread::new(&f.store).unwrap();
+    let at = runs(&mut first);
+    drop(first);
+
+    type End<'a> = (&'a str, &'a dyn Fn(&mut Thread));
+    let ends: [End; 5] = [
+        ("returned", &|thread| assert_eq!(thread.call(sum, &[Val::I32(2)]).unwrap(), vec![Val::I32(3)])),
+        ("trapped", &|thread| {
+            let err = thread.call(f.func("trap"), &[Val::I32(0)]).unwrap_err();
+            assert_eq!(err.as_trap().unwrap().code(), TrapCode::MemoryOutOfBounds);
+        }),
+        ("was dropped in a call", &|thread| {
+            assert_eq!(thread.start(sum, &[Val::I32(9)]).unwrap(), Progress::Suspended);
+        }),
+        ("panicked", &|thread| {
+            let call = AssertUnwindSafe(|| thread.call(f.func("via-host"), &[Val::I32(2)]));
+            assert!(catch_unwind(call).is_err());
+        }),
+        ("never ran", &|_| ()),
+    ];
+    for (how, end) in ends {
+        let mut thread = Thread::new(&f.store).unwrap();
+        end(&mut thread);
+        drop(thread);
+        let mut next = Thread::new(&f.store).unwrap();
+        let next_at = runs(&mut next);
+        if cfg!(unix) {
+            assert_eq!(next_at, at, "after a thread that {how}");
+        }
+    }
+
+    // One stack is kept, and it is one thread's at a time.
+    let (mut one, mut other) = (Thread::new(&f.store).unwrap(), Thread::new(&f.store).unwrap());
+    assert_eq!(one.start(sum, &[Val::I32(2)]).unwrap(), Progress::Suspended);
+    let one_at = f.at.load(Ordering::Relaxed);
+    assert_eq!(other.start(sum, &[Val::I32(2)]).unwrap(), Progress::Suspended);
+    assert_ne!(f.at.load(Ordering::Relaxed), one_at);
+    assert_eq!(one.resume().unwrap(), Progress::Suspended);
+    assert_eq!(other.resume().unwrap(), Progress::Suspended);
+    assert_eq!(one.resume().unwrap(), Progress::Returned(vec![Val::I32(3)]));
+    assert_eq!(other.resume().unwrap(), Progress::Returned(vec![Val::I32(3)]));
+}
+
 #[test]
 fn a_thread_that_never_ran_costs_no_switch() {
     let f = fixture();
@@ -231,4 +295,75 @@ fn many_threads_are_suspended_at_once() {
             }
         });
     }
+}
+
+// A module of two functions: `truncate` is machine code that sets the processor's rounding
+// mode to "toward zero" and returns, and `divide` is a division, compiled like any other.
+const TRUNCATE: u32 = 0;
+
+struct Modes;
+
+impl FunctionSource for Modes {
+    fn machine_code(&self, func: u32, cx: &MachineCx<'_>) -> Result<Option<MachineCode>, CompileError> {
+        if func != TRUNCATE {
+            return Ok(None);
+        }
+        let bytes: &[u8] = match cx.isa().name() {
+            // movz x9, #0xc0, lsl #16 (`FPCR.RMode` = 0b11); msr fpcr, x9; ret
+            "aarch64" => &[0x09, 0x18, 0xa0, 0xd2, 0x09, 0x44, 0x1b, 0xd5, 0xc0, 0x03, 0x5f, 0xd6],
+            // push 0x7f80 (`MXCSR.RC` = 0b11); ldmxcsr [rsp]; add rsp, 8; ret
+            "x64" => &[0x68, 0x80, 0x7f, 0x00, 0x00, 0x0f, 0xae, 0x14, 0x24, 0x48, 0x83, 0xc4, 0x08, 0xc3],
+            other => return Err(CompileError::Body(format!("no code for {other}"))),
+        };
+        Ok(Some(MachineCode { bytes: bytes.to_vec(), ..MachineCode::default() }))
+    }
+
+    fn body(&self, _: u32, cx: &mut BodyCx<'_, '_, '_>) -> Result<(), CompileError> {
+        let (a, b) = (cx.params()[0], cx.params()[1]);
+        let quotient = cx.builder.ins().fdiv(a, b);
+        cx.return_(&[quotient])
+    }
+}
+
+#[test]
+fn a_thread_has_floating_point_modes_of_its_own() {
+    // A tenth is not a binary fraction: to nearest it is rounded up, toward zero it is cut.
+    let nearest = Val::F64(0x3fb9_9999_9999_999a);
+    let cut = Val::F64(0x3fb9_9999_9999_9999);
+    let here = || Val::F64((black_box(1.0_f64) / black_box(10.0_f64)).to_bits());
+    assert_eq!(here(), nearest);
+
+    let engine = Engine::new(&Config::default()).unwrap();
+    let store = Store::new(&engine);
+    let types = vec![
+        FuncType::new([], []),
+        FuncType::new([ValType::F64, ValType::F64], [ValType::F64]),
+    ];
+    let desc = common::desc(types, &[("truncate", 0), ("divide", 1)]);
+    let module = Module::from_desc(&engine, desc, &Modes).unwrap();
+    let mut first = Thread::new(&store).unwrap();
+    let instance = Instance::new(&store, &module, &[], &mut first).unwrap();
+    let truncate = instance.func(&store, "truncate").unwrap().unwrap();
+    let divide = instance.func(&store, "divide").unwrap().unwrap();
+    let tenth = [Val::F64(1.0_f64.to_bits()), Val::F64(10.0_f64.to_bits())];
+
+    assert_eq!(first.call(divide, &tenth).unwrap(), [nearest]);
+    first.call(truncate, &[]).unwrap();
+    // The mode stayed on the thread's stack: the host thread that ran it has its own.
+    assert_eq!(here(), nearest);
+    assert_eq!(first.call(divide, &tenth).unwrap(), [cut]);
+    // Another thread starts with the modes compiled code assumes, whoever ran before it.
+    let mut second = Thread::new(&store).unwrap();
+    assert_eq!(second.call(divide, &tenth).unwrap(), [nearest]);
+    assert_eq!(first.call(divide, &tenth).unwrap(), [cut]);
+    // And the thread takes its modes to whatever host thread runs it next.
+    let (first, moved) = std::thread::spawn(move || {
+        let quotient = first.call(divide, &tenth).unwrap();
+        (first, quotient)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(moved, [cut]);
+    assert_eq!(here(), nearest);
+    drop(first);
 }

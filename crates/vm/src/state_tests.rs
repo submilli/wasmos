@@ -12,7 +12,7 @@ use super::{DEFAULT_PROCESS_STORE_LIMITS, StoreBudgetLimiter};
 #[test]
 fn a_hold_is_charged_until_the_store_goes_and_refused_past_the_budget() {
     let budget = MemoryBudget::new(64);
-    let mut limiter = StoreBudgetLimiter::new(1, Arc::clone(&budget), DEFAULT_PROCESS_STORE_LIMITS);
+    let limiter = StoreBudgetLimiter::new(1, Arc::clone(&budget), DEFAULT_PROCESS_STORE_LIMITS);
     assert!(limiter.hold(8, "test"));
     assert!(limiter.hold(8, "test"));
     assert_eq!(budget.used(), 16);

@@ -196,6 +196,9 @@ fn run_scenario(host: Arc<Host>, task_size: u64) {
                 .await;
             assert_eq!(os.process_address_space(2), None);
             assert_eq!(host.live_address_spaces(), 1);
+            // It is not unmapped either: it waits, with nothing committed, for the next
+            // process of the Host.
+            assert_eq!(host.pooled_address_spaces(), 1, "the reservation of a process that ended is kept");
             assert_eq!(host.committed_address_space_bytes(), grown.committed_bytes);
             assert_eq!(stats(&os, 1), grown);
 
@@ -212,6 +215,7 @@ fn run_scenario(host: Arc<Host>, task_size: u64) {
     assert_eq!(budget.used(), 0);
     assert_eq!(host.live_address_spaces(), 0, "no reservation outlives its OS");
     assert_eq!(host.committed_address_space_bytes(), 0);
+    assert_eq!(host.pooled_address_spaces(), 0, "the last OS to leave gives the address space back");
 }
 
 #[test]

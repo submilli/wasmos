@@ -13,7 +13,6 @@ use wasm_builders::{WasmMod, op_call, op_i32, op_i64};
 use wasmos_abi::Errno;
 use wasmos_kernel::signal::SIGSEGV;
 use wasmos_vm::{GuestFault, Host, HostConfig, KernelError, Os, OsHandle};
-use wasmtime::Module;
 
 /// An OS of 64 MiB whose command is `wasm`, installed at `name`.
 fn config(wasm: &[u8], name: &str) -> OsConfig {
@@ -111,7 +110,7 @@ fn two_oses_on_one_host_share_compiled_module_and_immutable_linker() {
         .compile(&wasm)
         .unwrap_or_else(|e| panic!("os2.compile: {e:?}"));
     assert!(
-        Module::same(&m1, &m2),
+        m1.id() == m2.id(),
         "two OSes on one Host must share the exact same compiled Module"
     );
     assert_eq!(h1, h2);
@@ -185,7 +184,7 @@ fn host_module_cache_evicts_lru_entries_under_tight_byte_budget() {
     let (mod_a2, _) = host
         .compile(&wasm_a)
         .unwrap_or_else(|e| panic!("hit A: {e:?}"));
-    assert!(Module::same(&mod_a1, &mod_a2));
+    assert!(mod_a1.id() == mod_a2.id());
     assert_eq!(host.module_cache_stats().hits, 1);
 
     // Compiling C must evict B while keeping A cached within `budget_bytes`.
@@ -202,7 +201,7 @@ fn host_module_cache_evicts_lru_entries_under_tight_byte_budget() {
     let (mod_a3, _) = host
         .compile(&wasm_a)
         .unwrap_or_else(|e| panic!("still hit A: {e:?}"));
-    assert!(Module::same(&mod_a1, &mod_a3));
+    assert!(mod_a1.id() == mod_a3.id());
     assert_eq!(host.module_cache_stats().hits, 2);
     assert_eq!(host.module_cache_stats().misses, 3);
 

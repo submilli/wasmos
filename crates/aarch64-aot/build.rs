@@ -2,10 +2,10 @@
 //! the compiled-module cache can never serve the output of a different translator.
 //!
 //! The engine's version, Cranelift settings and configuration are covered separately by the
-//! engine's own compatibility hash. What that hash cannot see is hashed here: this crate's
-//! sources, the instruction decoder it shares with the reference executor, which also runs some instructions for translated code (`wasmos-aarch64`), the ABI crate
-//! (the syscall table the imports are chosen from, the kernel block layout), and the patches to
-//! the vendored engine, which keep its version number.
+//! engine's own fingerprint. What that cannot see is hashed here: this crate's sources, the
+//! instruction decoder it shares with the reference executor, which also runs some
+//! instructions for translated code (`wasmos-aarch64`), and the ABI crate (the syscall table
+//! the imports are chosen from, the kernel block layout).
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 /// Relative to this crate. All but the first are absent when the crate is built outside the
 /// repository; then the crate's own sources are all there is to hash.
-const INPUTS: [&str; 4] = ["src", "../aarch64/src", "../abi/src", "../../patches"];
+const INPUTS: [&str; 3] = ["src", "../aarch64/src", "../abi/src"];
 
 fn collect(path: &Path, out: &mut Vec<PathBuf>) {
     match std::fs::read_dir(path) {

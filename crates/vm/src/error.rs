@@ -6,10 +6,10 @@
 //!   Inside a running OS, guest faults never escape the scheduler — they become a fatal signal or
 //!   an `Errno` for that process. They surface in [`KernelError::Guest`] only when compiling or
 //!   booting the main process's initial image, before the vCPUs start.
-//! - [`KernelBug`]: broken kernel/VM invariant, host provider failure, internal Wasmtime bug, or
+//! - [`KernelBug`]: broken kernel/VM invariant, host provider failure, internal bug of the Wasm engine, or
 //!   a panic. Ends the current OS run with [`OsOutcome::Faulted`] without affecting other OSes.
 //!
-//! Blanket `From<wasmtime::Error>` conversions are intentionally absent so every Wasmtime error
+//! Blanket conversions from the engine's error are intentionally absent so every engine error
 //! must be explicitly classified at its call site.
 
 #![forbid(unsafe_code)]
@@ -244,7 +244,7 @@ impl fmt::Display for GuestFault {
 
 impl std::error::Error for GuestFault {}
 
-/// Internal kernel/VM invariant violation, host provider error, or internal Wasmtime bug
+/// Internal kernel/VM invariant violation, host provider error, or internal bug of the Wasm engine
 /// (`docs/arch.md` §3.5).
 #[derive(Debug)]
 pub enum KernelBug {
@@ -252,8 +252,8 @@ pub enum KernelBug {
     Invariant(&'static str),
     /// Host capability/provider failure (e.g. host CSPRNG failure, engine/cache creation error).
     Host(String),
-    /// Unexpected internal error or `WasmtimeBug` reported by Wasmtime.
-    Engine(wasmtime::Error),
+    /// Unexpected internal error of the Wasm engine.
+    Engine(wasmos_wasm_engine::Error),
     /// A panic, caught at the boundary of the task of the OS it happened in (`docs/arch.md`
     /// §13.3): which task, and the panic's message.
     Panic(String),
@@ -264,7 +264,7 @@ impl fmt::Display for KernelBug {
         match self {
             Self::Invariant(msg) => write!(f, "kernel invariant violated: {msg}"),
             Self::Host(msg) => write!(f, "host failure: {msg}"),
-            Self::Engine(e) => write!(f, "internal engine error: {e:#}"),
+            Self::Engine(e) => write!(f, "internal engine error: {e}"),
             Self::Panic(reason) => f.write_str(reason),
         }
     }

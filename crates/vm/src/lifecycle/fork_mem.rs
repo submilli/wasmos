@@ -24,13 +24,13 @@ use wasmos_kernel::mem::{GuestMem, PagePerm};
 use wasmos_kernel::mm::{ForkCopyVma, ForkSharedObjectVma, ForkZeroVma};
 #[cfg(doc)]
 use wasmos_kernel::mm::AddressSpace;
-use wasmtime::{Memory, Store};
+use wasmos_wasm_engine::Memory;
+use crate::proc_store::Store;
 
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::VmResult;
 use crate::guest_mem::{GuestView, ProcMem, committed_runs};
 use crate::memory::WASM_PAGE_SIZE;
-use crate::state::StoreData;
 
 fn copy_failed(err: Errno) -> GuestFault {
     if err == Errno::Enomem {
@@ -42,7 +42,7 @@ fn copy_failed(err: Errno) -> GuestFault {
 
 /// The parent's memory, which stays untouched except for access the copy takes and gives back.
 pub(super) fn parent_view(
-    store: &Store<StoreData>,
+    store: &Store,
     mem: Memory,
 ) -> Result<GuestView<'_>, KernelBug> {
     GuestView::new(store, mem).ok_or(KernelBug::Invariant(
@@ -54,7 +54,7 @@ pub(super) fn parent_view(
 /// instantiating the child's Wasm module(s).
 pub(super) fn back_child_private_vmas(
     copy_vmas: &[ForkCopyVma],
-    child_store: &mut Store<StoreData>,
+    child_store: &mut Store,
     child_mem: Memory,
 ) -> VmResult<()> {
     let mut child = ProcMem::new(child_store, child_mem)?;
@@ -104,7 +104,7 @@ fn copy_run(
 pub(super) fn copy_private_vmas(
     parent: &GuestView<'_>,
     copy_vmas: &[ForkCopyVma],
-    child_store: &mut Store<StoreData>,
+    child_store: &mut Store,
     child_mem: Memory,
     may_be_touched_by_instantiation: impl Fn(u64) -> bool,
 ) -> VmResult<()> {
@@ -142,7 +142,7 @@ pub(super) fn copy_private_vmas(
 /// - aliases each shared-object VMA in `shared_objects` at the same address and protection
 ///   without copying (`docs/arch.md` §7.1, §11.4; `docs/arch-plan.md` M6-03).
 pub(super) fn finish_child_memory(
-    child_store: &mut Store<StoreData>,
+    child_store: &mut Store,
     child_mem: Memory,
     null_page: PagePerm,
     copy_vmas: &[ForkCopyVma],

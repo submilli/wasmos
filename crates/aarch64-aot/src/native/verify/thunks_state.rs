@@ -1,7 +1,7 @@
 //! Abstract state for verifying the entry and helper thunks (`thunks`).
 //!
-//! Tracks pointer provenance (`VMContext`, `VMStoreContext`, linear memory, code directory,
-//! globals), stack-limit and guest-SP proofs, host frame slots, callee-saved registers,
+//! Tracks pointer provenance (the instance's context, the thread's, linear memory, the code
+//! directory, the register file), stack-limit and guest-SP proofs, host frame slots, callee-saved registers,
 //! `FPCR` mode, and host stack discipline across the thunk's control-flow graph.
 
 use crate::native::{slot, Helper};
@@ -17,24 +17,22 @@ pub enum ThunkKind {
     Helper(Helper),
 }
 
-/// Where the engine keeps a table's definition (offsets in bytes).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ThunkTable {
-    pub at: u32,
-    pub imported: bool,
-    pub base: u32,
-    pub length: u32,
-}
-
 /// Where the engine keeps what a thunk reads and writes (offsets in bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThunkVm<'a> {
+    /// From the first global of the register file to each, by its index in the module.
     pub globals: &'a [u32],
-    pub imported: Option<u32>,
-    pub code_directory: Option<ThunkTable>,
+    /// In the instance's context: the word that holds where the register file's first
+    /// global is in a thread's block.
+    pub first_global: u32,
+    /// In the thread's context: the address of its block of globals.
+    pub block: u32,
+    /// In the instance's context: the address of the code directory's slots, and in the
+    /// next word the address of how many there are.
+    pub code_directory: Option<u32>,
+    /// In the instance's context: the address of the memory's bytes.
     pub memory: u32,
-    pub memory_base: u32,
-    pub store: u32,
+    /// In the thread's context.
     pub epoch: u32,
     pub deadline: u32,
     pub stack_limit: u32,
@@ -49,33 +47,30 @@ pub(super) enum Val {
     Any,
     /// A known 64-bit constant (built by `movz`/`movk`).
     Const(u64),
-    /// Trusted `VMContext` pointer.
+    /// The instance's context, as the engine passed it.
     VmCtx,
-    /// `VMContext + offset` (disambiguated on dereference or further addition).
-    VmCtxOff(u32),
-    /// Base address of the first defined global in the register file.
+    /// The thread's context, as the engine passed it.
+    Thread,
+    /// The address of the thread's block of globals (`*[Thread + block]`).
+    Block,
+    /// Where the register file's first global is in such a block
+    /// (`*[VmCtx + first_global]`).
+    FileOffset,
+    /// The address of the first global of the thread's register file (`Block + FileOffset`).
     Globals,
-    /// `Globals + delta`, pointing at a single global.
-    GlobalPtr(u32),
-    /// Trusted `VMStoreContext` pointer (`*[VMContext + store]`).
-    StoreCtx,
-    /// Trusted `VMMemoryDefinition` pointer (`*[VMContext + memory]`).
-    MemDef,
-    /// Base address of linear memory (`*[MemDef + memory_base]`).
+    /// Base address of linear memory (`*[VmCtx + memory]`).
     MemBase,
-    /// Address of the engine's epoch counter (`*[VMContext + epoch]`).
+    /// Address of the engine's epoch counter (`*[Thread + epoch]`).
     EpochPtr,
-    /// Trusted `VMTableDefinition` pointer for the code directory.
-    TableDef,
-    /// Code directory base pointer (`*[TableDef + base]`).
+    /// Code directory base pointer (`*[VmCtx + code_directory]`).
     CodeDirBase,
-    /// Code directory length (`*[TableDef + length]`).
+    /// The address of the code directory's length (`*[VmCtx + code_directory + 8]`).
+    CodeDirLenPtr,
+    /// Code directory length (`*[CodeDirLenPtr]`).
     CodeDirLen,
     /// `CodeDirLen - 1` (`u64::MAX` when empty).
     CodeDirLast,
-    /// Engine epoch deadline (`*[StoreCtx + deadline]`).
-    Deadline,
-    /// Engine host stack limit (`*[StoreCtx + stack_limit]`).
+    /// Engine host stack limit (`*[Thread + stack_limit]`).
     StackLimit,
     /// `StackLimit + reserve`: valid as `slot::LIMIT` once `sp - headroom >= StackLimit + reserve`.
     ReserveLimit(u64),
@@ -180,7 +175,7 @@ impl ThunkState {
         match kind {
             ThunkKind::Enter | ThunkKind::Run => {
                 x[2] = Val::VmCtx;
-                x[3] = Val::EntryReg(3);
+                x[3] = Val::Thread;
                 x[4] = Val::EntryReg(4);
                 for r in 19..=28_u8 {
                     if let Some(cell) = x.get_mut(usize::from(r)) {
@@ -229,8 +224,8 @@ impl ThunkState {
                     }
                 };
                 set(&mut slots, slot::VMCTX, Val::VmCtx);
-                set(&mut slots, slot::EPOCH, Val::EpochPtr);
-                set(&mut slots, slot::DEADLINE, Val::Deadline);
+                set(&mut slots, slot::GLOBALS, Val::Globals);
+                set(&mut slots, slot::THREAD, Val::Thread);
                 set(&mut slots, slot::LIMIT, Val::CheckedLimit);
                 set(&mut slots, slot::MEM, Val::MemBase);
                 set(&mut slots, slot::HOST_FPCR, Val::HostFpcr);
@@ -328,8 +323,8 @@ impl ThunkState {
         let mut slots = [Val::Any; slot::COUNT as usize];
         for keep in [
             slot::VMCTX,
-            slot::EPOCH,
-            slot::DEADLINE,
+            slot::GLOBALS,
+            slot::THREAD,
             slot::LIMIT,
             slot::MEM,
             slot::HOST_FPCR,
@@ -363,8 +358,18 @@ impl ThunkState {
         let mut x = [Val::Any; 31];
         x[29] = Val::FramePtr;
         let mut slots = [Val::Any; slot::COUNT as usize];
-        // The helper may move the deadline or grow the code directory, so those must be reloaded.
-        for keep in [slot::VMCTX, slot::EPOCH, slot::LIMIT, slot::MEM, slot::HOST_FPCR, slot::RETURN, slot::HELPERS, slot::BAIL] {
+        // The helper may grow the code directory, so that must be reloaded.
+        for keep in [
+            slot::VMCTX,
+            slot::GLOBALS,
+            slot::THREAD,
+            slot::LIMIT,
+            slot::MEM,
+            slot::HOST_FPCR,
+            slot::RETURN,
+            slot::HELPERS,
+            slot::BAIL,
+        ] {
             if let (Some(dst), Some(&src)) = (slots.get_mut(usize::from(keep)), self.slots.get(usize::from(keep))) {
                 *dst = src;
             }

@@ -2,7 +2,7 @@
 //!
 //! Parses `dylink.0` and `"name"` custom sections and resolves shared-library paths
 //! (`DT_NEEDED`, `RPATH`/`RUNPATH` `$ORIGIN`, `LD_LIBRARY_PATH`, system lib dirs)
-//! without depending on Wasmtime.
+//! without depending on the engine.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

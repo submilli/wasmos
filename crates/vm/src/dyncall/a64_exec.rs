@@ -22,32 +22,43 @@ use wasmos_aarch64::decode::{Op, decode_word, vbit, xbit};
 use wasmos_aarch64::{Cpu, Event, Fault};
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::{SIGILL, SIGSEGV, SIGTRAP};
-use wasmtime::{Caller, Func, Store};
+use wasmos_wasm_engine::{Func, FuncType, ValType};
+
+use crate::proc_store::{Caller, Store, host_func_raw, raw_words};
 
 use super::bus::GuestBus;
 use super::proc_mem;
 use crate::dyn_code::with_code;
-use crate::fault::HostTrap;
-use crate::state::{StoreData, caller_task};
+use crate::fault::{ExecResult, HostTrap, VmResult, classify_resource_error};
+use crate::proc_store::caller_task;
 
 /// The function `submilli.__a64_exec` is bound to in `store`.
-pub(crate) fn bind(store: &mut Store<StoreData>) -> Func {
-    Func::wrap(store, exec)
+pub(crate) fn bind(store: &Store) -> VmResult<Func> {
+    let ty = FuncType::new([ValType::I64, ValType::I32, ValType::I64, ValType::I64], [ValType::I64]);
+    host_func_raw(store, ty, |caller, slots| {
+        let [state, word, x1, x2] = raw_words(slots);
+        // An `i32` is the low half of its slot.
+        let word = u32::try_from(word & 0xffff_ffff).unwrap_or(0);
+        let result = exec(caller, state, word, x1, x2)?;
+        if let Some(slot) = slots.first_mut() {
+            slot.set_u64(result);
+        }
+        Ok(())
+    })
+    .map_err(classify_resource_error)
 }
 
 fn fault(sig: u8, addr: Option<u64>, what: String) -> HostTrap {
     HostTrap::A64Fault { sig, addr, what }
 }
 
-fn exec(mut caller: Caller<'_, StoreData>, state: i64, word: i32, x1: i64, x2: i64) -> wasmtime::Result<i64> {
-    let (os, pid, _) = caller_task(&caller);
-    let state = state.cast_unsigned();
-    let word = word.cast_unsigned();
+fn exec(caller: &mut Caller<'_, '_>, state: u64, word: u32, x1: u64, x2: u64) -> ExecResult<u64> {
+    let (os, pid, _) = caller_task(caller);
     super::a64_profile::record(word);
     let inst = decode_word(word);
     if inst.op == Op::IcIvau {
-        let line = x1.cast_unsigned() & !(ICACHE_LINE.wrapping_sub(1));
-        with_code(&mut caller, |code| code.line_changed(line, line.saturating_add(ICACHE_LINE)));
+        let line = x1 & !(ICACHE_LINE.wrapping_sub(1));
+        with_code(caller, |code| code.line_changed(line, line.saturating_add(ICACHE_LINE)));
         return Ok(0);
     }
     let (uses, defs) = inst.uses_defs();
@@ -56,7 +67,7 @@ fn exec(mut caller: Caller<'_, StoreData>, state: i64, word: i32, x1: i64, x2: i
 
     let mut cpu = Cpu::new(0);
     {
-        let mem = proc_mem(&mut caller, &os, pid)?;
+        let mem = proc_mem(caller, &os, pid)?;
         for reg in (0..32_u8).filter(|&reg| uses & vbit(reg) != 0) {
             let mut bytes = [0_u8; 16];
             mem.read_into(slot(reg), &mut bytes).map_err(|_| refused("load"))?;
@@ -64,20 +75,20 @@ fn exec(mut caller: Caller<'_, StoreData>, state: i64, word: i32, x1: i64, x2: i
         }
     }
     // `Rm` first: where the two fields name one register, the instruction reads `Rn`.
-    cpu.set_x(inst.rm, x2.cast_unsigned());
+    cpu.set_x(inst.rm, x2);
     if uses & xbit(inst.rn) != 0 {
-        cpu.set_x(inst.rn, x1.cast_unsigned());
+        cpu.set_x(inst.rn, x1);
     }
-    let mut bus = GuestBus::new(proc_mem(&mut caller, &os, pid)?, &*os.clock);
+    let mut bus = GuestBus::new(proc_mem(caller, &os, pid)?, &*os.clock);
     wasmos_aarch64::step(&mut cpu, &mut bus, word).map_err(|event| match event {
         Event::Fault(Fault::Load { addr }) => fault(SIGSEGV, Some(addr), format!("load at {addr:#x} refused")),
         Event::Fault(Fault::Store { addr }) => fault(SIGSEGV, Some(addr), format!("store at {addr:#x} refused")),
-        Event::Brk => fault(SIGTRAP, None, format!("brk #{}, pc {:#x}", inst.imm, x1.cast_unsigned())),
+        Event::Brk => fault(SIGTRAP, None, format!("brk #{}, pc {:#x}", inst.imm, x1)),
         _ => fault(SIGILL, None, format!("illegal instruction {word:#010x}")),
     })?;
-    let mut mem = proc_mem(&mut caller, &os, pid)?;
+    let mut mem = proc_mem(caller, &os, pid)?;
     for reg in (0..32_u8).filter(|&reg| defs & vbit(reg) != 0) {
         mem.write_bytes(slot(reg), &cpu.vregs().get(reg).to_le_bytes()).map_err(|_| refused("store"))?;
     }
-    Ok(cpu.x(inst.rd).cast_signed())
+    Ok(cpu.x(inst.rd))
 }

@@ -2,8 +2,8 @@
 //!
 //! `verify::verify_thunk` proves their host-safety invariants independently of the emitter;
 //! this module tests their functional register-shuffling behaviour on the executor: every
-//! register of the thread gets from the module's globals to where the guest's code has it
-//! and back, the registers the engine's convention has a callee keep come back as they
+//! register of the thread gets from the thread's globals to where the guest's code has it
+//! and back (through the engine's two contexts, which the fixture keeps apart), the registers the engine's convention has a callee keep come back as they
 //! were, and the host's stack is where it was.
 #![allow(clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
@@ -12,20 +12,29 @@ use std::collections::HashMap;
 use wasmos_aarch64::encode::asm;
 use wasmos_aarch64::{step, Bus, BusFault, Cpu};
 
-use super::{enter, helper, run as run_thunk, Vm, DEFAULT_NAN, FRAME, HEADROOM, RESERVE};
+use super::{enter, run as run_thunk, Vm, DEFAULT_NAN, FRAME, HEADROOM, RESERVE};
 use crate::decode::{Reg, SP};
 use crate::lower::Layout;
 use crate::native::buffer::{Blob, Callee, Helper, Trap};
 use crate::native::plan::{Home, Regs};
 use crate::native::{slot, Host};
 
+/// When `run` goes on in the code and when it gives up to the engine, and the thunks of
+/// the helpers, on the same fixture.
+#[path = "thunk_deadline_tests.rs"]
+mod deadline_tests;
+#[path = "thunk_helper_tests.rs"]
+mod helper_tests;
+
 pub(super) const HOST: Host = Host { address_bits: 38, lse: true };
 /// Where the thunk returns to.
 pub(super) const RETURN: u64 = 0x7777_0000;
 pub(super) const CODE: u64 = 0x10_0000;
+/// The two contexts the engine calls a function with, the thread's block of globals, and
+/// the engine's epoch counter: four places.
 pub(super) const VMCTX: u64 = 0x2000_0000;
-pub(super) const DEFINITION: u64 = 0x2100_0000;
-pub(super) const STORE: u64 = 0x2200_0000;
+pub(super) const BLOCK: u64 = 0x2100_0000;
+pub(super) const THREAD: u64 = 0x2200_0000;
 pub(super) const EPOCH: u64 = 0x2300_0000;
 pub(super) const MEMORY: u64 = 0x40_0000_0000;
 pub(super) const LIMIT: u64 = 0x3000_0000;
@@ -79,9 +88,11 @@ impl Bus for Memory {
     }
 }
 
+/// The register file one global after the other from its first, and words of the two
+/// contexts that no offset of the one is also an offset of the other's.
 pub(super) fn vm() -> Vm {
-    let globals = (0..Layout::GLOBAL_END).map(|index| 0x400 + 16 * index).collect();
-    Vm { globals, imported: None, code_directory: None, memory: 0x40, memory_base: 8, store: 0x48, epoch: 0x50, deadline: 0x10, stack_limit: 0x18 }
+    let globals = (0..Layout::GLOBAL_END).map(|index| 16 * index.saturating_sub(Layout::FIRST_DEFINED_GLOBAL)).collect();
+    Vm { globals, first_global: 0x60, block: 0x38, code_directory: None, memory: 0x40, epoch: 0x28, deadline: 0x30, stack_limit: 0 }
 }
 
 pub(super) fn regs() -> Regs {
@@ -91,24 +102,39 @@ pub(super) fn regs() -> Regs {
 /// What the engine keeps, as [`vm`] says where.
 pub(super) fn engine(vm: &Vm) -> Memory {
     let mut memory = Memory::default();
-    memory.write(VMCTX + u64::from(vm.memory), DEFINITION);
-    memory.write(DEFINITION + u64::from(vm.memory_base), MEMORY);
-    memory.write(VMCTX + u64::from(vm.store), STORE);
-    memory.write(VMCTX + u64::from(vm.epoch), EPOCH);
-    memory.write(STORE + u64::from(vm.deadline), DEADLINE);
-    memory.write(STORE + u64::from(vm.stack_limit), LIMIT);
-    if let Some(import) = vm.imported {
-        memory.write(VMCTX + u64::from(import), IMPORTED);
-    }
+    memory.write(VMCTX + u64::from(vm.memory), MEMORY);
+    memory.write(VMCTX + u64::from(vm.first_global), file(vm));
+    memory.write(THREAD + u64::from(vm.block), BLOCK);
+    memory.write(THREAD + u64::from(vm.epoch), EPOCH);
+    memory.write(THREAD + u64::from(vm.deadline), DEADLINE);
+    memory.write(THREAD + u64::from(vm.stack_limit), LIMIT);
     memory
 }
 
-/// Where an object's module finds the register file it imports.
-pub(super) const IMPORTED: u64 = 0x2400_0000;
+/// Where the register file's first global is in a thread's block, which the instance's
+/// context says: never at the start of the block, and elsewhere for a context that says it
+/// in another word.
+pub(super) fn file(vm: &Vm) -> u64 {
+    0x300 + 16 * u64::from(vm.first_global)
+}
 
+/// The address of the thread's global `index`.
 pub(super) fn global(vm: &Vm, index: u32) -> u64 {
-    let base = if vm.imported.is_some() { IMPORTED } else { VMCTX };
-    base + u64::from(vm.globals[index as usize])
+    BLOCK + file(vm) + u64::from(vm.globals[index as usize])
+}
+
+/// A function of the engine's convention is called: the two contexts.
+pub(super) fn called(cpu: &mut Cpu) {
+    cpu.set_x(2, VMCTX);
+    cpu.set_x(3, THREAD);
+}
+
+/// What the entry thunk left in the frame for the helpers' thunks: the two contexts and
+/// where the thread has the register file.
+pub(super) fn entered(vm: &Vm, frame: u64, memory: &mut Memory) {
+    memory.write(slot_at(frame, slot::VMCTX), VMCTX);
+    memory.write(slot_at(frame, slot::THREAD), THREAD);
+    memory.write(slot_at(frame, slot::GLOBALS), global(vm, Layout::FIRST_DEFINED_GLOBAL));
 }
 
 /// The values of a thread's registers: a different set for each `seed`.
@@ -180,7 +206,7 @@ impl Thread {
         }
     }
 
-    pub(super) fn assert_in_code(&self, regs: &Regs, frame: u64, cpu: &Cpu, memory: &Memory) {
+    pub(super) fn assert_in_code(&self, vm: &Vm, regs: &Regs, frame: u64, cpu: &Cpu, memory: &Memory) {
         for reg in (0..31).chain([SP]) {
             match regs.home(reg) {
                 Home::Reg(host) => assert_eq!(cpu.x(host), self.x(reg), "x{reg}"),
@@ -195,9 +221,12 @@ impl Thread {
         for (_, slot, value) in self.others() {
             assert_eq!(memory.read(slot_at(frame, slot)), value, "slot {slot}");
         }
-        // What the code relies on besides: the memory, the deadline, the model's `FPCR`.
+        // What the code and the helpers' thunks rely on besides: the memory, the two
+        // contexts, where the thread has the register file, the model's `FPCR`.
         assert_eq!(cpu.x(regs.mem), MEMORY);
-        assert_eq!(memory.read(slot_at(frame, slot::DEADLINE)), DEADLINE);
+        assert_eq!(memory.read(slot_at(frame, slot::VMCTX)), VMCTX);
+        assert_eq!(memory.read(slot_at(frame, slot::THREAD)), THREAD);
+        assert_eq!(memory.read(slot_at(frame, slot::GLOBALS)), global(vm, Layout::FIRST_DEFINED_GLOBAL));
         assert_eq!(cpu.fpcr(), GUEST_FPCR);
     }
 }
@@ -263,7 +292,7 @@ fn entering_loads_the_registers_and_leaving_stores_them() {
     let (mut cpu, mut memory) = (host(), engine(&vm));
     let (before, after) = (Thread(1), Thread(2));
     before.to_globals(&vm, &mut memory);
-    cpu.set_x(2, VMCTX);
+    called(&mut cpu);
     cpu.set_x(4, 0x40_1000);
     let frame = STACK - 16;
     let mut calls = 0;
@@ -273,14 +302,14 @@ fn entering_loads_the_registers_and_leaving_stores_them() {
         calls += 1;
         if calls == 1 {
             assert_eq!((cpu.x(29), cpu.x(regs.t0)), (frame, 0x40_1000));
-            before.assert_in_code(&regs, frame, cpu, memory);
+            before.assert_in_code(&vm, &regs, frame, cpu, memory);
             // The guest's code ran, and returns an address. The deadline has not come, so
             // the thunk goes on there in the code, with the registers where they are.
             after.to_code(&regs, frame, cpu, memory);
             cpu.set_x(regs.t0, 0x40_2000);
         } else {
             assert_eq!((cpu.x(29), cpu.x(regs.t0)), (frame, 0x40_2000));
-            after.assert_in_code(&regs, frame, cpu, memory);
+            after.assert_in_code(&vm, &regs, frame, cpu, memory);
             // Now it has: the loop of `__a64_enter` takes the next address.
             memory.write(EPOCH, DEADLINE);
             cpu.set_x(regs.t0, 0x40_3000);
@@ -296,36 +325,6 @@ fn entering_loads_the_registers_and_leaving_stores_them() {
     for reg in 8..=15 {
         assert_eq!(cpu.vregs().get(reg) as u64, 0xbbbb_0000 + u64::from(reg), "d{reg}");
     }
-}
-
-/// Between two runs of the code the thunk reads the deadline again, as the engine may have
-/// moved it, and the `fork` unwind ends the loop whatever the deadline.
-#[test]
-fn going_on_reads_the_deadline_again_and_unwound_ends_it() {
-    let (regs, vm) = (regs(), vm());
-    let blob = run_thunk(&regs, &vm, HOST).unwrap_or_else(|| panic!("no thunk"));
-    let (mut cpu, mut memory) = (host(), engine(&vm));
-    let thread = Thread(3);
-    thread.to_globals(&vm, &mut memory);
-    cpu.set_x(2, VMCTX);
-    cpu.set_x(4, 0x40_1000);
-    let frame = STACK - 16;
-    let mut calls = 0;
-    let end = run(&blob, &mut cpu, &mut memory, |_, cpu, memory| {
-        calls += 1;
-        if calls == 1 {
-            memory.write(STORE + u64::from(vm.deadline), DEADLINE + 5);
-            cpu.set_x(regs.t0, 0x40_2000);
-        } else {
-            assert_eq!(cpu.x(regs.t0), 0x40_2000);
-            assert_eq!(memory.read(slot_at(frame, slot::DEADLINE)), DEADLINE + 5);
-            cpu.set_x(regs.t0, crate::lower::UNWOUND);
-        }
-        true
-    });
-    assert_eq!((end, calls), (End::Returned, 2));
-    thread.assert_in_globals(&vm, &memory);
-    assert_eq!((cpu.x(2), cpu.x(SP), cpu.fpcr()), (crate::lower::UNWOUND, STACK, HOST_FPCR));
 }
 
 /// Where the code's call of nothing but the thunk returns to.
@@ -345,7 +344,7 @@ fn the_code_drops_its_records_and_goes_on_from_the_thunk() {
     let (mut cpu, mut memory) = (host(), engine(&vm));
     let (before, after) = (Thread(5), Thread(6));
     before.to_globals(&vm, &mut memory);
-    cpu.set_x(2, VMCTX);
+    called(&mut cpu);
     cpu.set_x(4, 0x40_1000);
     let frame = STACK - 16;
     let mut calls = 0;
@@ -368,7 +367,7 @@ fn the_code_drops_its_records_and_goes_on_from_the_thunk() {
             cpu.set_pc(cpu.pc() - 4);
         } else {
             assert_eq!(cpu.x(regs.t0), 0x40_2000);
-            after.assert_in_code(&regs, frame, cpu, memory);
+            after.assert_in_code(&vm, &regs, frame, cpu, memory);
             cpu.set_x(regs.t0, crate::lower::UNWOUND);
         }
         true
@@ -395,7 +394,7 @@ fn deep_in_the_host_stack_the_code_gets_its_headroom_or_none() {
         Thread(1).to_globals(&vm, &mut memory);
         let base = LIMIT + room;
         cpu.set_x(SP, base + u64::from(FRAME) + 16);
-        cpu.set_x(2, VMCTX);
+        called(&mut cpu);
         let mut found = None;
         let end = run(&blob, &mut cpu, &mut memory, |_, cpu, memory| {
             found = Some(memory.read(slot_at(cpu.x(29), slot::LIMIT)));
@@ -419,84 +418,16 @@ fn a_stack_pointer_outside_the_process_or_a_full_host_stack_does_not_enter() {
         let (mut cpu, mut memory) = (host(), engine(&vm));
         Thread(1).to_globals(&vm, &mut memory);
         memory.write(global(&vm, Layout::x_global(SP)), outside);
-        cpu.set_x(2, VMCTX);
+        called(&mut cpu);
         cpu.set_x(4, 0x40_1000);
         let end = run(&blob, &mut cpu, &mut memory, |_, _, _| false);
         assert_eq!(end, End::Called(Callee::Compiled(Helper::Fallback)), "{outside:#x}");
-        assert_eq!((cpu.x(2), cpu.x(4), cpu.x(SP), cpu.x(30)), (VMCTX, 0x40_1000, STACK, RETURN), "{outside:#x}");
+        assert_eq!((cpu.x(2), cpu.x(3), cpu.x(4)), (VMCTX, THREAD, 0x40_1000), "{outside:#x}");
+        assert_eq!((cpu.x(SP), cpu.x(30)), (STACK, RETURN), "{outside:#x}");
     }
     let (mut cpu, mut memory) = (host(), engine(&vm));
     Thread(1).to_globals(&vm, &mut memory);
-    memory.write(STORE + u64::from(vm.stack_limit), STACK);
-    cpu.set_x(2, VMCTX);
+    memory.write(THREAD + u64::from(vm.stack_limit), STACK);
+    called(&mut cpu);
     assert_eq!(run(&blob, &mut cpu, &mut memory, |_, _, _| false), End::Trapped(Trap::Stack));
-}
-
-#[test]
-fn a_helper_is_called_with_the_registers_stored_and_returns_with_them_loaded() {
-    let (regs, vm) = (regs(), vm());
-    for which in [Helper::Fallback, Helper::Poll, Helper::Fault, Helper::Trap, Helper::Syscall, Helper::IcIvau] {
-        let blob = helper(&regs, &vm, HOST, which).unwrap_or_else(|| panic!("no thunk"));
-        let (mut cpu, mut memory) = (host(), engine(&vm));
-        let (before, after) = (Thread(3), Thread(4));
-        // In the guest's code: its frame, and two records on the host stack below it.
-        let frame = STACK - 16;
-        let stack = frame - u64::from(FRAME) - 32;
-        cpu.set_x(29, frame);
-        cpu.set_x(SP, stack);
-        cpu.set_fpcr(GUEST_FPCR);
-        memory.write(slot_at(frame, slot::VMCTX), VMCTX);
-        memory.write(slot_at(frame, slot::MEM), MEMORY);
-        memory.write(slot_at(frame, slot::HOST_FPCR), HOST_FPCR);
-        memory.write(slot_at(frame, slot::ADDR), 0xdead_0000);
-        cpu.set_x(regs.mem, MEMORY);
-        before.to_code(&regs, frame, &mut cpu, &mut memory);
-        cpu.set_x(regs.t0, 0x40_1000);
-        let end = run(&blob, &mut cpu, &mut memory, |callee, cpu, memory| {
-            assert_eq!(callee, Callee::Compiled(which));
-            before.assert_in_globals(&vm, memory);
-            let want_fpcr = if which == Helper::Syscall { GUEST_FPCR } else { HOST_FPCR };
-            assert_eq!((cpu.x(2), cpu.x(3), cpu.x(4), cpu.fpcr()), (VMCTX, VMCTX, 0x40_1000, want_fpcr));
-            if matches!(which, Helper::Fault | Helper::Trap) {
-                assert_eq!(cpu.x(5), 0xdead_0000);
-            }
-            assert_eq!(cpu.x(SP), stack - 16);
-            // The function changed the thread, and returns an address.
-            after.to_globals(&vm, memory);
-            cpu.set_x(2, 0x40_2000);
-            true
-        });
-        assert_eq!(end, End::Returned, "{which:?}");
-        after.assert_in_code(&regs, frame, &cpu, &memory);
-        assert_eq!((cpu.x(regs.t0), cpu.x(SP), cpu.x(29)), (0x40_2000, stack, frame), "{which:?}");
-    }
-}
-
-#[test]
-fn a_helper_that_leaves_the_stack_pointer_outside_the_process_bails_out() {
-    let (regs, vm) = (regs(), vm());
-    let blob = helper(&regs, &vm, HOST, Helper::Syscall).unwrap_or_else(|| panic!("no thunk"));
-    for bad_sp in [0, 8, 0xffff, (1 << 38) + 0x1_0000, u64::MAX] {
-        let (mut cpu, mut memory) = (host(), engine(&vm));
-        let frame = STACK - 16;
-        cpu.set_x(29, frame);
-        cpu.set_x(SP, frame - u64::from(FRAME) - 32);
-        cpu.set_fpcr(GUEST_FPCR);
-        memory.write(slot_at(frame, slot::VMCTX), VMCTX);
-        memory.write(slot_at(frame, slot::MEM), MEMORY);
-        memory.write(slot_at(frame, slot::HOST_FPCR), HOST_FPCR);
-        memory.write(slot_at(frame, slot::BAIL), RETURN);
-        cpu.set_x(regs.mem, MEMORY);
-        Thread(3).to_code(&regs, frame, &mut cpu, &mut memory);
-        let end = run(&blob, &mut cpu, &mut memory, |_, cpu, memory| {
-            memory.write(global(&vm, Layout::x_global(SP)), bad_sp);
-            cpu.set_x(2, 0x40_2000);
-            true
-        });
-        assert_eq!(end, End::Returned, "{bad_sp:#x}");
-        assert_eq!(cpu.x(SP), frame - u64::from(FRAME), "{bad_sp:#x}");
-        assert_eq!(memory.read(slot_at(frame, slot::ADDR)), bad_sp, "{bad_sp:#x}");
-        assert_eq!(cpu.x(regs.t0), 0x40_2000, "{bad_sp:#x}");
-        assert_eq!(cpu.fpcr(), GUEST_FPCR, "{bad_sp:#x}");
-    }
 }

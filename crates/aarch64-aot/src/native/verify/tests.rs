@@ -280,15 +280,17 @@ fn the_frame_has_slots_of_the_guests_and_of_the_engines() {
     assert_eq!(ends(asm::stur(3, 29, slot::offset(slot::GUEST))), None);
     assert_eq!(ends(asm::ldur(3, 29, slot::offset(slot::COUNT - 1))), None);
     assert_eq!(ends(asm::ldur(T1, 29, slot::offset(slot::LIMIT))), None);
-    for engines in [slot::VMCTX, slot::EPOCH, slot::DEADLINE, slot::LIMIT, slot::MEM, slot::HOST_FPCR] {
+    for engines in [slot::VMCTX, slot::GLOBALS, slot::THREAD, slot::LIMIT, slot::MEM, slot::HOST_FPCR] {
         assert_eq!(ends(asm::stur(3, 29, slot::offset(engines))), Some(Why::Frame), "slot {engines} written");
         assert_eq!(ends(asm::ldur(3, 29, slot::offset(engines))), Some(Why::Frame), "slot {engines} read");
     }
     assert_eq!(ends(asm::ldur(3, 29, slot::offset(slot::COUNT))), Some(Why::Frame));
     assert_eq!(ends(asm::ldur(3, 29, 8)), Some(Why::Frame));
-    // `EPOCH` and `DEADLINE` are no longer readable by `Callee::Code` (only by thunks).
-    assert_eq!(why(&[asm::ldur(T0, 29, slot::offset(slot::EPOCH)), asm::ldr(T0, T0, 0), asm::RET], &[]), Some(Why::Frame));
-    assert_eq!(ends(asm::ldur(T1, 29, slot::offset(slot::DEADLINE))), Some(Why::Frame));
+    // Nor are the thread's context and its register file the code's through its scratch registers.
+    for (engines, scratch) in [(slot::THREAD, T0), (slot::THREAD, T1), (slot::GLOBALS, T0), (slot::GLOBALS, T1)] {
+        assert_eq!(ends(asm::ldur(scratch, 29, slot::offset(engines))), Some(Why::Frame), "slot {engines} read");
+        assert_eq!(ends(asm::stur(scratch, 29, slot::offset(engines))), Some(Why::Frame), "slot {engines} written");
+    }
 }
 
 #[test]

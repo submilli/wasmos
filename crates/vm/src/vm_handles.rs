@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 
 use wasmos_hostmem::Reservation;
 use wasmos_kernel::crash::CrashFrame;
-use wasmtime::{Func, Global, Memory, Module, Table};
+use wasmos_wasm_engine::{Func, Global, Memory, Table};
 
 use crate::backtrace::{ProcessBacktraceCache, ProcessModuleEntry};
 use crate::epoch::ActiveSliceState;
@@ -26,7 +26,8 @@ pub(crate) enum PendingDlfcn {
         out_addr: u64,
         err_buf: u64,
         err_cap: u64,
-        caller_modules: Vec<Module>,
+        /// The modules of the frames that called, innermost first, by the engine's id.
+        caller_modules: Vec<u64>,
     },
     Close {
         handle: i64,
@@ -62,7 +63,7 @@ pub(crate) struct ProcessVmHandles {
 }
 
 /// Leaf VM step-handle index synchronized with `ProcessVm` lifecycles so synchronous host
-/// callbacks (`Caller<'_, StoreData>`) can resolve a process's `Memory`, loaded `Module` list,
+/// callbacks (`Caller<'_, '_>`) can resolve a process's `Memory`, loaded `Module` list,
 /// symbolized backtrace cache, or thread's `__stack_pointer` without storing VM tables inside
 /// `StoreData` or acquiring the kernel lock.
 #[derive(Default)]

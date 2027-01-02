@@ -68,6 +68,14 @@ impl Trap {
     pub fn frames(&self) -> &[Frame] {
         self.details.as_ref().map_or(&[], |details| details.frames.as_slice())
     }
+
+    /// The words just below the frame pointer of the innermost frame, nearest first, if
+    /// the engine captures them ([`Capture::top_words`](crate::Capture::top_words)): the
+    /// word at `fp - 8`, then the one at `fp - 16`, and so on, down to the frame's stack
+    /// pointer at most.
+    pub fn frame_top(&self) -> &[u64] {
+        self.details.as_ref().map_or(&[], |details| details.top.as_slice())
+    }
 }
 
 impl fmt::Display for Trap {

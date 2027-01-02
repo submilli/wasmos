@@ -7,11 +7,10 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use wasmos_kernel::budget::BudgetGuard;
 use wasmos_kernel::event::WaitQueue;
 use wasmos_kernel::signal::SIGSEGV;
 use wasmos_kernel::state::{ForkRequest, ProcRunState, ProcessEntry};
-use wasmtime::{Memory, Store, Val};
+use wasmos_wasm_engine::{Memory, Val};
 
 use super::fork_snapshot::{ParentForkSnapshot, snapshot_parent_for_fork};
 use super::fork_mem::{
@@ -23,9 +22,8 @@ use crate::dylink::fork::{
 };
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmError, VmResult};
-use crate::lifecycle::threads::{
-    spawn_dynamic_entry_fiber, spawn_entry_fiber, spawn_entry_fiber_with_guard,
-};
+use crate::lifecycle::threads::{entry_of, spawn_dynamic_entry_fiber, spawn_entry_fiber};
+use crate::proc_store::Store;
 use crate::loader::{extract_process_globals, instantiate_with_memory};
 use crate::memory::{
     allocate_process_memory, bytes_to_pages, mm_charge_to_vm_error,
@@ -34,37 +32,27 @@ use crate::memory::{
 use crate::os::Os;
 use crate::process_vm::{
     ChargedFiber, PostStep, ProcessVm, ProcessVmParts, ThreadVm, new_process_store,
-    reserve_fiber_stack,
 };
 use crate::elf_link::ElfLink;
-use crate::state::{DynamicProcessVm, StoreData};
+use crate::state::DynamicProcessVm;
 use crate::thread_ctx::{DynamicThreadContext, StaticThreadContext, ThreadContext};
 
 /// Spawns the parent's rewind fiber directly on `calling_tid`'s existing `entry_instance`
 /// without creating any Wasm `Instance` or touching `parent_vm.memory` (`docs/arch.md` §3.7).
-fn spawn_parent_rewind_fiber(
-    os: &Os,
-    parent_vm: &mut ProcessVm,
-    calling_tid: i32,
-    preserved_guard: Option<BudgetGuard>,
-) -> VmResult<ChargedFiber> {
-    let pid = parent_vm.pid;
-    let (entry_instance, entry_boot_ptr) = {
-        let tv = parent_vm
-            .get_thread(calling_tid)
-            .ok_or(KernelBug::Invariant("missing calling thread VM on fork"))?;
-        (tv.ctx.entry_instance(), tv.entry_boot_ptr)
-    };
-    let guard = match preserved_guard {
-        Some(g) => g,
-        None => reserve_fiber_stack(os, pid, "fork")?,
-    };
-    spawn_entry_fiber_with_guard(&mut parent_vm.store, &entry_instance, entry_boot_ptr, guard)
+/// The parent's thread, whose call ended when it unwound to fork, to be started again at its
+/// entry, where it rewinds to the `fork` it made. It is the same thread of the engine, so it
+/// has the globals it had.
+fn restart_parent(parent_vm: &ProcessVm, calling_tid: i32, finished: ChargedFiber) -> VmResult<ChargedFiber> {
+    let tv = parent_vm
+        .get_thread(calling_tid)
+        .ok_or(KernelBug::Invariant("missing calling thread VM on fork"))?;
+    let (entry, args) = entry_of(&parent_vm.store, &tv.ctx.entry_instance(), tv.entry_boot_ptr)?;
+    Ok(finished.restart(entry, args))
 }
 
 struct ChildForkHandles {
     store_id: u64,
-    child_store: Store<StoreData>,
+    child_store: Store,
     child_mem: Memory,
     child_fiber: ChargedFiber,
     child_ctx: ThreadContext,
@@ -73,11 +61,11 @@ struct ChildForkHandles {
     child_elf: Option<ElfLink>,
 }
 
-async fn build_fork_child(
+fn build_fork_child(
     os: &Arc<Os>,
     parent_pid: i32,
     parent_tid: i32,
-    parent_store: &Store<StoreData>,
+    parent_store: &Store,
     parent_mem: Memory,
     snap: &mut ParentForkSnapshot,
 ) -> VmResult<ChildForkHandles> {
@@ -86,8 +74,8 @@ async fn build_fork_child(
         .map_err(|err| mm_charge_to_vm_error(os, parent_pid, "fork", err))?;
     let linker = os.linker();
     let (mut child_store, store_id) = new_process_store(os, parent_pid, parent_tid);
-    let pages = parent_mem.size(parent_store);
-    let child_mem = allocate_process_memory(&mut child_store, pages)?;
+    let pages = parent_mem.size(parent_store).map_err(KernelBug::Engine)?;
+    let child_mem = allocate_process_memory(&child_store, pages)?;
     let parent = parent_view(parent_store, parent_mem)?;
     back_child_private_vmas(&snap.copy_vmas, &mut child_store, child_mem)?;
 
@@ -100,12 +88,11 @@ async fn build_fork_child(
             dyn_snap,
             snap.sp_i64,
             snap.kb_addr,
-        )
-        .await?;
+        )?;
         copy_private_vmas(&parent, &snap.copy_vmas, &mut child_store, child_mem, |page_idx| {
             page_overlaps_dso_data(&dso_ranges, page_idx)
         })?;
-        finalize_dynamic_child_tls(&mut child_store, &child_dyn, &snap.dso_tls_bases).await?;
+        finalize_dynamic_child_tls(&mut child_store, &child_dyn, &snap.dso_tls_bases)?;
         finish_child_memory(
             &mut child_store,
             child_mem,
@@ -122,7 +109,7 @@ async fn build_fork_child(
             &child_dyn,
             snap.entry_boot_ptr,
         )?;
-        set_rewind_result(&mut child_store, child_mem, snap.kb_addr, 0)?;
+        set_rewind_result(&child_store, child_mem, snap.kb_addr, 0)?;
         Ok(ChildForkHandles {
             store_id,
             child_store,
@@ -130,7 +117,6 @@ async fn build_fork_child(
             child_fiber,
             child_ctx: ThreadContext::Dynamic(DynamicThreadContext {
                 entry_instance: child_entry_instance,
-                saved_sp: snap.sp_i64,
                 kb_addr: snap.kb_addr,
                 dso_tls_bases: snap.dso_tls_bases.clone(),
             }),
@@ -145,7 +131,7 @@ async fn build_fork_child(
         let static_init_pages = bytes_to_pages(snap.child_mm.brk_start());
         let kb_value = Val::I64(i64::from_ne_bytes(snap.kb_addr.to_ne_bytes()));
         let (child_instance, child_kb_global) =
-            instantiate_with_memory(linker, &mut child_store, &snap.module, child_mem).await?;
+            instantiate_with_memory(linker, &mut child_store, &snap.module, child_mem)?;
         copy_private_vmas(&parent, &snap.copy_vmas, &mut child_store, child_mem, |page_idx| {
             page_idx < static_init_pages
         })?;
@@ -157,27 +143,23 @@ async fn build_fork_child(
             &snap.zero_vmas,
             &snap.shared_objects,
         )?;
+        // On the store's own thread, which the child's one thread starts as a copy of.
         if let Some(g) = child_kb_global {
-            g.set(&mut child_store, kb_value)
-                .map_err(KernelBug::Engine)?;
+            child_store.set_global(g, kb_value).map_err(KernelBug::Engine)?;
         }
         let (child_tls, child_sp) = extract_process_globals(&mut child_store, &child_instance)?;
-        child_sp
-            .set(&mut child_store, Val::I64(snap.sp_i64))
-            .map_err(KernelBug::Engine)?;
-        child_tls
-            .set(&mut child_store, Val::I64(tls_i64))
-            .map_err(KernelBug::Engine)?;
+        child_store.set_global(child_sp, Val::I64(snap.sp_i64)).map_err(KernelBug::Engine)?;
+        child_store.set_global(child_tls, Val::I64(tls_i64)).map_err(KernelBug::Engine)?;
         restore_mutable_globals(&mut child_store, &child_instance, &snap.extra_globals)?;
         let child_elf = match &snap.elf {
             Some(parent) => {
                 let exe = (child_instance, child_kb_global);
-                Some(ElfLink::restore(parent, linker, &mut child_store, child_mem, exe.0, exe.1).await?)
+                Some(ElfLink::restore(parent, linker, &mut child_store, child_mem, exe.0, exe.1)?)
             }
             None => None,
         };
         if let Some(generated) = &snap.generated {
-            crate::elf_dyn::restore_static(&mut child_store, &snap.module, generated);
+            crate::elf_dyn::restore_static(&child_store, child_kb_global, generated)?;
         }
         let child_fiber = spawn_entry_fiber(
             os,
@@ -187,7 +169,7 @@ async fn build_fork_child(
             &child_instance,
             snap.entry_boot_ptr,
         )?;
-        set_rewind_result(&mut child_store, child_mem, snap.kb_addr, 0)?;
+        set_rewind_result(&child_store, child_mem, snap.kb_addr, 0)?;
         Ok(ChildForkHandles {
             store_id,
             child_store,
@@ -208,7 +190,7 @@ async fn build_fork_child(
 }
 
 /// Clones `parent_vm`'s memory, descriptors, and calling thread into a brand-new child
-/// [`ProcessVm`] owning its own `wasmtime::Store`, registering the initialized child in
+/// [`ProcessVm`] owning its own store, registering the initialized child in
 /// [`crate::run_queue::OsRunQueue`] before queueing it under the kernel lock, while the parent
 /// re-enters its existing `Instance` with zero instantiations in `parent_vm.store`.
 pub(crate) async fn clone_forked_process(
@@ -216,13 +198,14 @@ pub(crate) async fn clone_forked_process(
     mut parent_vm: Box<ProcessVm>,
     parent_tid: i32,
     req: ForkRequest,
-    parent_fiber_guard: Option<BudgetGuard>,
+    finished: Option<ChargedFiber>,
 ) -> Result<PostStep, KernelBug> {
     let parent_pid = parent_vm.pid;
-    let mut snap = snapshot_parent_for_fork(os, &mut parent_vm, parent_tid)?;
+    let finished = finished.ok_or(KernelBug::Invariant("a thread that forks has no engine thread"))?;
+    let mut snap = snapshot_parent_for_fork(os, &parent_vm, parent_tid, finished.thread())?;
 
     let parent_fiber =
-        match spawn_parent_rewind_fiber(os, &mut parent_vm, parent_tid, parent_fiber_guard) {
+        match restart_parent(&parent_vm, parent_tid, finished) {
             Ok(f) => f,
             Err(VmError::Bug(bug)) => return Err(bug),
             Err(VmError::OomKill(diag)) => {
@@ -243,26 +226,22 @@ pub(crate) async fn clone_forked_process(
         &parent_vm.store,
         parent_mem,
         &mut snap,
-    )
-    .await
-    {
+    ) {
         Ok(v) => v,
         Err(VmError::Bug(bug)) => {
-            parent_vm.store.abort_task_fiber(parent_fiber.id());
             drop(parent_fiber);
             return Err(bug);
         }
         Err(VmError::OomKill(diag)) => {
-            parent_vm.store.abort_task_fiber(parent_fiber.id());
             drop(parent_fiber);
             os.trigger_oom_kill(*diag);
             drop(parent_vm);
             return Ok(PostStep::ProcessExited { main_exited: true });
         }
         Err(VmError::Guest(fault)) => {
-            parent_vm.update_thread_rewind(parent_tid, parent_fiber, snap.sp_i64);
+            parent_vm.update_thread_rewind(parent_tid, parent_fiber);
             if set_rewind_result(
-                &mut parent_vm.store,
+                &parent_vm.store,
                 parent_mem,
                 snap.kb_addr,
                 fault.errno().to_syscall_ret(),
@@ -276,7 +255,7 @@ pub(crate) async fn clone_forked_process(
         }
     };
 
-    parent_vm.update_thread_rewind(parent_tid, parent_fiber, snap.sp_i64);
+    parent_vm.update_thread_rewind(parent_tid, parent_fiber);
     let (kb_addr, entry_boot_ptr) = (snap.kb_addr, snap.entry_boot_ptr);
     let child_module = snap.module.clone();
     let (child_pid, child_mem_id) = {
@@ -307,7 +286,7 @@ pub(crate) async fn clone_forked_process(
 
     let child_mem = child_vm.memory;
     if let Some(ctid_ptr) = req.child_tid_ptr {
-        let _ = write_guest(&mut child_vm.store, child_mem, ctid_ptr, &child_pid.to_le_bytes());
+        let _ = write_guest(&child_vm.store, child_mem, ctid_ptr, &child_pid.to_le_bytes());
     }
 
     let commit_res = {
@@ -410,7 +389,7 @@ pub(crate) async fn clone_forked_process(
         Err((errno, rejected_child)) => {
             drop(rejected_child);
             if set_rewind_result(
-                &mut parent_vm.store,
+                &parent_vm.store,
                 parent_mem,
                 kb_addr,
                 errno.to_syscall_ret(),
@@ -426,15 +405,15 @@ pub(crate) async fn clone_forked_process(
     drop(displaced);
 
     if let (Some(pidfd_ptr), Some(pfd)) = (req.pidfd_ptr, parent_pidfd) {
-        if write_guest(&mut parent_vm.store, parent_mem, pidfd_ptr, &pfd.to_le_bytes()).is_err() {
+        if write_guest(&parent_vm.store, parent_mem, pidfd_ptr, &pfd.to_le_bytes()).is_err() {
             return finish_process(os, parent_vm, i32::from(SIGSEGV)).await;
         }
     }
 
     if let Some(ptid_ptr) = req.parent_tid_ptr {
-        let _ = write_guest(&mut parent_vm.store, parent_mem, ptid_ptr, &child_pid.to_le_bytes());
+        let _ = write_guest(&parent_vm.store, parent_mem, ptid_ptr, &child_pid.to_le_bytes());
     }
-    if set_rewind_result(&mut parent_vm.store, parent_mem, kb_addr, i64::from(child_pid)).is_err()
+    if set_rewind_result(&parent_vm.store, parent_mem, kb_addr, i64::from(child_pid)).is_err()
     {
         return finish_process(os, parent_vm, i32::from(SIGSEGV)).await;
     }

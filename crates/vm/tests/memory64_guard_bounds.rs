@@ -1,8 +1,11 @@
 //! Tests for configurable `TASK_SIZE` (`32 GiB` default), immovable `memory64` reservation
-//! enforcement, and guard-zone index clamping in Cranelift (`docs/arch.md` §6.1, §15).
+//! enforcement, and guard-zone index clamping in compiled code (`docs/arch.md` §6.1, §15;
+//! `docs/wasm-engine.md` §3.4). The engine's own tests of the same address function are
+//! `crates/wasm-engine/tests/bounds.rs`; these show it with the settings a `Host` uses.
 
 #![allow(clippy::panic)]
 
+mod engine_rig;
 mod support;
 mod wasm_builders;
 
@@ -12,17 +15,13 @@ use support::{Arg, OsConfig, WasmProg, decode_i64s, new_host, run_os_blocking, w
 use wasm_builders::{WasmMod, op_mem};
 use wasmos_abi::linux::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use wasmos_abi::{DEFAULT_TASK_SIZE, Errno};
+use engine_rig::{Proc, assert_oob};
 use wasmos_vm::{Host, HostConfig, KernelError};
-use wasmtime::{Config, Engine, Extern, Instance, Memory, MemoryTypeBuilder, Module, Store, Trap};
+use wasmos_wasm_engine::{Engine, Extern};
 
+/// An engine whose `memory64` memories never move: `reservation` bytes, then the guard.
 fn immovable_engine(reservation: u64, guard_size: u64) -> Engine {
-    let mut cfg = Config::new();
-    cfg.wasm_memory64(true);
-    cfg.wasm_threads(true);
-    cfg.memory_reservation(reservation);
-    cfg.memory_guard_size(guard_size);
-    cfg.memory_may_move(false);
-    Engine::new(&cfg).unwrap_or_else(|e| panic!("Engine::new: {e:#}"))
+    engine_rig::engine(reservation, guard_size, false)
 }
 
 fn build_mem64_probe_wasm() -> Vec<u8> {
@@ -51,7 +50,13 @@ fn build_mem64_probe_wasm() -> Vec<u8> {
     op_mem(&mut st_body, 0x37, 3, 0); // i64.store align=8 offset=0
     m.defined_funcs.push((ty_store, Vec::new(), st_body));
 
-    // Sum 16 consecutive i64 fields `[ptr + 0] .. [ptr + 120]` off a single base pointer.
+    m.defined_funcs.push((ty_load, Vec::new(), struct16_sum_body()));
+
+    m.encode()
+}
+
+/// Sums 16 consecutive i64 fields `[ptr + 0] .. [ptr + 120]` off a single base pointer.
+fn struct16_sum_body() -> Vec<u8> {
     let mut sum_body = Vec::new();
     for field_idx in 0_u64..16 {
         sum_body.extend_from_slice(&[0x20, 0x00]); // local.get 0
@@ -60,24 +65,19 @@ fn build_mem64_probe_wasm() -> Vec<u8> {
             sum_body.push(0x7c); // i64.add
         }
     }
-    m.defined_funcs.push((ty_load, Vec::new(), sum_body));
-
-    m.encode()
+    sum_body
 }
 
-fn assert_oob_trap<T: std::fmt::Debug>(res: wasmtime::Result<T>, ctx: &str) {
-    let Err(err) = res else {
-        panic!("{ctx}: expected MemoryOutOfBounds trap, got: {res:?}");
+/// A module with `struct16_sum` and nothing else.
+fn build_struct16_sum_wasm() -> Vec<u8> {
+    let mut m = WasmMod {
+        import_mem64_min: Some(1),
+        exports: vec![("struct16_sum", 0x00, 0)],
+        ..WasmMod::default()
     };
-    let trap = err
-        .downcast_ref::<Trap>()
-        .copied()
-        .unwrap_or_else(|| panic!("{ctx}: expected Wasm Trap, got: {err:#}"));
-    assert_eq!(
-        trap,
-        Trap::MemoryOutOfBounds,
-        "{ctx}: expected MemoryOutOfBounds"
-    );
+    let ty_load = m.add_type(&[0x7e], &[0x7e]);
+    m.defined_funcs.push((ty_load, Vec::new(), struct16_sum_body()));
+    m.encode()
 }
 
 #[test]
@@ -136,81 +136,43 @@ fn default_task_size_is_32_gib_and_exceeding_task_size_returns_enomem() {
 #[test]
 fn immovable_engine_rejects_memory_minimum_exceeding_reservation() {
     let engine = immovable_engine(2 << 20, 2 << 30);
-    let mut store = Store::new(&engine, ());
+    let proc = Proc::new(&engine);
 
     // 32 pages = 2 MiB == reservation: succeeds.
-    let mut ok_ty = MemoryTypeBuilder::default();
-    ok_ty.memory64(true);
-    ok_ty.min(32);
-    let ok_built = ok_ty.build().unwrap_or_else(|e| panic!("build: {e:#}"));
-    assert!(Memory::new(&mut store, ok_built).is_ok());
+    assert!(proc.try_memory64(32).is_ok());
 
     // 33 pages = 2 MiB + 64 KiB > reservation: rejected so `[reservation, reservation + guard)`
     // can never become accessible via an imported memory.
-    let mut over_ty = MemoryTypeBuilder::default();
-    over_ty.memory64(true);
-    over_ty.min(33);
-    let over_built = over_ty.build().unwrap_or_else(|e| panic!("build: {e:#}"));
     assert!(
-        Memory::new(&mut store, over_built).is_err(),
+        proc.try_memory64(33).is_err(),
         "immovable engine must reject Memory::new with minimum > memory_reservation"
     );
+    // A reservation compiled code could not clamp to is refused before anything is compiled.
+    for bad in [0_u64, 100_000, 3 << 20] {
+        let config = wasmos_wasm_engine::Config { memory64_reservation: bad, ..Default::default() };
+        assert!(Engine::new(&config).is_err(), "a reservation of {bad} bytes");
+    }
 }
 
 #[test]
 fn guard_zone_clamping_preserves_exact_oob_traps_across_all_boundaries() {
     let reservation = 16_u64 << 20; // 16 MiB
     let engine = immovable_engine(reservation, 2 << 30);
-    let wasm = build_mem64_probe_wasm();
-    let module = Module::new(&engine, &wasm).unwrap_or_else(|e| panic!("Module::new: {e:#}"));
+    let module = engine_rig::module(&engine, &build_mem64_probe_wasm());
 
-    let mut store = Store::new(&engine, ());
-    let mut mem_ty = MemoryTypeBuilder::default();
-    mem_ty.memory64(true);
-    mem_ty.min(2); // 128 KiB = 0x2_0000 bytes accessible
-    let mem = Memory::new(
-        &mut store,
-        mem_ty.build().unwrap_or_else(|e| panic!("build: {e:#}")),
-    )
-    .unwrap_or_else(|e| panic!("Memory::new: {e:#}"));
-
-    let inst = Instance::new(&mut store, &module, &[Extern::Memory(mem)])
-        .unwrap_or_else(|e| panic!("Instance::new: {e:#}"));
-    let load_off0 = inst
-        .get_typed_func::<i64, i64>(&mut store, "load_off0")
-        .unwrap_or_else(|e| panic!("load_off0: {e:#}"));
-    let load_off64 = inst
-        .get_typed_func::<i64, i64>(&mut store, "load_off64")
-        .unwrap_or_else(|e| panic!("load_off64: {e:#}"));
-    let load_off256m = inst
-        .get_typed_func::<i64, i64>(&mut store, "load_off256m")
-        .unwrap_or_else(|e| panic!("load_off256m: {e:#}"));
-    let load_off3g = inst
-        .get_typed_func::<i64, i64>(&mut store, "load_off3g")
-        .unwrap_or_else(|e| panic!("load_off3g: {e:#}"));
-    let store_off0 = inst
-        .get_typed_func::<(i64, i64), ()>(&mut store, "store_off0")
-        .unwrap_or_else(|e| panic!("store_off0: {e:#}"));
+    let mut proc = Proc::new(&engine);
+    let mem = proc.memory64(2); // 128 KiB = 0x2_0000 bytes accessible
+    let inst = proc.instantiate(&module, &[Extern::Memory(mem)]);
 
     // Last valid 8-byte slot in 128 KiB (`0x1_fff8 .. 0x2_0000`).
-    store_off0
-        .call(&mut store, (0x1_fff8, 0x1122_3344_5566_7788_i64))
-        .unwrap_or_else(|e| panic!("in-bounds store failed: {e:#}"));
-    assert_eq!(
-        load_off0
-            .call(&mut store, 0x1_fff8)
-            .unwrap_or_else(|e| panic!("in-bounds load_off0: {e:#}")),
-        0x1122_3344_5566_7788_i64
-    );
-    assert_eq!(
-        load_off64
-            .call(&mut store, 0x1_ffb8)
-            .unwrap_or_else(|e| panic!("in-bounds load_off64: {e:#}")),
-        0x1122_3344_5566_7788_i64
-    );
+    proc.ok_i64(inst, "store_off0", &[0x1_fff8, 0x1122_3344_5566_7788]);
+    assert_eq!(proc.ok_i64(inst, "load_off0", &[0x1_fff8]), 0x1122_3344_5566_7788);
+    assert_eq!(proc.ok_i64(inst, "load_off64", &[0x1_ffb8]), 0x1122_3344_5566_7788);
 
     // Every OOB boundary — page straddle, unmapped reservation interior, exact reservation,
     // reservation + 1, high-bit pointers, and u64::MAX (-1) — must trap with MemoryOutOfBounds.
+    // An offset of 256 MiB is left to the guard and one of 3 GiB, which is past it, is
+    // compared with the memory's length.
     let res_i64 = i64::try_from(reservation).unwrap_or(0);
     for &(label, addr) in &[
         ("straddle 1 byte past len", 0x1_fff9_i64),
@@ -222,80 +184,42 @@ fn guard_zone_clamping_preserves_exact_oob_traps_across_all_boundaries() {
         ("1 TiB high bits", 1_i64 << 40),
         ("u64::MAX (-1)", -1_i64),
     ] {
-        assert_oob_trap(load_off0.call(&mut store, addr), label);
-        assert_oob_trap(load_off64.call(&mut store, addr), label);
-        assert_oob_trap(load_off256m.call(&mut store, addr), label);
-        assert_oob_trap(load_off3g.call(&mut store, addr), label);
-        assert_oob_trap(store_off0.call(&mut store, (addr, 0xdead_beef)), label);
+        for name in ["load_off0", "load_off64", "load_off256m", "load_off3g"] {
+            assert_oob(&proc.call_i64(inst, name, &[addr]), &format!("{name}: {label}"));
+        }
+        assert_oob(&proc.call_i64(inst, "store_off0", &[addr, 0xdead_beef]), label);
     }
 
     // Store remains healthy and prior valid data at the boundary is intact.
-    assert_eq!(
-        load_off0
-            .call(&mut store, 0x1_fff8)
-            .unwrap_or_else(|e| panic!("post-trap load_off0: {e:#}")),
-        0x1122_3344_5566_7788_i64
-    );
+    assert_eq!(proc.ok_i64(inst, "load_off0", &[0x1_fff8]), 0x1122_3344_5566_7788);
 }
 
 #[test]
 fn guard_zone_clamping_shrinks_multi_field_struct_codegen_via_gvn_and_offset_folding() {
     let wasm = build_mem64_probe_wasm();
     let fast_engine = immovable_engine(16 << 30, 2 << 30);
+    // With no guard every access is compared with the memory's length, field by field.
     let unguarded_engine = immovable_engine(16 << 30, 0);
 
-    let fast_mod = Module::new(&fast_engine, &wasm).unwrap_or_else(|e| panic!("fast: {e:#}"));
-    let unguarded_mod =
-        Module::new(&unguarded_engine, &wasm).unwrap_or_else(|e| panic!("unguarded: {e:#}"));
-
-    let fast_len = fast_mod
-        .functions()
-        .last()
-        .map_or(0, |f| f.len);
-    let unguarded_len = unguarded_mod
-        .functions()
-        .last()
-        .map_or(0, |f| f.len);
+    let fast_mod = engine_rig::module(&fast_engine, &wasm);
+    // The engine tells the size of a module's code, not of one function: `struct16_sum`
+    // alone, so that nothing else is in the comparison.
+    let sum_only = build_struct16_sum_wasm();
+    let fast_len = engine_rig::module(&fast_engine, &sum_only).code_len();
+    let unguarded_len = engine_rig::module(&unguarded_engine, &sum_only).code_len();
 
     assert!(
         fast_len > 0 && fast_len.saturating_mul(2) < unguarded_len,
         "guard-zone clamping (`struct16_sum` = {fast_len} B) must be < 50% of per-field adjusted-bound codegen ({unguarded_len} B)",
     );
 
-    let mut store = Store::new(&fast_engine, ());
-    let mut mem_ty = MemoryTypeBuilder::default();
-    mem_ty.memory64(true);
-    mem_ty.min(1);
-    let mem = Memory::new(
-        &mut store,
-        mem_ty.build().unwrap_or_else(|e| panic!("build: {e:#}")),
-    )
-    .unwrap_or_else(|e| panic!("Memory::new: {e:#}"));
-    let inst = Instance::new(&mut store, &fast_mod, &[Extern::Memory(mem)])
-        .unwrap_or_else(|e| panic!("Instance::new: {e:#}"));
-    let store_off0 = inst
-        .get_typed_func::<(i64, i64), ()>(&mut store, "store_off0")
-        .unwrap_or_else(|e| panic!("store_off0: {e:#}"));
-    for i in 0_usize..16 {
-        let off = i64::try_from(0x100_usize.saturating_add(i.saturating_mul(8))).unwrap_or(0);
-        let val = i64::try_from(i.saturating_add(1)).unwrap_or(0);
-        store_off0
-            .call(&mut store, (off, val))
-            .unwrap_or_else(|e| panic!("store_off0: {e:#}"));
+    let mut proc = Proc::new(&fast_engine);
+    let mem = proc.memory64(1);
+    let inst = proc.instantiate(&fast_mod, &[Extern::Memory(mem)]);
+    for i in 0_i64..16 {
+        proc.ok_i64(inst, "store_off0", &[0x100_i64.saturating_add(i.saturating_mul(8)), i.saturating_add(1)]);
     }
-    let struct16_sum = inst
-        .get_typed_func::<i64, i64>(&mut store, "struct16_sum")
-        .unwrap_or_else(|e| panic!("struct16_sum: {e:#}"));
-
-    assert_eq!(
-        struct16_sum
-            .call(&mut store, 0x100)
-            .unwrap_or_else(|e| panic!("struct16_sum: {e:#}")),
-        136
-    );
-    assert_oob_trap(struct16_sum.call(&mut store, -1), "struct16_sum(-1)");
-    assert_oob_trap(
-        struct16_sum.call(&mut store, 0xfff0),
-        "struct16_sum straddling 64 KiB",
-    );
+    assert_eq!(proc.ok_i64(inst, "struct16_sum", &[0x100]), 136);
+    assert_oob(&proc.call_i64(inst, "struct16_sum", &[-1]), "struct16_sum(-1)");
+    assert_oob(&proc.call_i64(inst, "struct16_sum", &[0xfff0]), "struct16_sum straddling 64 KiB");
 }

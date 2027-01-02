@@ -11,32 +11,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use wasmos_abi::{TARGET_ABI_MAJOR, TARGET_ABI_MINOR};
-use wasmtime::ModuleVersionStrategy;
 
 use crate::error::KernelBug;
 
 /// Soft total-size limit for the on-disk compiled-module cache (2 GiB).
 ///
-/// Sized above Wasmtime's 512 MiB default so large `wasm64` binaries (`clang`, `lld`, `python`,
-/// `rustc`, `busybox`, `bash`) remain warm across runs without thrashing.
+/// Sized so that large `wasm64` binaries (`clang`, `lld`, `python`, `rustc`, `busybox`, `bash`)
+/// remain warm across runs without thrashing.
 pub const DEFAULT_DISK_CACHE_SOFT_LIMIT_BYTES: u64 = 2 << 30;
 
-/// Version string hashed into Wasmtime's on-disk compilation cache key and embedded in
-/// serialized module headers (`ELF_WASM_ENGINE`).
+/// Version string hashed into the key of the on-disk cache of compiled modules
+/// (`Host`'s `compute_engine_config_hash`).
 ///
-/// Combines the `wasmos` crate version, `wasmos-abi` major.minor, Wasmtime major version, and the
-/// `patches/` fingerprint so upgrading `wasmos`, editing the vendored Cranelift/Wasmtime patches,
-/// or bumping the ABI automatically invalidates stale on-disk artifacts.
+/// Combines the `wasmos` crate version and `wasmos-abi` major.minor, so upgrading `wasmos` or
+/// bumping the ABI makes stale artifacts a miss. What changes compiled code without a new
+/// version (the engine's build and settings, the translator's sources) is in the key through
+/// `Engine::fingerprint` and `wasmos_aarch64_aot::FINGERPRINT`.
 #[must_use]
 pub fn cache_module_version() -> String {
-    format!(
-        "wasmos-{}-abi-{}.{}-wt{}-p{}",
-        env!("CARGO_PKG_VERSION"),
-        TARGET_ABI_MAJOR,
-        TARGET_ABI_MINOR,
-        ModuleVersionStrategy::WasmtimeVersion.as_str(),
-        env!("WASMOS_ENGINE_PATCH_FINGERPRINT"),
-    )
+    format!("wasmos-{}-abi-{}.{}", env!("CARGO_PKG_VERSION"), TARGET_ABI_MAJOR, TARGET_ABI_MINOR)
 }
 
 fn resolve_submilli_home_from(
@@ -261,9 +254,8 @@ mod tests {
     }
 
     #[test]
-    fn cache_module_version_embeds_wasmos_abi_and_wasmtime_versions() {
+    fn cache_module_version_embeds_wasmos_and_abi_versions() {
         let v = cache_module_version();
-        assert!(v.len() <= 255, "must fit within Wasmtime 255-byte version limit: {v}");
         assert!(
             v.contains(env!("CARGO_PKG_VERSION")),
             "version tag `{v}` must include wasmos crate version"
@@ -271,10 +263,6 @@ mod tests {
         assert!(
             v.contains(&format!("abi-{TARGET_ABI_MAJOR}.{TARGET_ABI_MINOR}")),
             "version tag `{v}` must include ABI major.minor"
-        );
-        assert!(
-            v.contains(&format!("-wt{}", ModuleVersionStrategy::WasmtimeVersion.as_str())),
-            "version tag `{v}` must include Wasmtime major version"
         );
     }
 }

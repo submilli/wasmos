@@ -26,10 +26,9 @@ impl Cells {
             .and_then(|capacity| capacity.checked_mul(VALUE_SLOT as usize))
             .and_then(|bytes| sys::round_to_pages(bytes.max(1)))
             .ok_or(too_large)?;
-        let mapping = Mapping::reserve(bytes)?;
         // The host gives a page memory when it is first touched, so a block costs what its
         // store uses of it.
-        mapping.grow_accessible(bytes)?;
+        let mapping = Mapping::accessible_above(bytes, 0)?;
         Ok(Self { mapping, capacity })
     }
 

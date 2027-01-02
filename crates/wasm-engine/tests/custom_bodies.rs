@@ -38,6 +38,8 @@ const POLLED: u32 = 10;
 const MC_ADD: u32 = 11;
 const MC_LOAD: u32 = 12;
 const MC_CALL: u32 = 13;
+const POLL: u32 = 14;
+const NULLARY: u32 = 3;
 
 fn module() -> ModuleDesc {
     let i32s = |n: usize| vec![ValType::I32; n];
@@ -45,6 +47,7 @@ fn module() -> ModuleDesc {
         FuncType::new(i32s(2), i32s(1)),
         FuncType::new(i32s(1), i32s(1)),
         FuncType::new([], i32s(1)),
+        FuncType::new([], []),
     ];
     let funcs = [
         ("double", UNARY),
@@ -61,12 +64,15 @@ fn module() -> ModuleDesc {
         ("mc-add", BINARY),
         ("mc-load", UNARY),
         ("mc-call", UNARY),
+        ("poll", NULLARY),
     ];
     let mut desc = common::desc(types, &funcs);
     let import = Import { module: "host".into(), name: "double".into(), kind: ImportKind::Func(UNARY) };
     desc.imports.push(import);
     desc.imported_funcs = 1;
     desc.exports.remove(0);
+    // Nothing names the last one: the instance has no record of it.
+    desc.exports.pop();
     let limits = Limits { min: 1, max: Some(1) };
     desc.memories.push(MemoryType { limits, addr: AddrType::I32 });
     desc.tables.push(TableType { element: RefType::FuncRef, limits, addr: AddrType::I32 });
@@ -180,6 +186,12 @@ impl FunctionSource for Bodies {
                 let value = cx.builder.ins().load(types::I32, flags, address, 0);
                 cx.return_(&[value])
             }
+            POLL => {
+                let value = cx.global_get(0)?;
+                let more = cx.builder.ins().iadd_imm_s(value, 100);
+                cx.global_set(0, more)?;
+                cx.return_(&[])
+            }
             UNREACHABLE => {
                 cx.set_srcloc(77);
                 cx.trap_unreachable();
@@ -225,12 +237,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(config: &Config) -> Self {
+        Self::of(config, module())
+    }
+
+    fn of(config: &Config, desc: ModuleDesc) -> Self {
         let engine = Engine::new(config).unwrap();
         let store = Store::new(&engine);
         let bodies = Bodies::default();
-        let module = Module::from_desc(&engine, module(), &bodies).unwrap();
+        let module = Module::from_desc(&engine, desc, &bodies).unwrap();
         // The three functions that came as machine code were not asked for again.
-        assert_eq!(bodies.asked.load(Ordering::Relaxed), 10);
+        assert_eq!(bodies.asked.load(Ordering::Relaxed), 11);
         let unary = FuncType::new([ValType::I32], [ValType::I32]);
         let double = Func::new(&store, unary, |_, args, results| {
             let Val::I32(value) = args[0] else { panic!() };
@@ -320,6 +336,27 @@ fn a_body_takes_the_poll_itself() {
     // A loop of a body is stopped as one of Wasm is.
     f.thread.handle().request_trap();
     assert_eq!(f.trap("sum", &[5]), TrapCode::Interrupted);
+}
+
+/// The slow half of a safepoint runs the poll function where the instance has a record of
+/// it (`docs/wasm-engine.md` §3.7). One that nothing but the description names has none,
+/// and is called from the function the safepoint is in.
+#[test]
+fn a_poll_function_without_a_record_is_called_from_the_safepoint() {
+    let mut desc = module();
+    desc.extensions.poll = Some(POLL);
+    let mut f = Fixture::of(&Config { safepoints: true, ..Config::default() }, desc);
+    assert_eq!(f.call("counter", &[]).unwrap(), 41);
+    f.thread.handle().request_poll();
+    assert_eq!(f.call("sum", &[100]).unwrap(), 5050);
+    assert_eq!(f.call("counter", &[]).unwrap(), 142);
+    // In a loop, with what the loop holds.
+    let sum = f.instance.func(&f.store, "sum").unwrap().unwrap();
+    f.thread.handle().request_yield();
+    assert_eq!(f.thread.start(sum, &[Val::I32(1000)]).unwrap(), Progress::Yielded);
+    f.thread.handle().request_poll();
+    assert_eq!(f.thread.resume().unwrap(), Progress::Returned(vec![Val::I32(500_500)]));
+    assert_eq!(f.call("counter", &[]).unwrap(), 243);
 }
 
 #[test]

@@ -15,14 +15,6 @@ const FAST_NZCV_OFF: i64 = 144;
 const FAST_Q_BASE: i64 = 160;
 
 impl ThunkChecker<'_> {
-    fn is_globals(&self, val: Val) -> bool {
-        val == Val::Globals || (self.vm.imported.is_none() && val == Val::VmCtxOff(self.first_global))
-    }
-
-    fn is_table_def(&self, val: Val) -> bool {
-        val == Val::TableDef || self.vm.code_directory.is_some_and(|t| !t.imported && val == Val::VmCtxOff(t.at))
-    }
-
     fn slot_index(imm: i64) -> Option<u8> {
         let index = imm.checked_neg().filter(|offset| offset % 8 == 0).map(|offset| (offset / 8).saturating_sub(1))?;
         u8::try_from(index).ok().filter(|&s| s < slot::COUNT)
@@ -31,7 +23,15 @@ impl ThunkChecker<'_> {
     fn is_helper_readonly_slot(idx: u8) -> bool {
         matches!(
             idx,
-            slot::VMCTX | slot::EPOCH | slot::LIMIT | slot::MEM | slot::HOST_FPCR | slot::RETURN | slot::HELPERS | slot::BAIL
+            slot::VMCTX
+                | slot::GLOBALS
+                | slot::THREAD
+                | slot::LIMIT
+                | slot::MEM
+                | slot::HOST_FPCR
+                | slot::RETURN
+                | slot::HELPERS
+                | slot::BAIL
         )
     }
 
@@ -124,8 +124,7 @@ impl ThunkChecker<'_> {
             }
             Mode::Shifted if inst.shift == 0 && inst.amount == 0 && inst.rm < 31 => {
                 match (inst.op, state.get_x(inst.rn), state.get_x(inst.rm)) {
-                    (Op::Add, Val::VmCtx, Val::Const(off)) => u32::try_from(off).map_or(Val::Any, Val::VmCtxOff),
-                    (Op::Add, base, Val::Const(delta)) if self.is_globals(base) => u32::try_from(delta).map_or(Val::Any, Val::GlobalPtr),
+                    (Op::Add, Val::Block, Val::FileOffset) => Val::Globals,
                     (Op::Add, Val::MemBase, Val::GuestSpCut) => Val::GuestSpBased,
                     (Op::Add, Val::MemBase, Val::GuestBaseCut) => Val::ValidBase,
                     _ => Val::Any,
@@ -171,42 +170,37 @@ impl ThunkChecker<'_> {
         let off = u32::try_from(inst.imm).map_err(|_| Refused { at, why: Why::Access })?;
         let base = state.get_x(inst.rn);
         let loaded = match base {
+            // The instance's context: the words of it a thunk has a use for.
             Val::VmCtx => {
-                if Some(off) == self.vm.imported {
-                    Val::Globals
+                if off == self.vm.first_global {
+                    Val::FileOffset
                 } else if off == self.vm.memory {
-                    Val::MemDef
-                } else if off == self.vm.store {
-                    Val::StoreCtx
+                    Val::MemBase
+                } else if self.vm.code_directory == Some(off) {
+                    Val::CodeDirBase
+                } else if self.vm.code_directory.and_then(|table| table.checked_add(8)) == Some(off) {
+                    Val::CodeDirLenPtr
+                } else {
+                    return Self::refuse(at, Why::Access);
+                }
+            }
+            // The thread's. The epoch it is to stop at is a number to compare.
+            Val::Thread => {
+                if off == self.vm.block {
+                    Val::Block
                 } else if off == self.vm.epoch {
                     Val::EpochPtr
-                } else if self.vm.code_directory.is_some_and(|t| t.imported && t.at == off) {
-                    Val::TableDef
-                } else {
-                    return Self::refuse(at, Why::Access);
-                }
-            }
-            Val::StoreCtx => {
-                if off == self.vm.deadline {
-                    Val::Deadline
                 } else if off == self.vm.stack_limit {
                     Val::StackLimit
+                } else if off == self.vm.deadline {
+                    Val::Any
                 } else {
                     return Self::refuse(at, Why::Access);
                 }
             }
-            Val::MemDef if off == self.vm.memory_base => Val::MemBase,
             Val::EpochPtr if off == 0 => Val::Any,
-            Val::GlobalPtr(delta) if off == 0 && self.globals_8.contains(&delta) => {
-                if delta == self.sp_global {
-                    Val::GuestSp
-                } else if self.base_global == Some(delta) {
-                    Val::GuestBase
-                } else {
-                    Val::Any
-                }
-            }
-            _ if self.is_globals(base) && self.globals_8.contains(&off) => {
+            Val::CodeDirLenPtr if off == 0 => Val::CodeDirLen,
+            Val::Globals if self.globals_8.contains(&off) => {
                 if off == self.sp_global {
                     Val::GuestSp
                 } else if self.base_global == Some(off) {
@@ -215,11 +209,6 @@ impl ThunkChecker<'_> {
                     Val::Any
                 }
             }
-            _ if self.is_table_def(base) => match self.vm.code_directory {
-                Some(t) if off == t.base => Val::CodeDirBase,
-                Some(t) if off == t.length => Val::CodeDirLen,
-                _ => return Self::refuse(at, Why::Access),
-            },
             _ => return Self::refuse(at, Why::Access),
         };
         state.set_x(inst.rd, loaded);
@@ -262,7 +251,7 @@ impl ThunkChecker<'_> {
             return Self::refuse(at, Why::Access);
         }
         let off = u32::try_from(inst.imm).map_err(|_| Refused { at, why: Why::Access })?;
-        if !self.is_globals(state.get_x(inst.rn)) || !self.globals_8.contains(&off) {
+        if state.get_x(inst.rn) != Val::Globals || !self.globals_8.contains(&off) {
             return Self::refuse(at, Why::Access);
         }
         if off == self.sp_global {
@@ -279,7 +268,7 @@ impl ThunkChecker<'_> {
             return Self::refuse(at, Why::Access);
         }
         let off = u32::try_from(inst.imm).map_err(|_| Refused { at, why: Why::Access })?;
-        if !self.is_globals(state.get_x(inst.rn)) || !self.globals_16.contains(&off) {
+        if state.get_x(inst.rn) != Val::Globals || !self.globals_16.contains(&off) {
             return Self::refuse(at, Why::Access);
         }
         if let Some(idx) = inst.rd.checked_sub(8).filter(|&i| i < 8) {
@@ -295,7 +284,7 @@ impl ThunkChecker<'_> {
             return Self::refuse(at, Why::Access);
         }
         let off = u32::try_from(inst.imm).map_err(|_| Refused { at, why: Why::Access })?;
-        if !self.is_globals(state.get_x(inst.rn)) || !self.globals_16.contains(&off) {
+        if state.get_x(inst.rn) != Val::Globals || !self.globals_16.contains(&off) {
             return Self::refuse(at, Why::Access);
         }
         Ok(Out { falls: Some(state), edge: None })

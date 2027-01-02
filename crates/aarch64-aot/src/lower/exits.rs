@@ -11,7 +11,7 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::I64;
 use cranelift_codegen::ir::{self, InstBuilder, Value};
-use wasmtime_environ::WasmResult;
+use crate::Build;
 
 use super::{Lower, UNWOUND};
 
@@ -54,7 +54,7 @@ impl Lower<'_, '_, '_, '_> {
     /// `pc` with nothing on the host stack. A frame whose call is still to return loses
     /// nothing by it: its return then reaches its function through `__a64_enter` as well.
     pub(super) fn unwind_if_deep(&mut self, pc: Value) {
-        let Some(limit) = self.cx.stack_limit() else { return };
+        let limit = self.cx.stack_limit();
         let sp = self.cx.builder.ins().get_stack_pointer(I64);
         let floor = self.cx.builder.ins().iadd_imm_s(limit, RESERVE);
         let deep = self.cx.builder.ins().icmp(IntCC::UnsignedLessThan, sp, floor);
@@ -74,7 +74,7 @@ impl Lower<'_, '_, '_, '_> {
     /// Leaves the function for `__a64_signal(pc)`, with every register in the register file.
     /// Execution continues at the address that returns: in a handler, or at `pc` again if no
     /// signal was waiting after all. Ends the block.
-    pub(super) fn leave_to_signal(&mut self, pc: Value) -> WasmResult<()> {
+    pub(super) fn leave_to_signal(&mut self, pc: Value) -> Build<()> {
         let block = match self.exits.signal {
             Some(block) => block,
             None => {
@@ -109,20 +109,20 @@ impl Lower<'_, '_, '_, '_> {
 
     /// Fills in the exit blocks the function used. Last: the other blocks that are filled in
     /// at the end (polls, the fault block) leave through them.
-    pub(super) fn fill_exits(&mut self) -> WasmResult<()> {
+    pub(super) fn fill_exits(&mut self) -> Build<()> {
         if let Some(block) = self.exits.ret {
             self.cx.builder.switch_to_block(block);
             if let Some(&pc) = self.cx.builder.block_params(block).first() {
                 match self.hart {
                     Some(_) => self.region_continue(pc)?,
-                    None => self.cx.return_(&[pc]),
+                    None => self.cx.return_(&[pc])?,
                 }
             }
         }
         if let Some(block) = self.exits.stop {
             self.cx.builder.switch_to_block(block);
             if let Some(&value) = self.cx.builder.block_params(block).first() {
-                self.region_return(value);
+                self.region_return(value)?;
             }
         }
         if let Some(block) = self.exits.signal {

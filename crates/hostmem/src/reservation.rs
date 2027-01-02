@@ -505,14 +505,14 @@ impl Reservation {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "wasmtime"))]
+    #[cfg(any(test, feature = "engine"))]
     pub(crate) fn clear_accounting(&self) {
         self.committed_pages.store(0, Ordering::Release);
         self.shared_pages.store(0, Ordering::Release);
         self.committed_high_water_pages.store(0, Ordering::Release);
     }
 
-    #[cfg(any(test, feature = "wasmtime"))]
+    #[cfg(any(test, feature = "engine"))]
     pub(crate) const fn safepoint_lock(&self) -> &Mutex<SafepointPage> {
         &self.safepoint
     }

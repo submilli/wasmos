@@ -13,7 +13,7 @@ use crate::capture::{Buffers, Details, Machine};
 use crate::cells::Cells;
 use crate::error::Error;
 use crate::exception::Exceptions;
-use crate::global::Global;
+use crate::global::{Global, ThreadCell};
 use crate::safepoint::{Safepoint, ThreadHandle};
 use crate::stack::Suspender;
 use crate::store::Store;
@@ -60,13 +60,16 @@ pub(crate) struct ThreadState {
     depth: AtomicU32,
     /// The `Arc` this state is in, for a handle to the thread.
     me: OnceLock<Weak<ThreadState>>,
+    /// What the embedder gave the thread.
+    data: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl ThreadState {
-    pub(crate) fn new(store: &Store) -> Result<Self, Error> {
+    pub(crate) fn new(store: &Store, data: Option<Arc<dyn Any + Send + Sync>>) -> Result<Self, Error> {
         let config = *store.engine().config();
         let cells = store.new_cells()?;
         let safepoint = Safepoint::new(config.safepoint_page)?;
+        let capture = Buffers::new(config.capture)?;
         let state = Self {
             context: Default::default(),
             trap: AtomicU8::new(0),
@@ -80,14 +83,19 @@ impl ThreadState {
             store: store.clone(),
             cells,
             safepoint,
-            capture: Buffers::new(config.capture),
+            capture,
             depth: AtomicU32::new(0),
             me: OnceLock::new(),
+            data,
         };
-        state.set(ctx::EPOCH, store.engine().epoch_address() as u64);
-        state.set(ctx::DEADLINE, u64::MAX);
+        state.set(ctx::EPOCH, store.engine().clock_address() as u64);
+        // Zero: the thread looks at its first safepoint.
+        state.set(ctx::DEADLINE, 0);
         state.set(ctx::GLOBALS, state.cells.address() as u64);
         state.set(ctx::SAFEPOINT_PAGE, state.safepoint.page_address() as u64);
+        if config.safepoints {
+            state.set(ctx::SAFEPOINT_CALL, store.engine().safepoint_call()? as u64);
+        }
         Ok(state)
     }
 
@@ -112,6 +120,10 @@ impl ThreadState {
 
     pub(crate) fn store(&self) -> &Store {
         &self.store
+    }
+
+    pub(crate) fn data(&self) -> Option<&(dyn Any + Send + Sync)> {
+        self.data.as_deref()
     }
 
     pub(crate) fn cancelled(&self) -> bool {
@@ -211,9 +223,9 @@ impl ThreadState {
         let code = TrapCode::from_u8(self.trap.swap(0, Ordering::AcqRel));
         let fault = self.fault_known.swap(false, Ordering::AcqRel);
         let address = self.fault_address.load(Ordering::Acquire);
-        let (registers, frames) = self.capture.as_ref().map(Buffers::take).unwrap_or_default();
+        let (registers, frames, top) = self.capture.as_ref().map(Buffers::take).unwrap_or_default();
         let pc = Some(self.fault_pc.load(Ordering::Acquire));
-        let details = Details { pc, registers, frames };
+        let details = Details { pc, registers, frames, top };
         match code {
             Some(TrapCode::Host) => {
                 let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -281,6 +293,21 @@ impl ThreadState {
         }
         let cell = value.to_cell_in(&self.store)?;
         self.cells.set(slot, cell).ok_or(Error::Internal("a global outside a thread's block"))
+    }
+
+    fn cell_of(&self, cell: ThreadCell) -> Result<u32, Error> {
+        if cell.store == self.store.id() { Ok(cell.slot) } else { Err(Error::WrongStore) }
+    }
+
+    /// This thread's value of the global of `cell`, as it is kept.
+    pub(crate) fn cell(&self, cell: ThreadCell) -> Result<[u64; 2], Error> {
+        self.cells.get(self.cell_of(cell)?).ok_or(Error::Internal("a global outside a thread's block"))
+    }
+
+    /// Changes this thread's value of the global of `cell`.
+    pub(crate) fn set_cell(&self, cell: ThreadCell, value: [u64; 2]) -> Result<(), Error> {
+        let slot = self.cell_of(cell)?;
+        self.cells.set(slot, value).ok_or(Error::Internal("a global outside a thread's block"))
     }
 
     /// Gives this thread the value `other` has of every thread-scoped global.

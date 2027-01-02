@@ -30,9 +30,6 @@ jobs:
         with:
           key: bench-aarch64-linux-arm64
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Build wasmos and the compile timer
         run: cargo build --release -p wasmos-cli --bin wasmos -p wasmos-vm --example compile_time
 

@@ -15,8 +15,8 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I16, I32, I64, I8};
 use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, MemFlagsData, Type, Value};
-use wasmtime_environ::WasmResult;
-use wasmtime_internal_cranelift::TRAP_HEAP_MISALIGNED;
+use crate::Build;
+use wasmos_wasm_compile::TrapCode;
 
 use super::mem::Place;
 use super::{Layout, Lower};
@@ -46,12 +46,12 @@ impl Lower<'_, '_, '_, '_> {
     /// Native address and flags for an atomic access of `bytes` bytes at the address in
     /// `inst`'s base register, which has to be a multiple of that: the host faults on one
     /// that is not, and it is the guest's fault to take.
-    fn atomic_place(&mut self, inst: &Inst, bytes: u8) -> WasmResult<(Value, MemFlagsData)> {
+    fn atomic_place(&mut self, inst: &Inst, bytes: u8) -> Build<(Value, MemFlagsData)> {
         let addr = self.x(inst.rn);
         let place = Place { index: addr, offset: 0, back: None };
         let access = self.access(inst, &place, bytes)?;
         let misaligned = self.cx.builder.ins().band_imm_s(addr, i64::from(bytes).wrapping_sub(1));
-        self.cx.builder.ins().trapnz(misaligned, TRAP_HEAP_MISALIGNED);
+        self.cx.builder.ins().trapnz(misaligned, TrapCode::UnalignedAtomic.to_ir());
         Ok(access)
     }
 
@@ -67,7 +67,7 @@ impl Lower<'_, '_, '_, '_> {
         (low, self.cx.builder.ins().ushr_imm_u(both, 32))
     }
 
-    pub(super) fn atomic(&mut self, inst: &Inst) -> WasmResult<()> {
+    pub(super) fn atomic(&mut self, inst: &Inst) -> Build<()> {
         let ty = access_type(inst.size);
         let bytes = 1_u8.wrapping_shl(inst.size.into());
         match inst.op {
@@ -143,7 +143,7 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// `stxr` and `stxp`: the status register is zero if the store was made.
-    fn store_exclusive(&mut self, inst: &Inst) -> WasmResult<()> {
+    fn store_exclusive(&mut self, inst: &Inst) -> Build<()> {
         let pair = inst.op == Op::Stxp;
         let bytes = 1_u8.wrapping_shl(inst.size.into());
         let guest = self.x(inst.rn);
@@ -159,9 +159,9 @@ impl Lower<'_, '_, '_, '_> {
         self.cx.builder.switch_to_block(attempt);
         let expected = self.cx.global_get(Layout::RESERVED_VALUE)?;
         let total = if pair { bytes.wrapping_mul(2) } else { bytes };
-        let (addr, flags) = self.native(guest, 0, total);
+        let (addr, flags) = self.native(guest, 0, total)?;
         let misaligned = self.cx.builder.ins().band_imm_s(guest, i64::from(total).wrapping_sub(1));
-        self.cx.builder.ins().trapnz(misaligned, TRAP_HEAP_MISALIGNED);
+        self.cx.builder.ins().trapnz(misaligned, TrapCode::UnalignedAtomic.to_ir());
         let failed = if pair && bytes == 8 {
             // The second word must still be what was read, then the first is exchanged, and
             // only then is the second stored.
@@ -203,7 +203,7 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// `casp`: the pairs `rs`, `rs + 1` and `rt`, `rt + 1`.
-    fn compare_swap_pair(&mut self, inst: &Inst) -> WasmResult<()> {
+    fn compare_swap_pair(&mut self, inst: &Inst) -> Build<()> {
         let bytes = 1_u8.wrapping_shl(inst.size.into());
         let (rs2, rt2) = (inst.ra.saturating_add(1), inst.rd.saturating_add(1));
         let (expected_low, expected_high) = (self.x(inst.ra), self.x(rs2));

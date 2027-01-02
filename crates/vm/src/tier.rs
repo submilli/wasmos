@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 use wasmos_aarch64_aot::region;
-use wasmtime::{Engine, Func, Module, Table};
+use wasmos_wasm_engine::{Engine, Func, Module, Table};
 
 use crate::state::StoreResourceLimits;
 
@@ -81,7 +81,7 @@ impl RegionModules {
     pub(crate) fn linkage(&self, engine: &Engine) -> Option<Module> {
         let mut linkage = self.linkage.lock().unwrap_or_else(PoisonError::into_inner);
         if linkage.is_none() {
-            *linkage = Module::new(engine, region::linkage(TABLE_SLOTS)).ok();
+            *linkage = Module::from_desc(engine, region::linkage(TABLE_SLOTS), &region::Linkage).ok();
         }
         linkage.clone()
     }
@@ -253,14 +253,14 @@ impl<I: Isa> Tier<I> {
         self.regions.get(index)?.as_ref()
     }
 
-    /// Resolves a trapping `module` + `module_offset` (`srcloc`) back to its guest `pc`.
-    pub(crate) fn fault_pc(&self, module: &Module, offset: usize) -> Option<u64> {
-        let base = usize::try_from(I::SRCLOC_BASE).ok()?.saturating_add(1);
-        let index = offset.checked_sub(base)?;
+    /// The guest `pc` of the instruction a frame of `module` (by its id) was at, from the
+    /// source location the frame has.
+    pub(crate) fn fault_pc(&self, module: u64, location: u32) -> Option<u64> {
+        let index = usize::try_from(location.checked_sub(I::SRCLOC_BASE.saturating_add(1))?).ok()?;
         self.regions
             .iter()
             .flatten()
-            .find(|region| Module::same(&region.module, module))
+            .find(|region| region.module.id() == module)
             .and_then(|region| region.pcs.get(index).copied())
     }
 

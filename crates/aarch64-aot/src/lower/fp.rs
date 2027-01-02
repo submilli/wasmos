@@ -12,7 +12,7 @@ use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::types::{F32, F32X4, F64, F64X2, I32, I32X4, I64, I64X2, I8X16};
 use cranelift_codegen::ir::{Endianness, InstBuilder, MemFlagsData, Type, Value};
 use wasmos_aarch64::fp::{DEFAULT_NAN_32, DEFAULT_NAN_64};
-use wasmtime_environ::WasmResult;
+use crate::Build;
 
 use super::flags::FlagSrc;
 use super::Lower;
@@ -126,7 +126,7 @@ impl Lower<'_, '_, '_, '_> {
     }
 
     /// A scalar floating-point instruction.
-    pub(super) fn float(&mut self, inst: &Inst) -> WasmResult<()> {
+    pub(super) fn float(&mut self, inst: &Inst) -> Build<()> {
         let ty = if inst.size == 2 { F32 } else { F64 };
         let int = if inst.sf { I64 } else { I32 };
         if rare(inst) {

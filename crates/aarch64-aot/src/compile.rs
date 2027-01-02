@@ -2,16 +2,15 @@
 
 use std::sync::{Arc, OnceLock};
 
-use wasmtime_environ::{DefinedFuncIndex, EntityRef, WasmResult};
-use wasmtime_internal_cranelift::{ForeignCode, ForeignCx, ForeignFunctionSource, ForeignMachineCode, ForeignMachineCx};
+use wasmos_wasm_compile::{BodyCx, FunctionSource, MachineCode, MachineCx, ModuleDesc};
 
+use crate::describe::{self, SYNTHETIC_FUNCS};
 use crate::elf::{Image, Kind};
-use crate::envelope::{self, RESUME_DEFINED_FUNC, SYNTHETIC_FUNCS};
 use crate::lower::{self, Layout};
 use crate::native::{self, Callee, Funcs, Helper, Native, NativeOutcome, NativeReport, Role, SkipCounts};
 use crate::program::Program;
 use crate::tables::Tables;
-use crate::Error;
+use crate::{Build, Error};
 
 /// Identifies this translator's output. It changes whenever anything that decides the
 /// generated code changes (see `build.rs`), with nothing to bump by hand. Whoever caches a
@@ -20,12 +19,17 @@ pub const FINGERPRINT: &str = env!("WASMOS_AARCH64_AOT_FINGERPRINT");
 
 /// A translated executable, ready for the engine to compile.
 pub struct Translation {
-    /// The module's description: an ABI v2 WebAssembly binary with placeholder function
-    /// bodies. Valid input for anything that reads a module's header, imports or sections.
-    pub envelope: Vec<u8>,
-    /// What `CodeBuilder::compile_module_with_foreign_code` takes: the body of each function
-    /// of `envelope`, as Cranelift IR.
-    pub code: Box<dyn std::any::Any + Send + Sync>,
+    /// What the module declares: an ABI v2 module (`docs/abi.md` §18).
+    pub desc: ModuleDesc,
+    /// The body of each function `desc` defines, as Cranelift IR or as machine code: what
+    /// the engine's `Module::from_desc` takes with `desc`.
+    pub code: Arc<dyn FunctionSource + Send + Sync>,
+    /// The name of every function of the module, by its index in it.
+    pub names: Vec<String>,
+    /// The address each function of the guest's starts at, as the file was linked, by the
+    /// function's index: what the source location of its first instruction is. `None` for
+    /// a function of the module's own.
+    pub starts: Vec<Option<u64>>,
     /// Handle to the lazy code source so callers can inspect the native build outcome after
     /// compilation completes (`docs/arch.md` §8.17).
     state: Arc<GuestCode>,
@@ -34,11 +38,28 @@ pub struct Translation {
 impl Translation {
     /// Returns the native own-code build status and counts for this translation.
     ///
-    /// Call after `CodeBuilder::compile_module_with_foreign_code(&*translation.code)` finishes:
-    /// own code is built lazily when the engine first asks for a function.
+    /// Call after the engine compiled the module: own code is built lazily when the engine
+    /// first asks for a function.
     #[must_use]
     pub fn native_report(&self) -> NativeReport {
         self.state.report()
+    }
+
+    /// Where the module's native code has each of the thread's registers, as that code
+    /// says it at its end (`native::meta::decode` reads it): what a fault in the code is
+    /// read back with. `None` for a module without such code. Call after the engine
+    /// compiled the module, as for [`Self::native_report`].
+    #[must_use]
+    pub fn register_map(&self) -> Option<Vec<u8>> {
+        let native = self.state.native.get().filter(|native| native.is_built())?;
+        Some(native.blob.meta.iter().flat_map(|word| word.to_le_bytes()).collect())
+    }
+
+    /// The file's debugging sections, by name: they describe the code by the addresses it
+    /// was linked at, which is what the source location of each instruction is.
+    #[must_use]
+    pub fn debug_sections(&self) -> &[(String, Vec<u8>)] {
+        &self.state.program.image.debug_sections
     }
 }
 
@@ -53,6 +74,8 @@ enum NativeRequest {
 struct GuestCode {
     program: Program,
     layout: Layout,
+    /// The first function the module defines: `_start`.
+    first: u32,
     segments: Vec<(u64, u32)>,
     request: NativeRequest,
     /// The guest's code as machine code, in a module that has it (`native`): built when the
@@ -71,6 +94,10 @@ pub struct Options {
     /// ([`translate_object_with`]); every module of a process has to be made so, or none,
     /// since one goes to another's code with the registers where they are.
     pub native: bool,
+    /// The cell of a thread's block the register file starts at, if every store the module
+    /// is instantiated in gives it that one: compiled code then has the registers at a
+    /// constant distance from the block, and the engine refuses the module elsewhere.
+    pub registers_at: Option<u32>,
 }
 
 impl GuestCode {
@@ -78,9 +105,9 @@ impl GuestCode {
     /// loop that keeps guest code running. In an object nothing calls them.
     fn of_executable(
         &self,
-        cx: &mut ForeignCx<'_, '_, '_>,
-        build: impl FnOnce(&mut ForeignCx<'_, '_, '_>) -> WasmResult<()>,
-    ) -> WasmResult<()> {
+        cx: &mut BodyCx<'_, '_, '_>,
+        build: impl FnOnce(&mut BodyCx<'_, '_, '_>) -> Build<()>,
+    ) -> Build<()> {
         match self.program.image.kind {
             Kind::Executable => build(cx),
             Kind::Object => lower::unknown_function(cx),
@@ -91,7 +118,7 @@ impl GuestCode {
 impl GuestCode {
     /// The module's native code, built when the engine first asks for a function that
     /// depends on it, for the memory layout the engine has.
-    fn native(&self, cx: &ForeignMachineCx<'_>) -> WasmResult<&Native> {
+    fn native(&self, cx: &MachineCx<'_>) -> Build<&Native> {
         let host = crate::machine::host(cx)?;
         Ok(self.native.get_or_init(|| native::build(&self.program, host)))
     }
@@ -102,15 +129,21 @@ impl GuestCode {
     /// itself. `None` for any other function, which is then compiled. Asked for every guest
     /// function and enter-anywhere copy before it is, so the code is built by the time
     /// `guest_layout` is.
-    fn unreached(&self, index: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<Option<ForeignMachineCode>> {
-        let (Some(_), Some(guest)) = (self.layout.native, index.index().checked_sub(SYNTHETIC_FUNCS as usize)) else {
+    fn unreached(&self, defined: usize, cx: &MachineCx<'_>) -> Build<Option<MachineCode>> {
+        let (Some(_), Some(guest)) = (self.layout.native, defined.checked_sub(SYNTHETIC_FUNCS as usize)) else {
             return Ok(None);
         };
         let native = self.native(cx)?;
         if guest < self.program.functions.len() && !native.runs_compiled(guest) {
-            return crate::machine::resume_stub(DefinedFuncIndex::from_u32(RESUME_DEFINED_FUNC), cx).map(Some);
+            return crate::machine::resume_stub(self.layout.resume_func).map(Some);
         }
         Ok(None)
+    }
+
+    /// Which of the functions the module defines `func` is, counted from `_start`.
+    fn defined(&self, func: u32) -> Build<usize> {
+        let defined = func.checked_sub(self.first).and_then(|defined| usize::try_from(defined).ok());
+        defined.ok_or_else(|| wasmos_wasm_compile::CompileError::Body(format!("function {func} is an import")))
     }
 
     /// What a guest function is compiled with. In a module with native code every transfer
@@ -149,16 +182,15 @@ impl GuestCode {
     }
 
     /// What function `index` is to the module's native code, if it is one of that code's.
-    fn native_role(&self, index: DefinedFuncIndex) -> Option<Role> {
-        self.layout.native?;
-        let guest = self.program.functions.len().saturating_add(self.program.twins.len());
-        Funcs::role(index.index().checked_sub(SYNTHETIC_FUNCS as usize)?.checked_sub(guest)?)
+    fn native_role(&self, func: u32) -> Option<Role> {
+        let funcs = self.layout.native?;
+        Funcs::role(usize::try_from(func.checked_sub(funcs.first)?).ok()?)
     }
 }
 
-impl ForeignFunctionSource for GuestCode {
-    fn translate(&self, index: DefinedFuncIndex, cx: &mut ForeignCx<'_, '_, '_>) -> WasmResult<()> {
-        match index.index() {
+impl FunctionSource for GuestCode {
+    fn body(&self, func: u32, cx: &mut BodyCx<'_, '_, '_>) -> Build<()> {
+        match self.defined(func)? {
             0 => self.of_executable(cx, |cx| lower::start_function(cx, &self.layout, &self.segments)),
             1 => self.of_executable(cx, |cx| lower::enter_function(cx, &self.layout)),
             2 => lower::unknown_function(cx),
@@ -178,7 +210,7 @@ impl ForeignFunctionSource for GuestCode {
                     None => lower::guest_function(cx, &self.program, self.guest_layout(), guest, false),
                     Some(ordinal) => match self.program.twins.get(ordinal) {
                         Some(&twin) => lower::guest_function(cx, &self.program, self.guest_layout(), twin, true),
-                        None => match self.native_role(index) {
+                        None => match self.native_role(func) {
                             Some(Role::Callee(Callee::Compiled(Helper::Fallback))) => lower::fallback_function(cx, &self.layout),
                             Some(Role::Callee(Callee::Compiled(Helper::Poll))) => lower::poll_function(cx, &self.layout),
                             Some(Role::Callee(Callee::Compiled(Helper::Fault))) => lower::fault_function(cx, &self.layout),
@@ -196,49 +228,22 @@ impl ForeignFunctionSource for GuestCode {
 
     /// Guest code delivers signals itself (`lower::signal`): a handler is entered by changing
     /// the registers, which only the function that holds them can do.
-    fn takes_signal_poll(&self, index: DefinedFuncIndex) -> bool {
-        match self.native_role(index) {
+    fn takes_poll(&self, func: u32) -> bool {
+        match self.native_role(func) {
             Some(role) => role == Role::Callee(Callee::Compiled(Helper::Poll)),
-            None => index.index() >= SYNTHETIC_FUNCS as usize,
+            None => func.saturating_sub(self.first) >= SYNTHETIC_FUNCS,
         }
     }
 
-    fn machine_code(&self, index: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<Option<ForeignMachineCode>> {
-        match self.native_role(index) {
+    fn machine_code(&self, func: u32, cx: &MachineCx<'_>) -> Build<Option<MachineCode>> {
+        match self.native_role(func) {
             Some(Role::Callee(Callee::Compiled(_) | Callee::ClockGettime)) => Ok(None),
-            None => self.unreached(index, cx),
+            None => self.unreached(self.defined(func)?, cx),
             Some(role) => {
-                let first = index.as_u32().saturating_sub(Funcs::ordinal(role));
+                let first = func.saturating_sub(Funcs::ordinal(role));
                 let srcloc = |pc: u64| self.layout.srcloc_bias.map(|_| self.layout.srcloc(pc)).filter(|&loc| loc != u32::MAX);
                 let code_directory = self.layout.native.and_then(|funcs| funcs.code_directory);
                 crate::machine::body(self.native(cx)?, role, first, code_directory, &srcloc, cx).map(Some)
-            }
-        }
-    }
-
-    fn srcloc_range(&self, index: DefinedFuncIndex) -> Option<(u32, u32)> {
-        self.layout.srcloc_bias?;
-        // The native code has locations of every function of the program.
-        if self.native_role(index) == Some(Role::Callee(Callee::Code)) {
-            let (start, end) = self.program.image.text_span();
-            return Some((self.layout.srcloc(start), self.layout.srcloc(end))).filter(|&(start, end)| start <= end && end != u32::MAX);
-        }
-        let guest = index.index().checked_sub(SYNTHETIC_FUNCS as usize);
-        let func = guest.and_then(|guest| {
-            self.program.functions.get(guest).or_else(|| {
-                let ordinal = guest.checked_sub(self.program.functions.len())?;
-                let &twin = self.program.twins.get(ordinal)?;
-                self.program.functions.get(twin)
-            })
-        });
-        match func {
-            Some(func) => Some((self.layout.srcloc(func.start), self.layout.srcloc(func.end))),
-            // A function that exists only in the module (the entry glue) takes one
-            // location from the top of the 32-bit space, which no executable's code reaches.
-            // The engine's DWARF writer needs every function to have one.
-            None => {
-                let at = (u32::MAX - 2).checked_sub(index.as_u32())?;
-                Some((at, at.saturating_add(1)))
             }
         }
     }
@@ -285,7 +290,7 @@ pub fn native_object_code(elf: &[u8], at: u64, host: native::Host) -> Result<Nat
 }
 
 /// Builds and verifies native own code for the executable `elf` on `host` and returns its
-/// structured report without invoking Wasmtime.
+/// structured report without an engine.
 pub fn native_report(elf: &[u8], host: native::Host) -> Result<NativeReport, Error> {
     let program = Program::new(Image::parse(elf, Kind::Executable)?)?;
     let total_functions = u32::try_from(program.functions.len()).unwrap_or(u32::MAX);
@@ -312,16 +317,16 @@ fn translate_as(elf: &[u8], kind: Kind, options: Options, at: Option<u64>) -> Re
         NativeRequest::Requested
     };
     let native = request == NativeRequest::Requested;
-    let envelope = envelope::build(&program, &tables, native);
-    let code = Arc::new(GuestCode {
+    let described = describe::build(&program, &tables, native, options.registers_at);
+    let state = Arc::new(GuestCode {
         program,
-        layout: envelope.layout,
-        segments: envelope.segments,
+        first: described.desc.imported_funcs,
+        layout: described.layout,
+        segments: described.segments,
         request,
         native: OnceLock::new(),
         plain: OnceLock::new(),
     });
-    let state = Arc::clone(&code);
-    let source: Arc<dyn ForeignFunctionSource> = code;
-    Ok(Translation { envelope: envelope.wasm, code: Box::new(ForeignCode(source)), state })
+    let code: Arc<dyn FunctionSource + Send + Sync> = Arc::clone(&state) as _;
+    Ok(Translation { desc: described.desc, code, names: described.names, starts: described.starts, state })
 }

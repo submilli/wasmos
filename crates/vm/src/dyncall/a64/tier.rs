@@ -28,15 +28,15 @@ use sha2::{Digest, Sha256};
 use wasmos_kernel::dyncall_counts::DyncallCounts;
 use wasmos_aarch64::{Bus, Cpu, Event, run, run_cached, run_profiled};
 use wasmos_aarch64_aot::region::{self, POLL, Target};
-use wasmtime::{Caller, CodeBuilder, Extern, Func, Module, Ref, Trap, Val, WasmBacktrace};
+use wasmos_wasm_engine::{CompileError, Error as EngineError, Extern, Func, Module, TrapCode, Val};
 
 use super::super::{GuestBus, proc_mem};
-use crate::fault::HostTrap;
+use crate::dyn_code::{elf_of, with_a64_cache, with_a64_tier as tier};
+use crate::fault::{ExecResult, HostTrap};
 use crate::os::Os;
-use crate::tier::{Links, REGION_INSTS, Region, TABLE_SLOTS};
+use crate::proc_store::Caller;
 use crate::process_vm::instantiate_from_host;
-use crate::dyn_code::{a64_tier_of as tier_of, a64_tier_of_mut as tier_of_mut, elf_of, with_a64_cache};
-use crate::state::StoreData;
+use crate::tier::{Links, REGION_INSTS, Region, TABLE_SLOTS};
 
 /// Why [`run_code`] returned.
 pub(super) enum Stop {
@@ -61,8 +61,8 @@ enum Left {
 /// The memory the code of process `pid` runs against. In a translated process it fetches
 /// instructions only from where generated code may be (`crate::elf_dyn`), so neither the
 /// interpreter nor a region ever runs a module's code.
-fn bus<'a>(caller: &'a mut Caller<'_, StoreData>, os: &'a Os, pid: i32) -> Result<GuestBus<'a>, HostTrap> {
-    let code = elf_of(&*caller).map(|elf| Arc::clone(elf.code()));
+fn bus<'a>(caller: &'a Caller<'_, '_>, os: &'a Os, pid: i32) -> Result<GuestBus<'a>, HostTrap> {
+    let code = elf_of(caller, |elf| Arc::clone(elf.code()));
     Ok(GuestBus::new(proc_mem(caller, os, pid)?, &*os.clock).fetching_from(code))
 }
 
@@ -101,7 +101,6 @@ fn key_of(
     for field in layout {
         hasher.update(u64::try_from(field).unwrap_or(u64::MAX).to_le_bytes());
     }
-    hasher.update([u8::from(target.shared_memory)]);
     hasher.update(target.table_slots.to_le_bytes());
     hasher.update(found.head.to_le_bytes());
     hasher.update(u64::try_from(REGION_INSTS).unwrap_or(u64::MAX).to_le_bytes());
@@ -114,52 +113,60 @@ fn key_of(
 }
 
 /// The process's table of regions, made on first use: one more instance in its Store.
-fn links(caller: &mut Caller<'_, StoreData>, os: &Os) -> Option<Links> {
-    if let Some(links) = tier_of(caller).links() {
+fn links(caller: &mut Caller<'_, '_>, os: &Os) -> Option<Links> {
+    if let Some(links) = tier(caller, |tier| tier.links()) {
         return Some(links);
     }
     let module = os.host.region_modules().linkage(caller.engine())?;
     let instance = instantiate_from_host(caller, &module, &[])?;
-    let table = instance.get_table(&mut *caller, region::LINKAGE_TABLE)?;
-    let miss = instance.get_func(&mut *caller, region::LINKAGE_MISS)?;
-    table.fill(&mut *caller, 0, Ref::Func(Some(miss)), u64::from(TABLE_SLOTS)).ok()?;
+    let table = instance.table(caller.store(), region::LINKAGE_TABLE).ok()??;
+    let miss = instance.func(caller.store(), region::LINKAGE_MISS).ok()??;
+    table.fill(caller.store(), 0, Val::FuncRef(Some(miss)), u64::from(TABLE_SLOTS)).ok()?;
     let links = Links { table, miss };
-    tier_of_mut(caller).set_links(links);
+    tier(caller, |tier| tier.set_links(links));
     Some(links)
 }
 
 /// Takes out of the table the regions whose code may have changed since a region last ran.
 /// Before anything else is done with the table, and before any region is called.
-fn settle(caller: &mut Caller<'_, StoreData>) {
-    let Some(unlink) = tier_of_mut(caller).take_unlink() else { return };
-    let Some(Links { table, miss }) = tier_of(caller).links() else { return };
-    let miss = || Ref::Func(Some(miss));
+fn settle(caller: &Caller<'_, '_>) {
+    let Some((unlink, Links { table, miss })) =
+        tier(caller, |tier| tier.take_unlink().and_then(|unlink| Some((unlink, tier.links()?))))
+    else {
+        return;
+    };
+    let store = caller.store();
+    let miss = || Val::FuncRef(Some(miss));
     let done = if unlink.all {
-        table.fill(&mut *caller, 0, miss(), u64::from(TABLE_SLOTS)).is_ok()
+        table.fill(store, 0, miss(), u64::from(TABLE_SLOTS)).is_ok()
     } else {
-        unlink.slots.iter().all(|&slot| table.set(&mut *caller, u64::from(slot), miss()).is_ok())
+        unlink.slots.iter().all(|&slot| table.set(store, u64::from(slot), miss()).is_ok())
     };
     if !done {
-        tier_of_mut(caller).give_up();
+        tier(caller, |tier| tier.give_up());
     }
 }
 
 /// Promotes `pc` of fresh region `index` into `REGIONS_TABLE` when entered from the host.
-fn promote(caller: &mut Caller<'_, StoreData>, index: usize, pc: u64, func: Func) {
-    let Some(slot) = tier_of_mut(caller).promote_entry(index, pc) else { return };
-    let Some(Links { table, .. }) = tier_of(caller).links() else { return };
-    if table.set(&mut *caller, u64::from(slot), Ref::Func(Some(func))).is_err() {
-        tier_of_mut(caller).give_up();
+fn promote(caller: &Caller<'_, '_>, index: usize, pc: u64, func: Func) {
+    let Some((slot, Links { table, .. })) =
+        tier(caller, |tier| tier.promote_entry(index, pc).and_then(|slot| Some((slot, tier.links()?))))
+    else {
+        return;
+    };
+    if table.set(caller.store(), u64::from(slot), Val::FuncRef(Some(func))).is_err() {
+        tier(caller, |tier| tier.give_up());
     }
 }
 
 /// Puts region `index`, whose code is what memory holds, into the table.
-fn link(caller: &mut Caller<'_, StoreData>, index: usize, func: Func) {
-    let slots = tier_of_mut(caller).link(index);
-    let Some(Links { table, .. }) = tier_of(caller).links() else { return };
-    let done = slots.iter().all(|&slot| table.set(&mut *caller, u64::from(slot), Ref::Func(Some(func))).is_ok());
+fn link(caller: &Caller<'_, '_>, index: usize, func: Func) {
+    let (slots, links) = tier(caller, |tier| (tier.link(index), tier.links()));
+    let Some(Links { table, .. }) = links else { return };
+    let store = caller.store();
+    let done = slots.iter().all(|&slot| table.set(store, u64::from(slot), Val::FuncRef(Some(func))).is_ok());
     if !done {
-        tier_of_mut(caller).give_up();
+        tier(caller, |tier| tier.give_up());
     }
 }
 
@@ -167,7 +174,7 @@ fn link(caller: &mut Caller<'_, StoreData>, index: usize, func: Func) {
 /// or Cranelift (`native_lse == None`).
 #[allow(clippy::type_complexity)]
 fn compile_region(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &Caller<'_, '_>,
     os: &Os,
     pid: i32,
     pc: u64,
@@ -193,19 +200,14 @@ fn compile_region(
         Some(module) => module,
         None => {
             let translation = region::translate_with(found, target, native_lse.is_some());
-            let mut builder = CodeBuilder::new(caller.engine());
-            let compiled: wasmtime::Result<Module> = builder
-                .wasm_binary(&translation.envelope, None)
-                .and_then(|builder| builder.compile_module_with_foreign_code(&*translation.code));
-            let module = match compiled {
+            let module = match Module::from_desc(caller.engine(), translation.desc, &*translation.code) {
                 Ok(module) => module,
-                Err(err) => {
-                    let msg = err.to_string();
-                    if msg.contains("verifier refused") {
-                        eprintln!("wasmos: warning: a64-native region {pc:#x}: {msg}; falling back to compiled code");
-                    }
+                // What the translator says of a body of its own: the verifier's refusal.
+                Err(EngineError::Compile(CompileError::Body(why))) if native_lse.is_some() => {
+                    eprintln!("wasmos: warning: a64-native region {pc:#x}: {why}; falling back to compiled code");
                     return Ok(None);
                 }
+                Err(_) => return Ok(None),
             };
             os.host.region_modules().keep(key, &module);
             module
@@ -217,11 +219,11 @@ fn compile_region(
 /// Translates the region around the hot block at `pc` and adds it to the process. `None`
 /// when there is nothing to translate there, or the engine would not take it; the block is
 /// then not reported again.
-fn translate(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32, pc: u64) -> Result<Option<Func>, HostTrap> {
+fn translate(caller: &mut Caller<'_, '_>, os: &Os, pid: i32, pc: u64) -> Result<Option<Func>, HostTrap> {
     let started = Instant::now();
     let Some(memory) = os.process_memory(pid) else { return Ok(None) };
     let Some(Links { table, .. }) = links(caller, os) else { return Ok(None) };
-    let target = Target { hart: Cpu::LAYOUT, shared_memory: false, table_slots: TABLE_SLOTS };
+    let target = Target { hart: Cpu::LAYOUT, table_slots: TABLE_SLOTS };
     let native_lse = crate::aarch64::a64_native().then(crate::aarch64::a64_host_lse);
     let compiled = match compile_region(caller, os, pid, pc, target, native_lse)? {
         Some(built) => Some(built),
@@ -231,32 +233,33 @@ fn translate(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32, pc: u64) -> 
     let Some((module, code, entries, pcs, shared)) = compiled else { return Ok(None) };
     let imports = [Extern::Memory(memory), Extern::Table(table)];
     let Some(instance) = instantiate_from_host(caller, &module, &imports) else { return Ok(None) };
-    let Some(func) = instance.get_func(&mut *caller, region::EXPORT) else { return Ok(None) };
+    let Some(func) = instance.func(caller.store(), region::EXPORT).ok().flatten() else { return Ok(None) };
 
     let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let tier = tier_of_mut(caller);
-    let index = tier.insert(Region { module, func, code, entries, pcs, fresh: true });
-    let count = if shared { &mut tier.counts.shared } else { &mut tier.counts.compiled };
-    *count = count.saturating_add(1);
-    tier.counts.compile_micros = tier.counts.compile_micros.saturating_add(micros);
+    let index = tier(caller, |tier| {
+        let index = tier.insert(Region { module, func, code, entries, pcs, fresh: true });
+        let count = if shared { &mut tier.counts.shared } else { &mut tier.counts.compiled };
+        *count = count.saturating_add(1);
+        tier.counts.compile_micros = tier.counts.compile_micros.saturating_add(micros);
+        index
+    });
     link(caller, index, func);
     Ok(Some(func))
 }
 
 /// Whether the bytes `region` was translated from are still what memory holds, executable.
-fn current(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32, index: usize) -> Result<bool, HostTrap> {
-    let Some(region) = tier_of(caller).find_index(index) else { return Ok(false) };
-    let spans: Vec<(u64, u64)> = region
-        .code
-        .iter()
-        .map(|(start, bytes)| (*start, start.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))))
-        .collect();
+fn current(caller: &Caller<'_, '_>, os: &Os, pid: i32, index: usize) -> Result<bool, HostTrap> {
+    let spans: Option<Vec<(u64, u64)>> = tier(caller, |tier| {
+        let code = &tier.find_index(index)?.code;
+        let end = |start: &u64, bytes: &[u8]| start.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        Some(code.iter().map(|(start, bytes)| (*start, end(start, bytes))).collect())
+    });
+    let Some(spans) = spans else { return Ok(false) };
     let now = {
         let mut bus = bus(caller, os, pid)?;
         code_of(&mut bus, &spans)
     };
-    let same = tier_of(caller).find_index(index).is_some_and(|region| now.as_ref() == Some(&region.code));
-    Ok(same)
+    Ok(tier(caller, |tier| tier.find_index(index).is_some_and(|region| now.as_ref() == Some(&region.code))))
 }
 
 /// The region to run at `pc`: the one the process has, if its code is still there, or with
@@ -264,15 +267,16 @@ fn current(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32, index: usize) 
 /// interpreter, which then runs it: nothing translated starts there any more, and a block
 /// that was only hot is either counted again or not reported again.
 fn region_at(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     os: &Os,
     pid: i32,
     pc: u64,
     hot: bool,
 ) -> Result<Option<Func>, HostTrap> {
     settle(caller);
-    if let Some((index, region)) = tier_of(caller).find(pc) {
-        let (func, fresh) = (region.func, region.fresh);
+    if let Some((index, func, fresh)) =
+        tier(caller, |tier| tier.find(pc).map(|(index, region)| (index, region.func, region.fresh)))
+    {
         if fresh {
             promote(caller, index, pc, func);
             return Ok(Some(func));
@@ -282,63 +286,65 @@ fn region_at(
             return Ok(Some(func));
         }
         // Its code changed. The entries count from zero again.
-        tier_of_mut(caller).drop_region(index);
+        tier(caller, |tier| tier.drop_region(index));
         return Ok(None);
     }
     if !hot {
         return Ok(None);
     }
-    let tier = tier_of_mut(caller);
-    if !tier.enabled() || !tier.has_room() {
-        if tier.enabled() {
-            tier.counts.refused = tier.counts.refused.saturating_add(1);
+    let room = tier(caller, |tier| {
+        let room = tier.enabled() && tier.has_room();
+        if !room {
+            if tier.enabled() {
+                tier.counts.refused = tier.counts.refused.saturating_add(1);
+            }
+            tier.heat_mut().refuse(pc);
         }
-        tier.heat_mut().refuse(pc);
+        room
+    });
+    if !room {
         return Ok(None);
     }
     let func = translate(caller, os, pid, pc)?;
     if func.is_none() {
-        tier_of_mut(caller).heat_mut().refuse(pc);
+        tier(caller, |tier| tier.heat_mut().refuse(pc));
     }
     Ok(func)
 }
 
 /// Calls `func` on `cpu`, and counts the call and the instructions it ran.
 fn call(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     func: Func,
     cpu: &mut Cpu,
     counts: &mut DyncallCounts,
-) -> wasmtime::Result<Left> {
+) -> ExecResult<Left> {
     counts.region_calls = counts.region_calls.saturating_add(1);
     let (pc, before) = (cpu.pc(), cpu.instret());
     // The region reads and writes the hart through this address, and nothing here touches
     // the hart until the call has returned.
     let hart = u64::try_from(std::ptr::from_mut(cpu).expose_provenance()).unwrap_or(0);
-    let mut out = [Val::I64(0)];
     let args = [Val::I64(hart.cast_signed()), Val::I64(pc.cast_signed())];
-    let outcome = func.call_on_fiber(&mut *caller, &args, &mut out);
+    let mut out = [Val::I64(0)];
+    let outcome = caller.call_into(func, &args, &mut out);
     counts.translated = counts.translated.saturating_add(cpu.instret().wrapping_sub(before));
     match outcome {
         Ok(()) => {}
         Err(err)
             if matches!(
-                err.downcast_ref::<Trap>(),
-                Some(Trap::MemoryOutOfBounds | Trap::HeapMisaligned)
+                err.trap().map(|trap| trap.code()),
+                Some(TrapCode::MemoryOutOfBounds | TrapCode::UnalignedAtomic)
             ) =>
         {
-            if let Some(fault_pc) = err
-                .downcast_ref::<WasmBacktrace>()
-                .and_then(|bt| bt.frames().first())
-                .and_then(|frame| Some((frame.module(), frame.module_offset()?)))
-                .and_then(|(module, offset)| tier_of(caller).fault_pc(module, offset))
-            {
+            // The frame the trap is in says which instruction of the guest's it was.
+            let at = err.frames().first().and_then(|frame| Some((frame.module?, frame.location?)));
+            if let Some(fault_pc) = at.and_then(|(module, loc)| tier(caller, |tier| tier.fault_pc(module, loc))) {
                 cpu.set_pc(fault_pc);
             }
             return Ok(Left::Fault);
         }
         Err(err) => return Err(err),
-    }
+    };
     Ok(match out.first().and_then(Val::i64).map(i64::cast_unsigned) {
         // The address to go on at is in the hart. A branch to this very value comes back the
         // same way, and the interpreter then reports that nothing can be fetched there.
@@ -356,15 +362,15 @@ fn call(
 /// it is and interpreted where it is not, until something only the caller can deal with.
 /// What ran translated is added to `counts`.
 pub(super) fn run_code(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     os: &Os,
     pid: i32,
     cpu: &mut Cpu,
     budget: u64,
     counts: &mut DyncallCounts,
-) -> wasmtime::Result<Stop> {
+) -> ExecResult<Stop> {
     let start = cpu.instret();
-    let translating = tier_of(caller).enabled();
+    let translating = tier(caller, |tier| tier.enabled());
     loop {
         let left = budget.saturating_sub(cpu.instret().wrapping_sub(start));
         let event = with_a64_cache(caller, |caller, cache, heat| {
@@ -393,11 +399,12 @@ pub(super) fn run_code(
                 }
                 Left::Refused => {
                     let pc = cpu.pc();
-                    let tier = tier_of_mut(caller);
-                    if let Some((index, _)) = tier.find(pc) {
-                        tier.drop_region(index);
-                    }
-                    tier.heat_mut().refuse(pc);
+                    tier(caller, |tier| {
+                        if let Some(index) = tier.find(pc).map(|(index, _)| index) {
+                            tier.drop_region(index);
+                        }
+                        tier.heat_mut().refuse(pc);
+                    });
                     break;
                 }
             }

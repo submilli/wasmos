@@ -1,7 +1,7 @@
 //! Engine-free OS kernel state structures (`KernelState`, `ProcessEntry`, `ThreadEntry`).
 //!
 //! Holds all process, thread, descriptor, pipe, futex, signal, VFS, TTY, network, and
-//! scheduling state with zero dependency on Wasmtime types (`docs/arch.md` §3.2, §4.3, §5.1).
+//! scheduling state with zero dependency on the engine's types (`docs/arch.md` §3.2, §4.3, §5.1).
 
 #![forbid(unsafe_code)]
 
@@ -131,7 +131,7 @@ pub struct ExitedProc {
     pub started_ns: u64,
 }
 
-/// Kernel-side thread descriptor (`docs/arch.md` §3.2, §4.3). Contains zero Wasmtime handles.
+/// Kernel-side thread descriptor (`docs/arch.md` §3.2, §4.3). Contains no handle of the engine's.
 pub struct ThreadEntry {
     pub tid: i32,
     pub pid: i32,
@@ -233,7 +233,7 @@ impl ThreadEntry {
     }
 }
 
-/// Kernel-side process descriptor (`docs/arch.md` §3.2, §4.2). Contains zero Wasmtime handles.
+/// Kernel-side process descriptor (`docs/arch.md` §3.2, §4.2). Contains no handle of the engine's.
 pub struct ProcessEntry {
     pub pid: i32,
     pub ppid: i32,

@@ -77,7 +77,7 @@ def render_markdown_report(data: dict[str, Any]) -> str:
     lines.append(f"| Host RAM | {_mib(env.get('host_memory_bytes'))} |")
     lines.append(f"| Host OS / Arch | `{env.get('os', '?')} {env.get('os_release', '')} ({env.get('arch', '?')})` |")
     lines.append(f"| Git Revision | `{env.get('git_commit', 'unknown')}` (dirty: `{env.get('git_dirty', '?')}`) |")
-    lines.append(f"| Rust / Wasmtime | `{env.get('rustc_version', 'unknown')}` / Wasmtime `49.0.6` |")
+    lines.append(f"| Rust | `{env.get('rustc_version', 'unknown')}` |")
     lines.append(f"| Host Worker Threads | `{cfg.get('workers')}` |")
     first_rep = next(
         (m.get("prepared_in_memory") for m in data.get("wasmos", {}).values() if m.get("prepared_in_memory")),
@@ -297,8 +297,8 @@ def render_markdown_report(data: dict[str, Any]) -> str:
     lines.append(
         "Distinguishes fixed **shared host baseline** (Engine, Linker, compiled `ModuleCache`, "
         "unpacked `BaseImage` after warmup) from **incremental memory** added across the step. "
-        "`Peak Addr Spaces` counts simultaneously live hostmem reservations (`2` per single-process "
-        "Wasmtime OS: guest memory + GC heap); for fast-exiting batches such as `node_version` at "
+        "`Peak Addr Spaces` counts simultaneously live hostmem reservations (one per guest "
+        "process: its memory); for fast-exiting batches such as `node_version` at "
         "N>=100, earlier OSes exit while later ones wait for a boot slot, capping simultaneously "
         "live OSes (~15 at 14 workers) and keeping `Peak Committed` flat (~980 MiB)."
     )

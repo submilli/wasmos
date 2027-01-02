@@ -127,6 +127,26 @@ impl ThreadState {
         }
     }
 
+    /// A host function failed with `pending`, which is not a trap: the entry trampoline the
+    /// thread was entered through returns as for a trap and reports it. `None` when there
+    /// is no such trampoline to continue in; nothing is recorded then.
+    ///
+    /// A trap is not taken this way: it is raised by a fault in the host function's
+    /// trampoline, which is what gives it the registers and frames of where it happened.
+    pub(crate) fn failed(&self, pending: Pending) -> Result<Landing, Pending> {
+        if matches!(pending, Pending::Error(Error::Trap(_))) {
+            return Err(pending);
+        }
+        let [sp, fp, pc] = self.entry().map(|word| usize::try_from(word).ok());
+        let (Some(sp), Some(fp), Some(pc)) = (sp, fp, pc) else { return Err(pending) };
+        if pc == 0 {
+            return Err(pending);
+        }
+        self.fail(pending);
+        self.trap.store(TrapCode::Host as u8, Ordering::Release);
+        Ok(Landing { pc, sp, fp, payload: 0 })
+    }
+
     /// Nothing caught the exception before the host: the entry trampoline returns as for
     /// a trap, and what it reports is the exception.
     fn uncaught(&self, address: usize, [pc, sp, fp]: [usize; 3]) -> Result<Landing, Error> {

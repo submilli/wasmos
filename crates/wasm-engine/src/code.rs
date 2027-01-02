@@ -67,6 +67,11 @@ impl CodeMemory {
         Ok(Self { mapping, len })
     }
 
+    /// How many bytes the code has.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
     /// The bytes of the code.
     pub(crate) fn text(&self) -> Option<Vec<u8>> {
         let mut text = vec![0; self.len];

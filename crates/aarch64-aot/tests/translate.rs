@@ -10,9 +10,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use wasmos_abi::syscalls::{lookup_by_import_name, LINUX_MODULE};
-use wasmos_abi::{TargetHeader, EXPORT_THREAD_START, TARGET_SECTION_NAME};
-use wasmos_aarch64_aot::{translate, translate_object, Error, FINGERPRINT, TARGET_HEADER};
-use wasmtime_environ::wasmparser::{Parser, Payload, TypeRef, Validator, WasmFeatures};
+use wasmos_abi::EXPORT_THREAD_START;
+use wasmos_aarch64_aot::{link, translate, translate_object, Error, FINGERPRINT};
+use wasmos_wasm_compile::{AddrType, ImportKind, ModuleDesc};
 
 const FIXTURES: [&str; 8] = ["crash", "exceptions", "process", "signals", "tables", "tablesfar", "threads", "torture"];
 
@@ -23,58 +23,38 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-fn envelope(name: &str) -> Vec<u8> {
-    translate(&fixture(name)).unwrap_or_else(|e| panic!("translate {name}: {e}")).envelope
+fn described(name: &str) -> ModuleDesc {
+    translate(&fixture(name)).unwrap_or_else(|e| panic!("translate {name}: {e}")).desc
 }
 
-/// What a module imports and exports, and its target header.
+/// What a module imports and exports.
 #[derive(Default)]
 struct Shape {
     imports: Vec<(String, String)>,
     exports: BTreeSet<String>,
-    header: Option<TargetHeader>,
     memory64: bool,
     functions: u32,
 }
 
-fn shape(wasm: &[u8]) -> Shape {
-    let mut shape = Shape::default();
-    for payload in Parser::new(0).parse_all(wasm) {
-        match payload.unwrap_or_else(|e| panic!("parse: {e}")) {
-            Payload::ImportSection(reader) => {
-                for import in reader.into_imports() {
-                    let import = import.unwrap_or_else(|e| panic!("import: {e}"));
-                    if let TypeRef::Memory(memory) = import.ty {
-                        shape.memory64 = memory.memory64 && !memory.shared;
-                    }
-                    shape.imports.push((import.module.to_string(), import.name.to_string()));
-                }
-            }
-            Payload::ExportSection(reader) => {
-                for export in reader {
-                    shape.exports.insert(export.unwrap_or_else(|e| panic!("export: {e}")).name.to_string());
-                }
-            }
-            Payload::FunctionSection(reader) => shape.functions = reader.count(),
-            Payload::CustomSection(section) if section.name() == TARGET_SECTION_NAME => {
-                shape.header = TargetHeader::decode(section.data()).ok();
-            }
-            _ => {}
+fn shape(desc: &ModuleDesc) -> Shape {
+    let mut shape = Shape { functions: desc.defined_funcs(), ..Shape::default() };
+    for import in &desc.imports {
+        if let ImportKind::Memory(memory) = import.kind {
+            shape.memory64 = memory.addr == AddrType::I64;
         }
+        shape.imports.push((import.module.clone(), import.name.clone()));
     }
+    shape.exports = desc.exports.iter().map(|export| export.name.clone()).collect();
     shape
 }
 
 #[test]
 fn every_fixture_translates_to_a_valid_abi_v2_module_description() {
     for name in FIXTURES {
-        let wasm = envelope(name);
-        Validator::new_with_features(WasmFeatures::all())
-            .validate_all(&wasm)
-            .unwrap_or_else(|e| panic!("{name}: the envelope is not valid WebAssembly: {e}"));
+        let desc = described(name);
+        desc.validate().unwrap_or_else(|e| panic!("{name}: the description is not a valid module: {e}"));
 
-        let shape = shape(&wasm);
-        assert_eq!(shape.header, Some(TARGET_HEADER), "{name}");
+        let shape = shape(&desc);
         assert!(shape.memory64, "{name}: memory");
         assert!(shape.imports.contains(&("submilli".into(), "memory".into())), "{name}");
         assert!(shape.imports.contains(&("submilli".into(), "__kernel_block".into())), "{name}");
@@ -93,9 +73,26 @@ fn every_fixture_translates_to_a_valid_abi_v2_module_description() {
     }
 }
 
+/// A thread has its own registers and its own kernel block: each is a global of a thread,
+/// and nothing else of the module is.
+#[test]
+fn the_register_file_and_the_kernel_block_are_a_threads() {
+    for name in FIXTURES {
+        let (desc, translation) = (described(name), translate(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}")));
+        let scoped: Vec<u32> = std::iter::once(0).chain(link::REGISTERS).collect();
+        assert_eq!(desc.extensions.thread_globals, scoped, "{name}");
+        assert!(desc.globals.len() > scoped.len(), "{name}: the constants are the instance's");
+        assert_eq!((desc.extensions.poll, &desc.extensions.unpolled), (None, &Vec::new()), "{name}");
+        // Every function has a name: a guest function its symbol's, or its address.
+        assert_eq!(translation.names.len(), desc.funcs.len(), "{name}");
+        let guest = translation.names.iter().filter(|function| function.starts_with("sub_") || *function == "_start");
+        assert!(guest.count() > 2, "{name}: {:?}", translation.names.iter().rev().take(8).collect::<Vec<_>>());
+    }
+}
+
 #[test]
 fn a_system_call_with_a_constant_number_is_a_typed_import() {
-    let shape = shape(&envelope("process"));
+    let shape = shape(&described("process"));
     let linux: BTreeSet<&str> = shape.imports.iter().map(|(_, name)| name.as_str()).collect();
     // libc's own wrappers load the number right before the `svc`, and so does the fixture's
     // `clone3`.
@@ -112,7 +109,7 @@ fn a_system_call_with_a_constant_number_is_a_typed_import() {
 #[test]
 fn every_module_delivers_signals_itself() {
     for name in FIXTURES {
-        let shape = shape(&envelope(name));
+        let shape = shape(&described(name));
         let linux: BTreeSet<&str> = shape.imports.iter().map(|(_, import)| import.as_str()).collect();
         // Taking a signal and leaving its handler, whatever the program itself calls. An
         // `svc` can be entered with any number in `x8` (a restarted call re-enters there), so
@@ -132,7 +129,7 @@ fn every_module_delivers_signals_itself() {
 #[test]
 fn every_module_makes_and_starts_threads_itself() {
     for name in FIXTURES {
-        let shape = shape(&envelope(name));
+        let shape = shape(&described(name));
         let linux: BTreeSet<&str> = shape.imports.iter().map(|(_, import)| import.as_str()).collect();
         // The call that makes a thread, and `mmap` for the SIMD slow-path state page. A program
         // that never names `clone` can still issue it through `syscall()`.
@@ -142,23 +139,19 @@ fn every_module_makes_and_starts_threads_itself() {
         assert!(shape.exports.contains(EXPORT_THREAD_START), "{name}");
     }
     // The fixture that uses threads calls `clone` with a constant number, as libc does.
-    let shape = shape(&envelope("threads"));
+    let shape = shape(&described("threads"));
     assert!(shape.imports.iter().any(|(_, import)| import == "SYS_clone"));
 }
 
 /// The slots of each function table of a module.
-fn table_slots(wasm: &[u8]) -> Vec<u64> {
-    let mut slots = Vec::new();
-    for payload in Parser::new(0).parse_all(wasm) {
-        if let Payload::TableSection(reader) = payload.unwrap_or_else(|e| panic!("parse: {e}")) {
-            for table in reader {
-                let ty = table.unwrap_or_else(|e| panic!("table: {e}")).ty;
-                assert_eq!(ty.maximum, Some(ty.initial), "a table never grows");
-                slots.push(ty.initial);
-            }
-        }
-    }
-    slots
+fn table_slots(desc: &ModuleDesc) -> Vec<u64> {
+    let tables = desc.tables.iter().skip(desc.imported_tables as usize);
+    tables
+        .map(|table| {
+            assert_eq!(table.limits.max, Some(table.limits.min), "a table never grows");
+            table.limits.min
+        })
+        .collect()
 }
 
 /// Bytes of code in an ELF file: its executable sections.
@@ -174,7 +167,7 @@ fn code_bytes(elf: &[u8]) -> u64 {
 fn a_table_has_a_slot_for_every_sixteen_bytes_of_code() {
     for name in FIXTURES {
         let elf = fixture(name);
-        let slots = table_slots(&translate(&elf).unwrap_or_else(|e| panic!("translate {name}: {e}")).envelope);
+        let slots = table_slots(&translate(&elf).unwrap_or_else(|e| panic!("translate {name}: {e}")).desc);
         let code = code_bytes(&elf);
         assert!(code > 1024, "{name}: {code} bytes of code");
         let total: u64 = slots.iter().sum();
@@ -198,14 +191,14 @@ fn code_may_span_more_than_32_mib() {
     let end = text().map(|section| section.address() + section.size()).max().unwrap_or(0);
     assert!(end - start > 32 << 20, "{start:#x}..{end:#x}");
     // What the gap would cost in slots is not in either table.
-    let slots = table_slots(&translate(&elf).unwrap_or_else(|e| panic!("translate: {e}")).envelope);
+    let slots = table_slots(&translate(&elf).unwrap_or_else(|e| panic!("translate: {e}")).desc);
     assert!(slots.iter().sum::<u64>() < 4096, "{slots:?}");
 }
 
 #[test]
 fn translation_is_deterministic() {
     for name in FIXTURES {
-        assert_eq!(envelope(name), envelope(name), "{name}");
+        assert_eq!(described(name), described(name), "{name}");
     }
     assert_eq!(FINGERPRINT.len(), 32);
     assert!(FINGERPRINT.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -276,7 +269,7 @@ fn a_constant_that_is_no_instruction_address_starts_no_function() {
     let program = |imm: u32| [ADRP_X0, add_x0(imm), 0xd280_0021, 0xd280_0042, 0xd65f_03c0];
     let functions = |imm: u32| {
         let translation = translate(&code_elf(&program(imm))).unwrap_or_else(|e| panic!("{imm:#x}: {e}"));
-        shape(&translation.envelope).functions
+        shape(&translation.desc).functions
     };
     let alone = functions(0);
     assert_eq!(functions(0x88), alone + 1, "the address of the `ret` starts a function");
@@ -293,7 +286,7 @@ fn the_label_of_a_jump_table_that_cannot_be_read_starts_no_function() {
     let program = |base: u32| [0xf940_1be1, 0x7860_5820, base, 0x8b20_a820, 0xd61f_0000, 0xd280_0021, 0xd280_0042, 0xd65f_03c0];
     let functions = |base: u32| {
         let translation = translate(&code_elf(&program(base))).unwrap_or_else(|e| panic!("{base:#x}: {e}"));
-        shape(&translation.envelope).functions
+        shape(&translation.desc).functions
     };
     const ADR_X1_LABEL: u32 = 0x1000_0061; // adr x1, . + 12
     const MOV_X1_ZERO: u32 = 0xd280_0001;

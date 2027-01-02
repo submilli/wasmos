@@ -1,353 +1,235 @@
-//! Pure-Wasm `call_indirect` GOT function trampolines (`SUB-2946`).
+//! The trampolines of `GOT.func` imports, as compiled code (`SUB-2946`).
 //!
-//! When a `dylink.0` function import cannot be bound directly to its target `Func` (because the
-//! symbol is weak, forward-referenced, interposed, or resolved lazily), calling it through a Rust
-//! `Func::new` host callback exits Wasm and calls `RegisteredType::root` / `Drop` on every call,
-//! contending across cores on Wasmtime's shared `TypeRegistry` `RwLock`.
+//! A function import of a `dylink.0` module that cannot be bound to its target when the
+//! module is instantiated (the symbol is weak, defined by a module still to come,
+//! interposed, or bound lazily) is bound to a trampoline: a function that reads the symbol's
+//! `GOT.func` global and calls the function in that slot of the process's table. As a host
+//! function that was a call out of compiled code and back into it for every call the
+//! program made through one, and a host function of its own for every such import of every
+//! module.
 //!
-//! Instead, this module emits a **single** Wasm trampoline module per DSO containing all of that
-//! DSO's GOT-bound function imports across every signature. Each exported function loads its slot
-//! from its mutable `GOT.func` `i64` global and executes `call_indirect` against the shared 64-bit
-//! indirect function table. Because slot `0` of `indirect_table` is permanently null, unresolved
-//! (`0`), out-of-bounds, and mistyped calls trap natively (`IndirectCallToNull`,
-//! `TableOutOfBounds`, `BadSignature`), all of which [`crate::fault::trap_to_signal`] maps to
-//! `SIGSEGV`.
+//! Here all of one module's trampolines are one module of WebAssembly. Each of its exports
+//! takes its parameters, reads its own imported `i64` global and does `call_indirect` through
+//! the imported table, so a call through a `GOT.func` entry never leaves compiled code.
+//! Slot `0` of the table is never a function, so an entry that is not bound yet (`0`), one
+//! outside the table and one of another type trap where the call is made
+//! (`UninitializedElement`, `UndefinedElement`, `IndirectCallTypeMismatch`), each of which
+//! [`crate::fault::trap_to_signal`] makes `SIGSEGV`, as the host function did.
 //!
-//! Packing all GOT trampolines of one DSO into a single cached `Module` keeps `Store`'s module
-//! registry tiny (at most one trampoline module per DSO), avoiding O(modules * host_funcs) scans
-//! in Wasmtime's `FuncRefs::fill` during instantiation.
+//! The module depends only on how many imports there are of each signature, so it is
+//! compiled once for a Host and that shape ([`GotTrampolineCache`]) and instantiated in each
+//! process that needs it, as an instance of the kernel's own
+//! ([`instantiate_own_in_store`]).
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock};
 
-use wasmtime::{Engine, Extern, ExternType, Func, FuncType, Global, Linker, Module, Store, Table, ValType};
+use wasmos_wasm_engine::{Engine, Extern, FuncType, Global, Module, Table, ValType};
 
 use super::reloc::make_got_func_trampoline;
-use crate::dyncall::GateModule;
-use crate::error::{GuestFault, KernelBug};
-use crate::fault::{VmResult, classify_compile_error, classify_resource_error};
-use crate::loader::is_dyncall_import;
-use crate::process_vm::{instantiate_trampoline_in_store, store_host};
-use crate::state::StoreData;
+use crate::error::KernelBug;
+use crate::fault::{VmResult, classify_compile_error};
+use crate::proc_store::Store;
+use crate::process_vm::{instantiate_own_in_store, store_host};
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct TrampolineSig {
-    params: Vec<u8>,
-    results: Vec<u8>,
-}
+/// The most shapes a Host keeps a compiled module for. A shape is the guest's to choose (the
+/// imports of a module it loads), so what is kept of them is bounded; a shape beyond it is
+/// compiled for each use.
+const KEPT_SHAPES: usize = 256;
 
-/// Canonical shape of one DSO's combined GOT trampoline module: sorted `(signature, count)` pairs.
-type TrampolineLayout = Vec<(TrampolineSig, usize)>;
+/// A signature as the bytes of its value types in a binary: parameters, results.
+type Signature = (Vec<u8>, Vec<u8>);
 
-/// Process-wide (`Host`-owned) cache of compiled Wasm GOT trampoline modules keyed by
-/// `(signature, count)` layout.
+/// What a trampoline module is made for: each signature, in order, and how many functions
+/// of it.
+type Shape = Vec<(Signature, usize)>;
+
+/// The trampoline modules a Host has compiled, by shape.
 #[derive(Default)]
 pub(crate) struct GotTrampolineCache {
-    modules: RwLock<BTreeMap<TrampolineLayout, Module>>,
+    modules: RwLock<BTreeMap<Shape, Module>>,
 }
 
 impl GotTrampolineCache {
-    fn get_or_compile(&self, engine: &Engine, layout: &TrampolineLayout) -> VmResult<Module> {
-        {
-            let guard = self.modules.read().unwrap_or_else(PoisonError::into_inner);
-            if let Some(m) = guard.get(layout) {
-                return Ok(m.clone());
-            }
+    fn get_or_compile(&self, engine: &Engine, shape: &Shape) -> VmResult<Module> {
+        let kept = self.modules.read().unwrap_or_else(PoisonError::into_inner).get(shape).cloned();
+        if let Some(module) = kept {
+            return Ok(module);
         }
-        let wasm = encode_trampoline_module(layout);
-        let compiled = Module::new(engine, &wasm).map_err(classify_compile_error)?;
-        let mut guard = self.modules.write().unwrap_or_else(PoisonError::into_inner);
-        Ok(guard.entry(layout.clone()).or_insert(compiled).clone())
+        // Outside the lock: two processes may compile the same shape, and one is kept.
+        let compiled = Module::new(engine, &encode(shape)).map_err(classify_compile_error)?;
+        let mut modules = self.modules.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(module) = modules.get(shape) {
+            return Ok(module.clone());
+        }
+        if modules.len() < KEPT_SHAPES {
+            modules.insert(shape.clone(), compiled.clone());
+        }
+        Ok(compiled)
     }
 }
 
-/// Deferred GOT-bound function import awaiting single-module pure-Wasm trampoline materialization.
-pub(super) struct PendingGotTrampoline {
-    pub(super) import_slot: usize,
-    pub(super) fty: FuncType,
-    pub(super) got_g: Global,
+/// An import of a module that is being instantiated, as it was resolved.
+pub(super) enum Import {
+    /// To this.
+    Bound(Extern),
+    /// A function of this type that goes through the `GOT.func` global.
+    Through(FuncType, Global),
 }
 
-fn encode_val_type(ty: &ValType) -> Option<u8> {
+/// The byte of a value type in a binary. A reference to an exception has none here: no
+/// function a module imports can take or return one.
+const fn value_type(ty: ValType) -> Option<u8> {
     match ty {
-        ValType::I32 => Some(0x7F),
-        ValType::I64 => Some(0x7E),
-        ValType::F32 => Some(0x7D),
-        ValType::F64 => Some(0x7C),
-        ValType::V128 => Some(0x7B),
-        ValType::Ref(r) if r.is_nullable() && r.heap_type().is_func() => Some(0x70),
-        ValType::Ref(r) if r.is_nullable() && r.heap_type().is_extern() => Some(0x6F),
-        ValType::Ref(_) => None,
+        ValType::I32 => Some(0x7f),
+        ValType::I64 => Some(0x7e),
+        ValType::F32 => Some(0x7d),
+        ValType::F64 => Some(0x7c),
+        ValType::V128 => Some(0x7b),
+        ValType::FuncRef => Some(0x70),
+        ValType::ExternRef => Some(0x6f),
+        ValType::ExnRef => None,
     }
 }
 
-fn encode_sig(fty: &FuncType) -> Option<TrampolineSig> {
-    let mut params = Vec::with_capacity(fty.params().len());
-    for p in fty.params() {
-        params.push(encode_val_type(&p)?);
-    }
-    let mut results = Vec::with_capacity(fty.results().len());
-    for r in fty.results() {
-        results.push(encode_val_type(&r)?);
-    }
-    Some(TrampolineSig { params, results })
+fn signature(ty: &FuncType) -> Option<Signature> {
+    let bytes = |types: &[ValType]| types.iter().map(|ty| value_type(*ty)).collect::<Option<Vec<u8>>>();
+    Some((bytes(ty.params())?, bytes(ty.results())?))
 }
 
-fn push_uleb(out: &mut Vec<u8>, mut v: usize) {
-    loop {
-        let mut byte = u8::try_from(v & 0x7F).unwrap_or(0);
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if v == 0 {
-            break;
-        }
+fn uleb(out: &mut Vec<u8>, mut value: usize) {
+    while value >= 0x80 {
+        out.push(u8::try_from(value & 0x7f).unwrap_or(0) | 0x80);
+        value >>= 7;
     }
+    out.push(u8::try_from(value).unwrap_or(0));
 }
 
-fn push_str(out: &mut Vec<u8>, s: &str) {
-    push_uleb(out, s.len());
-    out.extend_from_slice(s.as_bytes());
+fn name(out: &mut Vec<u8>, name: &str) {
+    uleb(out, name.len());
+    out.extend_from_slice(name.as_bytes());
 }
 
-fn push_section(wasm: &mut Vec<u8>, id: u8, body: &[u8]) {
+fn section(wasm: &mut Vec<u8>, id: u8, body: &[u8]) {
     wasm.push(id);
-    push_uleb(wasm, body.len());
+    uleb(wasm, body.len());
     wasm.extend_from_slice(body);
 }
 
-fn encode_trampoline_module(layout: &[(TrampolineSig, usize)]) -> Vec<u8> {
-    let total_funcs: usize = layout.iter().map(|(_, c)| *c).fold(0, usize::saturating_add);
+/// The module of `shape`: imports the table as `t.t` and the globals as `g.0`, `g.1`, ...,
+/// and exports the trampoline of global `n` as `n`.
+fn encode(shape: &[(Signature, usize)]) -> Vec<u8> {
+    let count = shape.iter().map(|(_, count)| *count).fold(0, usize::saturating_add);
     let mut wasm = b"\0asm\x01\0\0\0".to_vec();
 
-    // Type section: one function type per distinct signature in `layout`.
-    let mut ty_sec = Vec::new();
-    push_uleb(&mut ty_sec, layout.len());
-    for (sig, _) in layout {
-        ty_sec.push(0x60);
-        push_uleb(&mut ty_sec, sig.params.len());
-        ty_sec.extend_from_slice(&sig.params);
-        push_uleb(&mut ty_sec, sig.results.len());
-        ty_sec.extend_from_slice(&sig.results);
+    let mut types = Vec::new();
+    uleb(&mut types, shape.len());
+    for ((params, results), _) in shape {
+        types.push(0x60);
+        uleb(&mut types, params.len());
+        types.extend_from_slice(params);
+        uleb(&mut types, results.len());
+        types.extend_from_slice(results);
     }
-    push_section(&mut wasm, 1, &ty_sec);
+    section(&mut wasm, 1, &types);
 
-    // Import section: 64-bit funcref table + `total_funcs` mutable i64 GOT globals.
-    let mut imp_sec = Vec::new();
-    push_uleb(&mut imp_sec, total_funcs.saturating_add(1));
-    push_str(&mut imp_sec, "t");
-    push_str(&mut imp_sec, "t");
-    imp_sec.extend_from_slice(&[0x01, 0x70, 0x04, 0x00]);
-    for i in 0..total_funcs {
-        push_str(&mut imp_sec, "g");
-        let name = i.to_string();
-        push_str(&mut imp_sec, &name);
-        imp_sec.extend_from_slice(&[0x03, 0x7E, 0x01]);
+    // A table of functions indexed by `i64` with no maximum, and a mutable `i64` global
+    // for each trampoline.
+    let mut imports = Vec::new();
+    uleb(&mut imports, count.saturating_add(1));
+    name(&mut imports, "t");
+    name(&mut imports, "t");
+    imports.extend_from_slice(&[0x01, 0x70, 0x04, 0x00]);
+    for index in 0..count {
+        name(&mut imports, "g");
+        name(&mut imports, &index.to_string());
+        imports.extend_from_slice(&[0x03, 0x7e, 0x01]);
     }
-    push_section(&mut wasm, 2, &imp_sec);
+    section(&mut wasm, 2, &imports);
 
-    // Function section: map each trampoline function to its signature index.
-    let mut fn_sec = Vec::new();
-    push_uleb(&mut fn_sec, total_funcs);
-    for (ty_idx, &(_, count)) in layout.iter().enumerate() {
-        for _ in 0..count {
-            push_uleb(&mut fn_sec, ty_idx);
+    let of_each = || shape.iter().enumerate().flat_map(|(ty, (sig, count))| std::iter::repeat_n((ty, sig), *count));
+    let mut funcs = Vec::new();
+    uleb(&mut funcs, count);
+    for (ty, _) in of_each() {
+        uleb(&mut funcs, ty);
+    }
+    section(&mut wasm, 3, &funcs);
+
+    let mut exports = Vec::new();
+    uleb(&mut exports, count);
+    for index in 0..count {
+        name(&mut exports, &index.to_string());
+        exports.push(0x00);
+        uleb(&mut exports, index);
+    }
+    section(&mut wasm, 7, &exports);
+
+    let mut code = Vec::new();
+    uleb(&mut code, count);
+    for (index, (ty, (params, _))) in of_each().enumerate() {
+        // No locals; the parameters, the slot, `call_indirect` of the type through table 0.
+        let mut body = vec![0x00];
+        for param in 0..params.len() {
+            body.push(0x20);
+            uleb(&mut body, param);
         }
+        body.push(0x23);
+        uleb(&mut body, index);
+        body.push(0x11);
+        uleb(&mut body, ty);
+        body.extend_from_slice(&[0x00, 0x0b]);
+        uleb(&mut code, body.len());
+        code.extend_from_slice(&body);
     }
-    push_section(&mut wasm, 3, &fn_sec);
-
-    // Export section: functions `"0"`, `"1"`, ...
-    let mut exp_sec = Vec::new();
-    push_uleb(&mut exp_sec, total_funcs);
-    for i in 0..total_funcs {
-        let name = i.to_string();
-        push_str(&mut exp_sec, &name);
-        exp_sec.push(0x00);
-        push_uleb(&mut exp_sec, i);
-    }
-    push_section(&mut wasm, 7, &exp_sec);
-
-    // Code section: forward params, load GOT slot global `i`, `call_indirect (type ty_idx) (table 0)`.
-    let mut code_sec = Vec::new();
-    push_uleb(&mut code_sec, total_funcs);
-    let mut func_idx = 0_usize;
-    for (ty_idx, (sig, count)) in layout.iter().enumerate() {
-        for _ in 0..*count {
-            let mut body = Vec::new();
-            body.push(0x00); // zero local declarations
-            for p in 0..sig.params.len() {
-                body.push(0x20); // local.get
-                push_uleb(&mut body, p);
-            }
-            body.push(0x23); // global.get
-            push_uleb(&mut body, func_idx);
-            body.push(0x11); // call_indirect
-            push_uleb(&mut body, ty_idx);
-            body.push(0x00); // table 0
-            body.push(0x0B); // end
-            push_uleb(&mut code_sec, body.len());
-            code_sec.extend_from_slice(&body);
-            func_idx = func_idx.saturating_add(1);
-        }
-    }
-    push_section(&mut wasm, 10, &code_sec);
-
+    section(&mut wasm, 10, &code);
     wasm
 }
 
-/// Materializes all `pending` GOT function trampolines into `imports` using at most one cached
-/// pure-Wasm `call_indirect` module instance, falling back to [`make_got_func_trampoline`] only
-/// for signatures containing non-standard reference types.
-pub(super) async fn materialize_got_trampolines(
-    store: &mut Store<StoreData>,
-    imports: &mut [Option<Extern>],
-    pending: Vec<PendingGotTrampoline>,
-    table: Table,
-) -> VmResult<()> {
-    if pending.is_empty() {
-        return Ok(());
+/// The imports of a module in their order, with a trampoline for each that goes through a
+/// `GOT.func` global: all of them functions of one module, instantiated here in `store`.
+pub(super) fn bind_imports(store: &mut Store, imports: Vec<Import>, table: Table) -> VmResult<Vec<Extern>> {
+    // The trampolines by signature, each with where its import is.
+    let mut through: BTreeMap<Signature, Vec<(usize, Global)>> = BTreeMap::new();
+    let mut bound: Vec<Option<Extern>> = Vec::with_capacity(imports.len());
+    for (at, import) in imports.into_iter().enumerate() {
+        bound.push(match import {
+            Import::Bound(to) => Some(to),
+            Import::Through(ty, got) => match signature(&ty) {
+                Some(sig) => {
+                    through.entry(sig).or_default().push((at, got));
+                    None
+                }
+                // A type with no encoding: the host function, which refuses what it cannot be.
+                None => Some(Extern::Func(make_got_func_trampoline(store, ty, got, table)?)),
+            },
+        });
     }
-    let mut by_sig: BTreeMap<TrampolineSig, Vec<(usize, Global)>> = BTreeMap::new();
-    for item in pending {
-        if let Some(sig) = encode_sig(&item.fty) {
-            by_sig.entry(sig).or_default().push((item.import_slot, item.got_g));
-        } else {
-            let func = make_got_func_trampoline(store, item.fty, item.got_g, table, "");
-            if let Some(slot) = imports.get_mut(item.import_slot) {
-                *slot = Some(Extern::Func(func));
+    if !through.is_empty() {
+        let mut shape = Vec::with_capacity(through.len());
+        let mut places = Vec::new();
+        let mut given = vec![Extern::Table(table)];
+        for (sig, items) in through {
+            shape.push((sig, items.len()));
+            for (at, got) in items {
+                places.push(at);
+                given.push(Extern::Global(got));
             }
         }
-    }
-    if by_sig.is_empty() {
-        return Ok(());
-    }
-
-    let mut layout = Vec::with_capacity(by_sig.len());
-    let mut ordered_slots: Vec<usize> = Vec::new();
-    let mut tramp_imports: Vec<Extern> = vec![Extern::Table(table)];
-    for (sig, items) in by_sig {
-        layout.push((sig, items.len()));
-        for (import_slot, got_g) in items {
-            ordered_slots.push(import_slot);
-            tramp_imports.push(Extern::Global(got_g));
-        }
-    }
-
-    let engine = store.engine().clone();
-    let host = store_host(store);
-    let module = host.got_trampolines().get_or_compile(&engine, &layout)?;
-    let inst = instantiate_trampoline_in_store(store, &module, &tramp_imports).await?;
-    for (local_idx, import_slot) in ordered_slots.into_iter().enumerate() {
-        let name = local_idx.to_string();
-        let Some(Extern::Func(func)) = inst.get_export(&mut *store, &name) else {
-            return Err(
-                KernelBug::Invariant("GOT trampoline module missing exported function").into(),
-            );
-        };
-        if let Some(slot) = imports.get_mut(import_slot) {
+        let module = store_host(store).got_trampolines().get_or_compile(store.engine(), &shape)?;
+        let instance = instantiate_own_in_store(store, &module, &given)?;
+        for (index, at) in places.into_iter().enumerate() {
+            let func = instance.func(store, &index.to_string()).map_err(KernelBug::Engine)?;
+            let (Some(func), Some(slot)) = (func, bound.get_mut(at)) else {
+                return Err(KernelBug::Invariant("a GOT trampoline module without one of its functions").into());
+            };
             *slot = Some(Extern::Func(func));
         }
     }
-    Ok(())
-}
-
-/// Resolves deferred `linux.*` and `dyncall_*` host function imports after GOT trampolines have
-/// been instantiated, reusing already-resolved `linux.*` functions across DSOs in the same `Store`
-/// so Wasmtime's `FuncRefs::push` does not re-scan every module on every DSO.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_deferred_host_imports(
-    linker: &Linker<StoreData>,
-    store: &mut Store<StoreData>,
-    module: &Module,
-    table: Table,
-    gates: GateModule,
-    linux_funcs: &mut BTreeMap<String, Func>,
-    deferred_slots: &[usize],
-    imports: &mut [Option<Extern>],
-) -> VmResult<()> {
-    if deferred_slots.is_empty() {
-        return Ok(());
-    }
-    let mut cursor = 0_usize;
-    for (slot_idx, imp) in module.imports().enumerate() {
-        let Some(&want_slot) = deferred_slots.get(cursor) else {
-            break;
-        };
-        if slot_idx != want_slot {
-            continue;
-        }
-        cursor = cursor.saturating_add(1);
-        let (mod_name, sym_name) = (imp.module(), imp.name());
-        let ExternType::Func(fty) = imp.ty() else {
-            return Err(KernelBug::Invariant("non-func deferred host import").into());
-        };
-        let ext = if is_dyncall_import(mod_name, sym_name) {
-            Extern::Func(crate::dyncall::bind(&mut *store, fty, Some(table), gates))
-        } else if let Some(&cached) = linux_funcs.get(sym_name) {
-            Extern::Func(cached)
-        } else {
-            let resolved = linker
-                .try_get_by_import(&mut *store, &imp)
-                .map_err(classify_resource_error)?
-                .ok_or_else(|| {
-                    GuestFault::enoexec(format!("unknown linux import `{mod_name}.{sym_name}`"))
-                })?;
-            if let Extern::Func(f) = resolved {
-                linux_funcs.insert(sym_name.to_string(), f);
-            }
-            resolved
-        };
-        if let Some(slot) = imports.get_mut(slot_idx) {
-            *slot = Some(ext);
-        }
-    }
-    Ok(())
-}
-
-/// Unwraps fully populated `imports`, failing with an invariant error if any slot is still empty.
-pub(super) fn finish_imports(imports: &mut [Option<Extern>]) -> VmResult<Vec<Extern>> {
-    let mut resolved = Vec::with_capacity(imports.len());
-    for ext in imports.iter_mut() {
-        let Some(e) = ext.take() else {
-            return Err(KernelBug::Invariant("unresolved DSO import slot").into());
-        };
-        resolved.push(e);
-    }
-    Ok(resolved)
+    bound.into_iter().collect::<Option<Vec<Extern>>>().ok_or_else(|| KernelBug::Invariant("an import left unbound").into())
 }
 
 #[cfg(test)]
-#[allow(clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encodes_valid_multi_sig_wasm_trampoline_module() {
-        let engine = Engine::default();
-        let layout = vec![
-            (
-                TrampolineSig {
-                    params: vec![0x7E, 0x7F],
-                    results: vec![0x7E],
-                },
-                3,
-            ),
-            (
-                TrampolineSig {
-                    params: vec![],
-                    results: vec![],
-                },
-                2,
-            ),
-        ];
-        let bytes = encode_trampoline_module(&layout);
-        let module =
-            Module::new(&engine, &bytes).unwrap_or_else(|e| panic!("valid trampoline wasm: {e}"));
-        assert_eq!(module.imports().len(), 6);
-        assert_eq!(module.exports().len(), 5);
-    }
-}
+#[path = "trampoline_tests.rs"]
+mod tests;

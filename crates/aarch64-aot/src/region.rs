@@ -27,27 +27,25 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use wasm_encoder::{
-    CodeSection, ExportKind, ExportSection, Function as Body, FunctionSection, ImportSection, Instruction,
-    MemoryType, Module, RefType, TableSection, TableType, TypeSection, ValType,
-};
 use wasmos_aarch64::decode::sysreg::{self, SysReg};
 use wasmos_aarch64::HartLayout;
-use wasmtime_environ::{DefinedFuncIndex, WasmResult};
-use wasmtime_internal_cranelift::{ForeignCode, ForeignCx, ForeignFunctionSource, ForeignMachineCode, ForeignMachineCx};
+use wasmos_wasm_compile::{
+    BodyCx, Export, ExternKind, FuncType, FunctionSource, Import, ImportKind, MachineCode, MachineCx, MemoryType,
+    ModuleDesc, RefType, TableType, ValType,
+};
 
 use crate::decode::{self, Inst, Op, INST_BYTES};
 use crate::lower;
 use crate::program::{classify, Block, Function, Term};
+use crate::Build;
 
 /// What a region returns instead of an address when it stopped with the address to continue
 /// at in the hart's `pc`: the engine's preemption check found a signal poll requested, or a
 /// `br`, `blr` or `ret` went to this very value, which is no instruction's address.
 pub const POLL: u64 = u64::MAX;
 
-/// Base source-location offset for a region's address map (above the envelope's length, so
-/// the engine's `offset - code_section_offset` never underflows). Instruction `i` of
-/// [`Region::pcs`] has location `SRCLOC_BASE + 1 + i`.
+/// The first source location of a region's instructions. Instruction `i` of [`Region::pcs`]
+/// has location `SRCLOC_BASE + 1 + i`.
 pub const SRCLOC_BASE: u32 = 0x1000;
 
 /// The name a region's function is exported under.
@@ -76,38 +74,39 @@ pub const LINKAGE_TABLE: &str = "regions";
 /// The export of the [`linkage`] module that is the function for a slot no region has.
 pub const LINKAGE_MISS: &str = "miss";
 
-/// A WebAssembly module that defines what the regions of one process share: the table of
-/// regions, of `slots` function references, exported as [`LINKAGE_TABLE`], and the function
-/// for a slot no region has, which returns the address it was called with, exported as
-/// [`LINKAGE_MISS`]. The table starts out empty: every slot is to be set to that function
-/// before a region runs.
-pub fn linkage(slots: u32) -> Vec<u8> {
-    let mut types = TypeSection::new();
-    types.ty().function([ValType::I64, ValType::I64], [ValType::I64]);
-    let mut functions = FunctionSection::new();
-    functions.function(0);
-    let mut tables = TableSection::new();
-    tables.table(regions_table(slots));
-    let mut exports = ExportSection::new();
-    exports.export(LINKAGE_TABLE, ExportKind::Table, 0);
-    exports.export(LINKAGE_MISS, ExportKind::Func, 0);
-    let mut code = CodeSection::new();
-    let mut miss = Body::new([]);
-    miss.instruction(&Instruction::LocalGet(1)).instruction(&Instruction::End);
-    code.function(&miss);
-    let mut module = Module::new();
-    module.section(&types).section(&functions).section(&tables).section(&exports).section(&code);
-    module.finish()
+/// The type of a region: `(hart, pc) -> pc`.
+fn region_type() -> FuncType {
+    FuncType::new([ValType::I64, ValType::I64], [ValType::I64])
 }
 
-const fn regions_table(slots: u32) -> TableType {
-    TableType {
-        element_type: RefType::FUNCREF,
-        table64: false,
-        minimum: slots as u64,
-        maximum: Some(slots as u64),
-        shared: false,
+/// The module that defines what the regions of one process share: the table of regions, of
+/// `slots` function references, exported as [`LINKAGE_TABLE`], and the function for a slot no
+/// region has, which returns the address it was called with, exported as [`LINKAGE_MISS`].
+/// The table starts out empty: every slot is to be set to that function before a region
+/// runs. Its one body is [`Linkage`]'s.
+pub fn linkage(slots: u32) -> ModuleDesc {
+    let export = |name: &str, kind| Export { name: name.to_string(), kind, index: 0 };
+    ModuleDesc {
+        types: vec![region_type()],
+        funcs: vec![0],
+        tables: vec![regions_table(slots)],
+        exports: vec![export(LINKAGE_TABLE, ExternKind::Table), export(LINKAGE_MISS, ExternKind::Func)],
+        ..ModuleDesc::default()
     }
+}
+
+/// The body of the one function of the [`linkage`] module.
+pub struct Linkage;
+
+impl FunctionSource for Linkage {
+    fn body(&self, _func: u32, cx: &mut BodyCx<'_, '_, '_>) -> Build<()> {
+        let pc = cx.params().get(1).copied();
+        cx.return_(pc.as_slice())
+    }
+}
+
+fn regions_table(slots: u32) -> TableType {
+    TableType::new(RefType::FuncRef, u64::from(slots), Some(u64::from(slots)))
 }
 
 /// A piece of generated code to translate as one function.
@@ -378,12 +377,12 @@ const MAX_LOCAL_RETURNS: usize = 8;
 
 /// A region, ready for the engine to compile.
 pub struct Translation {
-    /// A WebAssembly module with one function of type `(i64, i64) -> i64`, exported as
-    /// [`EXPORT`], whose body is a placeholder, and the imports of a memory
-    /// ([`MEMORY_IMPORT`]) and of the table of regions ([`TABLE_IMPORT`]).
-    pub envelope: Vec<u8>,
-    /// What `CodeBuilder::compile_module_with_foreign_code` takes: the function's body.
-    pub code: Box<dyn std::any::Any + Send + Sync>,
+    /// A module with one function of type `(i64, i64) -> i64`, exported as [`EXPORT`], and
+    /// the imports of a memory ([`MEMORY_IMPORT`]) and of the table of regions
+    /// ([`TABLE_IMPORT`]).
+    pub desc: ModuleDesc,
+    /// The function's body: what the engine's `Module::from_desc` takes with `desc`.
+    pub code: Arc<dyn FunctionSource + Send + Sync>,
 }
 
 /// What the generated code depends on besides the region's bytes.
@@ -391,8 +390,6 @@ pub struct Translation {
 pub struct Target {
     /// Where the registers are in the hart a region is given.
     pub hart: HartLayout,
-    /// Whether the memory the region is given is a shared one.
-    pub shared_memory: bool,
     /// The size of the table of regions it is given: a power of two.
     pub table_slots: u32,
 }
@@ -403,28 +400,22 @@ struct RegionCode {
     native: bool,
 }
 
-impl ForeignFunctionSource for RegionCode {
-    fn translate(&self, _index: DefinedFuncIndex, cx: &mut ForeignCx<'_, '_, '_>) -> WasmResult<()> {
+impl FunctionSource for RegionCode {
+    fn body(&self, _func: u32, cx: &mut BodyCx<'_, '_, '_>) -> Build<()> {
         lower::region_function(cx, &self.region, &self.target)
     }
 
-    fn machine_code(&self, _index: DefinedFuncIndex, cx: &ForeignMachineCx<'_>) -> WasmResult<Option<ForeignMachineCode>> {
+    fn machine_code(&self, _func: u32, cx: &MachineCx<'_>) -> Build<Option<MachineCode>> {
         if !self.native {
             return Ok(None);
         }
         crate::machine::region_body(&self.region, &self.target, cx)
     }
 
-    /// A region has no `__submilli_signal_poll` to call: it returns [`POLL`] to whoever
-    /// called it, which delivers the signal as it does for the interpreter.
-    fn takes_signal_poll(&self, _index: DefinedFuncIndex) -> bool {
+    /// A region has no poll function to call: it returns [`POLL`] to whoever called it,
+    /// which delivers the signal as it does for the interpreter.
+    fn takes_poll(&self, _func: u32) -> bool {
         true
-    }
-
-    fn srcloc_range(&self, _index: DefinedFuncIndex) -> Option<(u32, u32)> {
-        let end =
-            SRCLOC_BASE.saturating_add(1).saturating_add(u32::try_from(self.region.pcs.len()).unwrap_or(0));
-        Some((SRCLOC_BASE, end))
     }
 }
 
@@ -435,28 +426,20 @@ pub fn translate(region: Region, target: Target) -> Translation {
 
 /// [`translate`], with `native` requesting arm64 own code (`docs/arch.md` §8.16, §8.17).
 pub fn translate_with(region: Region, target: Target, native: bool) -> Translation {
-    let mut types = TypeSection::new();
-    types.ty().function([ValType::I64, ValType::I64], [ValType::I64]);
-    let mut imports = ImportSection::new();
-    imports.import(
-        MEMORY_IMPORT.0,
-        MEMORY_IMPORT.1,
-        MemoryType { minimum: 0, maximum: None, memory64: true, shared: target.shared_memory, page_size_log2: None },
-    );
-    imports.import(TABLE_IMPORT.0, TABLE_IMPORT.1, regions_table(target.table_slots));
-    let mut functions = FunctionSection::new();
-    functions.function(0);
-    let mut exports = ExportSection::new();
-    exports.export(EXPORT, ExportKind::Func, 0);
-    let mut code = CodeSection::new();
-    let mut placeholder = Body::new([]);
-    placeholder.instruction(&Instruction::Unreachable).instruction(&Instruction::End);
-    code.function(&placeholder);
-
-    let mut module = Module::new();
-    module.section(&types).section(&imports).section(&functions).section(&exports).section(&code);
-    let code = RegionCode { region, target, native };
-    Translation { envelope: module.finish(), code: Box::new(ForeignCode(Arc::new(code))) }
+    let import = |(module, name): (&str, &str), kind| Import { module: module.to_string(), name: name.to_string(), kind };
+    let (memory, table) = (MemoryType::new64(0, None), regions_table(target.table_slots));
+    let desc = ModuleDesc {
+        types: vec![region_type()],
+        imports: vec![import(MEMORY_IMPORT, ImportKind::Memory(memory)), import(TABLE_IMPORT, ImportKind::Table(table))],
+        funcs: vec![0],
+        tables: vec![table],
+        memories: vec![memory],
+        exports: vec![Export { name: EXPORT.to_string(), kind: ExternKind::Func, index: 0 }],
+        imported_tables: 1,
+        imported_memories: 1,
+        ..ModuleDesc::default()
+    };
+    Translation { desc, code: Arc::new(RegionCode { region, target, native }) }
 }
 
 #[cfg(test)]

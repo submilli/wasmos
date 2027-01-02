@@ -35,15 +35,11 @@ jobs:
         with:
           key: hostmem-windows-x86_64
 
-      - name: Vendor and patch Wasmtime
-        shell: bash
-        run: python scripts/apply-wasmtime-patch.py
-
       - name: Lint hostmem with clippy
-        run: cargo clippy -p wasmos-hostmem --all-targets --features wasmtime -- -D warnings
+        run: cargo clippy -p wasmos-hostmem --all-targets --features engine -- -D warnings
 
       - name: Run hostmem tests
-        run: cargo test -p wasmos-hostmem --features wasmtime
+        run: cargo test -p wasmos-hostmem --features engine
 
   # The `kernel` job below runs the workspace tests, the `linux/aarch64` ones among them, on
   # linux-x86_64 and darwin-arm64. These are the other two hosts a release is built for. Each
@@ -71,10 +67,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aarch64-${{ matrix.target }}
-
-      - name: Vendor and patch Wasmtime
-        shell: bash
-        run: ${{ matrix.python }} scripts/apply-wasmtime-patch.py
 
       - name: Test the AArch64 decoder, executor and translator
         run: cargo test -p wasmos-aarch64 -p wasmos-aarch64-aot
@@ -120,9 +112,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aarch64-vectors-linux-x86_64
-
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
 
       - name: Replay every vector through the executor
         run: cargo test -p wasmos-aarch64
@@ -178,11 +167,6 @@ jobs:
             fuzz
           key: wasm-engine-${{ matrix.target }}
 
-      # The engine uses nothing of it, but the workspace does not load without it.
-      - name: Vendor and patch Wasmtime
-        shell: bash
-        run: ${{ matrix.python }} scripts/apply-wasmtime-patch.py
-
       - name: Lint the engine with clippy
         run: cargo clippy -p wasmos-wasm-compile -p wasmos-wasm-engine --all-targets -- -D warnings
 
@@ -231,9 +215,6 @@ jobs:
         with:
           key: go-toolchain
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Build wasmos
         run: cargo build --release -p wasmos-cli --bin wasmos
 
@@ -269,9 +250,6 @@ jobs:
         with:
           key: nodejs
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Build wasmos
         run: cargo build --release -p wasmos-cli --bin wasmos
 
@@ -303,9 +281,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: python-ctypes
-
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
 
       - name: Build wasmos
         run: cargo build --release -p wasmos-cli --bin wasmos
@@ -350,9 +325,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: python-ecosystem
-
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
 
       - name: Build wasmos
         run: cargo build --release -p wasmos-cli --bin wasmos
@@ -405,9 +377,6 @@ jobs:
         with:
           key: rust-ecosystem
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Build wasmos
         run: cargo build --release -p wasmos-cli --bin wasmos
 
@@ -451,9 +420,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: pcre2-jit
-
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
 
       - name: Build wasmos
         run: cargo build --release -p wasmos-cli --bin wasmos
@@ -500,9 +466,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: thread-conformance
-
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
 
       - name: Build wasmos
         run: cargo build --release -p wasmos-cli --bin wasmos
@@ -570,9 +533,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: shm-conformance
-
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
 
       - name: Build wasmos
         run: cargo build --release -p wasmos-cli --bin wasmos
@@ -646,9 +606,6 @@ jobs:
         with:
           key: leak-gate-${{ matrix.target }}
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Run 100,000 fork+exec leak gate
         run: cargo test --release -p wasmos-vm --test leak_gate fork_exec_100k_cycles_host_memory_stays_flat -- --ignored --nocapture
 
@@ -675,9 +632,6 @@ jobs:
         with:
           key: concurrency-stress-${{ matrix.target }}
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Run fixed-duration multi-vCPU concurrency stress suite
         env:
           WASMOS_CONCURRENCY_STRESS_SECS: "20"
@@ -686,7 +640,7 @@ jobs:
   # ThreadSanitizer job (arch-plan.md M2-10): instruments `std`, `wasmos-kernel`, `wasmos-hostmem`,
   # and `wasmos-vm` with `-Zsanitizer=thread` (`--cfg rustix_use_libc` routes `rustix` `mmap`/`munmap`
   # through `libc` so TSan resets shadow memory on `munmap`; `-tsan-instrument-func-entry-exit=0`
-  # keeps all memory, atomic, and lock race checks active across Wasmtime fiber stack switches).
+  # keeps all memory, atomic, and lock race checks active across the engine's switches between stacks).
   tsan:
     name: ThreadSanitizer (linux-x86_64)
     runs-on: ubuntu-latest
@@ -707,9 +661,6 @@ jobs:
       - name: Configure ASLR entropy for LLVM ThreadSanitizer
         run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Run kernel unit & model-check tests under ThreadSanitizer
         run: cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-kernel --lib
 
@@ -717,7 +668,7 @@ jobs:
       # its own runtime under a lock that the fault handler's atomics then wait for.
       - name: Run hostmem tests under ThreadSanitizer
         run: |
-          cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-hostmem --features wasmtime --lib --tests -- \
+          cargo -Zbuild-std test --target x86_64-unknown-linux-gnu -p wasmos-hostmem --features engine --lib --tests -- \
             --skip atomic_operations_past_the_end_of_the_file
 
       # One test is skipped: its guest takes a memory fault, and the engine's signal handler
@@ -769,10 +720,7 @@ jobs:
         with:
           key: kernel-${{ matrix.target }}
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
-      - name: Verify wasmos-kernel builds and tests without Wasmtime
+      - name: Verify wasmos-kernel builds and tests without the engine
         run: cargo test -p wasmos-kernel --all-targets
 
       - name: Lint with clippy
@@ -846,9 +794,6 @@ jobs:
         with:
           key: capacity-smoke-${{ matrix.target }}
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Build release capacity benchmark harness
         run: cargo build --release -p wasmos-cli --example capacity_bench
 
@@ -916,10 +861,6 @@ jobs:
 
       - name: Install TypeScript compiler
         run: npm install -g typescript
-
-      - name: Vendor and patch Wasmtime
-        shell: bash
-        run: ${{ matrix.py }} scripts/apply-wasmtime-patch.py
 
       - name: Build libwasmos and wasmos CLI
         run: cargo build --release -p wasmos-ffi -p wasmos-cli

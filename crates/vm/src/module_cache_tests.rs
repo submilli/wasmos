@@ -5,7 +5,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use wasmtime::Config;
+use wasmos_wasm_engine::Config;
 
 use super::*;
 
@@ -16,10 +16,29 @@ const TEST_HDR: TargetHeader = TargetHeader {
     flags: 0,
 };
 
+impl ModuleCache {
+    fn insert_sized_for_test(&self, key: ModuleCacheKey, module: Module, header: TargetHeader, bytes: usize) {
+        let evicted = {
+            let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.insert(key, module, header, None, bytes)
+        };
+        drop(evicted);
+    }
+
+    fn lookup_for_test(&self, key: ModuleCacheKey) -> Option<Module> {
+        let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((m, _, _)) = cache.touch_and_get(key) {
+            cache.hits = cache.hits.saturating_add(1);
+            Some(m)
+        } else {
+            cache.misses = cache.misses.saturating_add(1);
+            None
+        }
+    }
+}
+
 fn test_engine_and_module() -> (Engine, Module) {
-    let mut cfg = Config::new();
-    cfg.wasm_memory64(true);
-    let engine = Engine::new(&cfg).unwrap_or_else(|e| panic!("engine: {e}"));
+    let engine = Engine::new(&Config::default()).unwrap_or_else(|e| panic!("engine: {e}"));
     // Minimal valid Wasm module (magic + version only).
     let module = Module::new(&engine, b"\0asm\x01\0\0\0").unwrap_or_else(|e| panic!("module: {e}"));
     (engine, module)
@@ -157,7 +176,7 @@ fn concurrent_misses_on_same_key_coalesce_to_single_load() {
 
     for h in handles {
         let res = h.join().unwrap_or_else(|_| panic!("worker panicked"));
-        assert!(res.is_ok(), "coalesced load failed: {res:?}");
+        assert!(res.is_ok(), "coalesced load failed: {:?}", res.err());
     }
     assert_eq!(
         loads.load(Ordering::SeqCst),

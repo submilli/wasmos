@@ -330,7 +330,7 @@ impl SharedMap {
         }
     }
 
-    #[cfg(any(test, feature = "wasmtime"))]
+    #[cfg(any(test, feature = "engine"))]
     pub(crate) fn take_touched(&mut self) -> Vec<Range<usize>> {
         std::mem::take(&mut self.touched)
     }

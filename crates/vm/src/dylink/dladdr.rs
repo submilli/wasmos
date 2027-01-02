@@ -5,7 +5,6 @@
 use wasmos_abi::Errno;
 use wasmos_abi::wire::DlInfo;
 use wasmos_kernel::mm::KernelVmaKind;
-use wasmtime::Ref;
 
 use crate::error::KernelBug;
 use crate::fault::VmError;
@@ -36,7 +35,7 @@ async fn intern_dladdr_string(
     };
     let addr = match alloc_kernel_vma(
         os,
-        &mut proc_vm.store,
+        &proc_vm.store,
         mem,
         pid,
         len_u64,
@@ -50,7 +49,7 @@ async fn intern_dladdr_string(
         }
         Err(VmError::Guest(fault)) => return Ok(Err(fault.errno())),
     };
-    if let Err(e) = write_guest(&mut proc_vm.store, mem, addr, &bytes) {
+    if let Err(e) = write_guest(&proc_vm.store, mem, addr, &bytes) {
         return Ok(Err(e));
     }
     if let Some(ds) = proc_vm.dyn_state.as_mut() {
@@ -88,15 +87,11 @@ fn find_dladdr_match(proc_vm: &mut ProcessVm, addr: u64) -> Option<DladdrMatch> 
             && addr >= dso.table_base
             && addr < dso.table_base.saturating_add(dso.table_size)
         {
-            let matched = table.get(&mut *store, addr).and_then(|r| match r {
-                Ref::Func(Some(target)) => {
-                    let want = target.to_raw(&mut *store);
-                    dso.exported_funcs.iter().find_map(|(sname, &(f, _))| {
-                        (f.to_raw(&mut *store) == want)
-                            .then(|| (normalize_dladdr_func_name(dso.handle, sname), addr))
-                    })
-                }
-                _ => None,
+            // A function of a store has one handle, whatever it was read from.
+            let matched = table.get(store, addr).ok().and_then(|r| r.func()).and_then(|target| {
+                dso.exported_funcs.iter().find_map(|(sname, &(f, _))| {
+                    (f == target).then(|| (normalize_dladdr_func_name(dso.handle, sname), addr))
+                })
             });
             return Some((dso.path.clone(), dso.mem_base, matched));
         }
@@ -148,7 +143,7 @@ pub(super) async fn exec_dladdr(
         dli_saddr: saddr,
     };
     let mem = proc_vm.memory;
-    if write_guest(&mut proc_vm.store, mem, info_ptr, &info.encode()).is_err() {
+    if write_guest(&proc_vm.store, mem, info_ptr, &info.encode()).is_err() {
         return Ok(0);
     }
     Ok(1)

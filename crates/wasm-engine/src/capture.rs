@@ -3,13 +3,17 @@
 //!
 //! It is taken inside the fault handler, before the thread continues in its entry
 //! trampoline and the frames are gone. Nothing can be allocated there, so a thread that
-//! captures has the room from the start ([`Buffers`]), as atomics the handler stores into;
-//! the trap is made from them afterwards, in ordinary code.
+//! captures has the room from the start ([`Buffers`]), as words the handler stores into;
+//! the trap is made from them afterwards, in ordinary code. The room is a mapping of its
+//! own, which the host gives a page of when the page is first written: a thread that never
+//! faults has the addresses and none of the memory.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::config::Capture;
+use crate::error::Error;
 use crate::registry;
+use crate::sys::{self, Mapping};
 
 /// How many general registers [`Registers`] has on this host.
 #[cfg(target_arch = "aarch64")]
@@ -86,58 +90,161 @@ pub struct Frame {
     pub words: Vec<u64>,
 }
 
+/// Where an address of code is: what [`code_at`] answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodePlace {
+    /// The module, by [`Module::id`](crate::Module::id). `None` for code of the engine's
+    /// own.
+    pub module: Option<u64>,
+    /// The function, by its index in the module.
+    pub func: Option<u32>,
+    /// How far the address is into the function's code.
+    pub offset: Option<u32>,
+    /// The source location the body recorded for the instruction there.
+    pub location: Option<u32>,
+}
+
+/// The module, function and source location of the code at `address`, or `None` if no
+/// engine of the process has code there. For an address a call returns to, ask for the
+/// byte before it: the call is the instruction the frame is at.
+pub fn code_at(address: u64) -> Option<CodePlace> {
+    let place = usize::try_from(address).ok().and_then(registry::describe)?;
+    Some(CodePlace {
+        module: place.module,
+        func: place.func,
+        offset: place.offset,
+        location: place.location,
+    })
+}
+
+/// The frames of compiled code above a host function whose trampoline has the frame
+/// pointer `fp`, innermost first, up to the entry trampoline at `entry_fp`. Every frame is
+/// where a call returns to. `peek` reads a word of the thread's stack.
+pub(crate) fn callers(
+    fp: usize,
+    entry_fp: usize,
+    peek: &dyn Fn(usize) -> Option<u64>,
+    max_frames: usize,
+    max_words: usize,
+) -> Vec<Frame> {
+    let word = |address: Option<usize>| address.and_then(peek).and_then(|word| usize::try_from(word).ok());
+    let mut frames = Vec::new();
+    let mut used = 0usize;
+    // The trampoline's frame: the two words at its frame pointer are its caller's frame
+    // pointer and where it returns to, and its caller's frame starts above them.
+    let mut below = fp;
+    while frames.len() < max_frames {
+        let (Some(frame), Some(pc)) = (word(Some(below)), word(below.checked_add(8))) else { break };
+        // A frame pointer that does not go up is no chain, and the entry trampoline's is
+        // where compiled code ends.
+        if frame <= below || frame >= entry_fp {
+            break;
+        }
+        let sp = below.saturating_add(16);
+        let mut words = Vec::new();
+        let mut at = sp;
+        while used < max_words && at.is_multiple_of(8) && frame.checked_add(16).is_some_and(|top| at < top) {
+            let Some(word) = peek(at) else { break };
+            words.push(word);
+            used = used.saturating_add(1);
+            at = at.saturating_add(8);
+        }
+        let place = pc.checked_sub(1).and_then(registry::describe);
+        frames.push(Frame {
+            pc: pc as u64,
+            sp: sp as u64,
+            fp: frame as u64,
+            module: place.as_ref().and_then(|place| place.module),
+            func: place.as_ref().and_then(|place| place.func),
+            offset: place.as_ref().and_then(|place| place.offset),
+            location: place.as_ref().and_then(|place| place.location),
+            words,
+        });
+        below = frame;
+    }
+    frames
+}
+
 /// What a trap has beyond its code.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Details {
     pub(crate) pc: Option<u64>,
     pub(crate) registers: Option<Box<Registers>>,
     pub(crate) frames: Vec<Frame>,
+    pub(crate) top: Vec<u64>,
 }
 
 /// The words of a frame record: program counter, stack pointer, frame pointer, and how
 /// many words of stack were kept for it.
 const FRAME: usize = 4;
 
+/// Some words of the room: where they start, in words, and how many they are.
+#[derive(Clone, Copy)]
+struct Part {
+    at: usize,
+    len: usize,
+}
+
 /// The room a thread has for what a fault captures.
 pub(crate) struct Buffers {
     what: Capture,
-    registers: Box<[AtomicU64]>,
+    /// All of it. Nothing of it is the process's memory until a fault is recorded there.
+    room: Mapping,
+    registers: Part,
     has_registers: AtomicBool,
-    frames: Box<[AtomicU64]>,
+    frames: Part,
     frame_count: AtomicUsize,
-    words: Box<[AtomicU64]>,
-}
-
-fn zeroed(len: usize) -> Box<[AtomicU64]> {
-    (0..len).map(|_| AtomicU64::new(0)).collect()
-}
-
-fn put(buffer: &[AtomicU64], at: usize, value: u64) {
-    if let Some(word) = buffer.get(at) {
-        word.store(value, Ordering::Release);
-    }
-}
-
-fn get(buffer: &[AtomicU64], at: usize) -> u64 {
-    buffer.get(at).map_or(0, |word| word.load(Ordering::Acquire))
+    words: Part,
+    /// The words below the innermost frame's frame pointer, nearest first, and how many.
+    top: Part,
+    top_count: AtomicUsize,
 }
 
 impl Buffers {
     /// Room for what `what` asks for, or `None` if it asks for nothing.
-    pub(crate) fn new(what: Capture) -> Option<Self> {
+    pub(crate) fn new(what: Capture) -> Result<Option<Self>, Error> {
         if !what.registers && what.frames == 0 {
-            return None;
+            return Ok(None);
         }
+        let too_large = || Error::Internal("more of a fault to keep than the host can address");
+        let count = |words: u32| usize::try_from(words).map_err(|_| too_large());
         let registers = if what.registers { 3usize.saturating_add(GPRS).saturating_add(VECTORS.saturating_mul(2)) } else { 0 };
-        let frames = usize::try_from(what.frames).ok()?.saturating_mul(FRAME);
-        Some(Self {
+        let frames = count(what.frames)?.saturating_mul(FRAME);
+        let top = if frames == 0 { 0 } else { count(what.top_words)? };
+        let mut end = 0usize;
+        let mut part = |len: usize| {
+            let at = end;
+            end = end.saturating_add(len);
+            Part { at, len }
+        };
+        let (registers, frames, words, top) = (part(registers), part(frames), part(count(what.stack_words)?), part(top));
+        let bytes = end.checked_mul(8).and_then(|bytes| sys::round_to_pages(bytes.max(1))).ok_or_else(too_large)?;
+        Ok(Some(Self {
             what,
-            registers: zeroed(registers),
+            room: Mapping::accessible_above(bytes, 0)?,
+            registers,
             has_registers: AtomicBool::new(false),
-            frames: zeroed(frames),
+            frames,
             frame_count: AtomicUsize::new(0),
-            words: zeroed(usize::try_from(what.stack_words).ok()?),
-        })
+            words,
+            top,
+            top_count: AtomicUsize::new(0),
+        }))
+    }
+
+    fn place(part: Part, at: usize) -> Option<usize> {
+        (at < part.len).then_some(())?;
+        part.at.checked_add(at)?.checked_mul(8)
+    }
+
+    /// Stores word `at` of `part`. The fault handler's one way to write: a store into the
+    /// room, which takes no lock and allocates nothing.
+    fn put(&self, part: Part, at: usize, value: u64) {
+        let _ = Self::place(part, at).and_then(|offset| self.room.store_u64(offset, value));
+    }
+
+    fn get(&self, part: Part, at: usize) -> u64 {
+        Self::place(part, at).and_then(|offset| self.room.load_u64(offset)).unwrap_or(0)
     }
 
     /// Takes what `machine` has. Called by the fault handler: it stores into atomics and
@@ -152,37 +259,47 @@ impl Buffers {
     ) {
         if self.what.registers {
             let [pc, sp, _] = machine.position();
-            put(&self.registers, 0, pc as u64);
-            put(&self.registers, 1, sp as u64);
-            put(&self.registers, 2, machine.flags());
+            self.put(self.registers, 0, pc as u64);
+            self.put(self.registers, 1, sp as u64);
+            self.put(self.registers, 2, machine.flags());
             for at in 0..GPRS {
-                put(&self.registers, at.saturating_add(3), machine.gpr(at));
+                self.put(self.registers, at.saturating_add(3), machine.gpr(at));
             }
             for at in 0..VECTORS {
                 let [low, high] = machine.vector(at);
                 let place = at.saturating_mul(2).saturating_add(3).saturating_add(GPRS);
-                put(&self.registers, place, low);
-                put(&self.registers, place.saturating_add(1), high);
+                self.put(self.registers, place, low);
+                self.put(self.registers, place.saturating_add(1), high);
             }
             self.has_registers.store(true, Ordering::Release);
         }
         let [mut pc, mut sp, mut fp] = machine.position();
+        // The top of the innermost frame: down from its frame pointer, and not past its
+        // stack pointer, below which nothing is the frame's.
+        let mut top = 0usize;
+        while top < self.top.len {
+            let below = top.saturating_add(1).saturating_mul(8);
+            let Some(word) = fp.checked_sub(below).filter(|at| *at >= sp && at % 8 == 0).and_then(peek) else { break };
+            self.put(self.top, top, word);
+            top = top.saturating_add(1);
+        }
+        self.top_count.store(top, Ordering::Release);
         let (mut count, mut used) = (0usize, 0usize);
-        while count < self.frames.len() / FRAME {
+        while count < self.frames.len / FRAME {
             // The frame's own words: from its lowest address to the two its callee's
             // prologue pushed, the caller's frame pointer and the return address.
             let mut kept = 0u64;
             let mut at = sp;
             while at % 8 == 0 && fp.checked_add(16).is_some_and(|top| at < top) {
-                let Some(word) = peek(at).filter(|_| used < self.words.len()) else { break };
-                put(&self.words, used, word);
+                let Some(word) = peek(at).filter(|_| used < self.words.len) else { break };
+                self.put(self.words, used, word);
                 used = used.saturating_add(1);
                 kept = kept.saturating_add(1);
                 at = at.saturating_add(8);
             }
             let record = count.saturating_mul(FRAME);
             for (field, value) in [pc as u64, sp as u64, fp as u64, kept].into_iter().enumerate() {
-                put(&self.frames, record.saturating_add(field), value);
+                self.put(self.frames, record.saturating_add(field), value);
             }
             count = count.saturating_add(1);
             let caller = peek(fp).and_then(|fp| usize::try_from(fp).ok());
@@ -199,18 +316,18 @@ impl Buffers {
     }
 
     /// What the last fault left, as a trap carries it. Leaves the buffers empty.
-    pub(crate) fn take(&self) -> (Option<Box<Registers>>, Vec<Frame>) {
+    pub(crate) fn take(&self) -> (Option<Box<Registers>>, Vec<Frame>, Vec<u64>) {
         let registers = self.has_registers.swap(false, Ordering::AcqRel).then(|| {
             let mut all = Box::new(Registers::default());
             (all.pc, all.sp, all.flags) =
-                (get(&self.registers, 0), get(&self.registers, 1), get(&self.registers, 2));
+                (self.get(self.registers, 0), self.get(self.registers, 1), self.get(self.registers, 2));
             for (at, gpr) in all.gprs.iter_mut().enumerate() {
-                *gpr = get(&self.registers, at.saturating_add(3));
+                *gpr = self.get(self.registers, at.saturating_add(3));
             }
             for (at, vector) in all.vectors.iter_mut().enumerate() {
                 let low = at.saturating_mul(2).saturating_add(3).saturating_add(GPRS);
-                let high = get(&self.registers, low.saturating_add(1));
-                *vector = u128::from(get(&self.registers, low)) | (u128::from(high) << 64);
+                let high = self.get(self.registers, low.saturating_add(1));
+                *vector = u128::from(self.get(self.registers, low)) | (u128::from(high) << 64);
             }
             all
         });
@@ -219,9 +336,9 @@ impl Buffers {
         let mut used = 0usize;
         for frame in 0..count {
             let record = frame.saturating_mul(FRAME);
-            let field = |field: usize| get(&self.frames, record.saturating_add(field));
+            let field = |field: usize| self.get(self.frames, record.saturating_add(field));
             let kept = usize::try_from(field(3)).unwrap_or(0);
-            let words = (used..used.saturating_add(kept)).map(|at| get(&self.words, at)).collect();
+            let words = (used..used.saturating_add(kept)).map(|at| self.get(self.words, at)).collect();
             used = used.saturating_add(kept);
             // Every frame but the innermost is at the instruction after its call.
             let lookup = field(0).saturating_sub(u64::from(frame > 0));
@@ -237,6 +354,8 @@ impl Buffers {
                 words,
             });
         }
-        (registers, frames)
+        let top = self.top_count.swap(0, Ordering::AcqRel);
+        let top = (0..top).map(|at| self.get(self.top, at)).collect();
+        (registers, frames, top)
     }
 }

@@ -203,9 +203,11 @@ pub(crate) async fn cmd_run(
     }
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
-    // Skip tearing down the in-memory Wasmtime `ModuleCache` right before the CLI process exits:
-    // on macOS, dropping large compiled modules (`rustc`, `clang`, `clippy-driver`) invokes
-    // Apple `libunwind`'s O(N^2) `__deregister_frame` across hundreds of thousands of FDEs.
+    // Skip tearing down the in-memory `ModuleCache` right before the CLI process exits: the
+    // process gives everything back at once, and unmapping large compiled modules (`rustc`,
+    // `clang`, `clippy-driver`) one by one is work nobody waits for. (On Wasmtime it was
+    // slow on macOS, in Apple `libunwind`'s O(N^2) `__deregister_frame`; the engine registers
+    // no unwind tables.)
     std::mem::forget(host);
     Ok(exit_status(&out.outcome))
 }

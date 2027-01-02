@@ -20,17 +20,17 @@ use wasmos_aarch64::decode::{Op, decode_word};
 use wasmos_aarch64::{Cpu, Event, Fault};
 use wasmos_kernel::mem::GuestMem;
 use wasmos_kernel::signal::SIGTRAP;
-use wasmtime::{Caller, Func, Store};
+use wasmos_wasm_engine::{Func, FuncType, ValType};
 
 use super::super::{GuestBus, SLICE_BUDGET, proc_mem};
 use super::regfile::RegisterFile;
 use super::{stop, trap};
 use crate::dyn_code::{elf_of, with_code};
 use crate::epoch::HostYieldOutcome;
-use crate::fault::HostTrap;
+use crate::fault::{ExecResult, HostTrap, VmResult, classify_resource_error};
 use crate::linker::{host_yield_if_expired, lock_caller_kernel};
 use crate::os::Os;
-use crate::state::{StoreData, caller_task};
+use crate::proc_store::{Caller, Store, caller_task, host_func_raw, raw_words};
 
 /// Returned to `__a64_resume` when a signal is queued for the address in `a64.pc`.
 /// Every normal return address is 4-byte aligned, so the low two bits carry host outcomes.
@@ -40,8 +40,17 @@ const DELIVER_SIGNAL: i64 = 1;
 const MAKE_SYSCALL: i64 = 2;
 
 /// The function `submilli.__a64_resume` is bound to in `store`.
-pub(crate) fn bind(store: &mut Store<StoreData>) -> Func {
-    Func::wrap(store, resume)
+pub(crate) fn bind(store: &Store) -> VmResult<Func> {
+    let ty = FuncType::new([ValType::I64], [ValType::I64]);
+    host_func_raw(store, ty, |caller, slots| {
+        let [start_pc] = raw_words(slots);
+        let next = resume(caller, start_pc)?;
+        if let Some(slot) = slots.first_mut() {
+            slot.set_u64(next.cast_unsigned());
+        }
+        Ok(())
+    })
+    .map_err(classify_resource_error)
 }
 
 /// Control-flow instructions whose target (and fall-through) are block starts in translated code.
@@ -57,7 +66,7 @@ const fn is_terminator(op: Op) -> bool {
 /// The initial image of an AArch64 executable is mapped `RW` (not `RWX`), while the dynamic
 /// linker and shared libraries are mapped `RX`, so readable memory is checked here; callers
 /// reach `resume` only from inside a module's code table.
-fn fetch_word(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32, pc: u64) -> Result<Result<u32, Fault>, HostTrap> {
+fn fetch_word(caller: &mut Caller<'_, '_>, os: &Os, pid: i32, pc: u64) -> Result<Result<u32, Fault>, HostTrap> {
     let mem = proc_mem(caller, os, pid)?;
     let mut bytes = [0_u8; 4];
     if mem.read_into(pc, &mut bytes).is_ok() {
@@ -72,13 +81,13 @@ fn fetch_word(caller: &mut Caller<'_, StoreData>, os: &Os, pid: i32, pc: u64) ->
 
 /// Queues `event` for a signal handler if one can take it; otherwise ends the process.
 fn handle_fault(
-    caller: &mut Caller<'_, StoreData>,
+    caller: &mut Caller<'_, '_>,
     os: &Os,
     (pid, tid): (i32, i32),
     regs: &RegisterFile,
     cpu: &Cpu,
     event: Event,
-) -> wasmtime::Result<i64> {
+) -> ExecResult<i64> {
     let (sig, addr) = match event {
         Event::Fault(why) => trap::signal_of(why, cpu.pc()),
         _ => (SIGTRAP, cpu.pc()),
@@ -96,12 +105,12 @@ fn handle_fault(
     Ok(DELIVER_SIGNAL)
 }
 
-fn resume(mut caller: Caller<'_, StoreData>, start_pc: i64) -> wasmtime::Result<i64> {
-    let (os, pid, tid) = caller_task(&caller);
-    let regs = RegisterFile::of(&mut caller)?;
+fn resume(caller: &mut Caller<'_, '_>, start_pc: u64) -> ExecResult<i64> {
+    let (os, pid, tid) = caller_task(caller);
+    let regs = RegisterFile::of(caller)?;
     let mut cpu = Cpu::new(0);
-    regs.load(&mut caller, &mut cpu)?;
-    cpu.set_pc(start_pc.cast_unsigned());
+    regs.load(caller, &mut cpu)?;
+    cpu.set_pc(start_pc);
 
     let mut steps = 0_u64;
     let mut budget = SLICE_BUDGET;
@@ -109,35 +118,35 @@ fn resume(mut caller: Caller<'_, StoreData>, start_pc: i64) -> wasmtime::Result<
         let pc = cpu.pc();
         if pc & 3 != 0 {
             let event = Event::Fault(Fault::Misaligned { addr: pc });
-            return handle_fault(&mut caller, &os, (pid, tid), &regs, &cpu, event);
+            return handle_fault(caller, &os, (pid, tid), &regs, &cpu, event);
         }
         // Never step generated code here: return so the code directory hands it to `elf.rs`.
-        if elf_of(&caller).is_some_and(|elf| elf.holds(pc)) {
-            regs.store(&mut caller, &cpu)?;
+        if elf_of(caller, |elf| elf.holds(pc)).unwrap_or(false) {
+            regs.store(caller, &cpu)?;
             return Ok(pc.cast_signed());
         }
-        let word = match fetch_word(&mut caller, &os, pid, pc)? {
+        let word = match fetch_word(caller, &os, pid, pc)? {
             Ok(word) => word,
-            Err(why) => return handle_fault(&mut caller, &os, (pid, tid), &regs, &cpu, Event::Fault(why)),
+            Err(why) => return handle_fault(caller, &os, (pid, tid), &regs, &cpu, Event::Fault(why)),
         };
         let inst = decode_word(word);
         if inst.op == Op::Svc {
-            regs.store(&mut caller, &cpu)?;
-            regs.set_pc(&mut caller, pc)?;
+            regs.store(caller, &cpu)?;
+            regs.set_pc(caller, pc)?;
             return Ok(MAKE_SYSCALL);
         }
         // `brk` and illegal instructions are always block starts in translated code.
         // Once we have stepped at least one instruction, hand them back to translated code.
         if steps > 0 && matches!(inst.op, Op::Brk | Op::Illegal) {
-            regs.store(&mut caller, &cpu)?;
+            regs.store(caller, &cpu)?;
             return Ok(pc.cast_signed());
         }
         if inst.op == Op::IcIvau {
             let line = cpu.x(inst.rd) & !(ICACHE_LINE.wrapping_sub(1));
-            with_code(&mut caller, |code| code.line_changed(line, line.saturating_add(ICACHE_LINE)));
+            with_code(caller, |code| code.line_changed(line, line.saturating_add(ICACHE_LINE)));
         }
         let outcome = {
-            let mut bus = GuestBus::new(proc_mem(&mut caller, &os, pid)?, &*os.clock);
+            let mut bus = GuestBus::new(proc_mem(caller, &os, pid)?, &*os.clock);
             wasmos_aarch64::step(&mut cpu, &mut bus, word)
         };
         match outcome {
@@ -145,19 +154,19 @@ fn resume(mut caller: Caller<'_, StoreData>, start_pc: i64) -> wasmtime::Result<
                 steps = steps.saturating_add(1);
                 budget = budget.saturating_sub(1);
                 if is_terminator(inst.op) && cpu.pc() & 3 == 0 {
-                    regs.store(&mut caller, &cpu)?;
+                    regs.store(caller, &cpu)?;
                     return Ok(cpu.pc().cast_signed());
                 }
             }
             Err(event @ (Event::Fault(_) | Event::Brk)) => {
-                return handle_fault(&mut caller, &os, (pid, tid), &regs, &cpu, event);
+                return handle_fault(caller, &os, (pid, tid), &regs, &cpu, event);
             }
             Err(other) => return Err(stop(&cpu, other).into()),
         }
         if budget == 0 {
-            if let HostYieldOutcome::Yielded { signal_pending: true } = host_yield_if_expired(&mut caller)? {
-                regs.store(&mut caller, &cpu)?;
-                regs.set_pc(&mut caller, cpu.pc())?;
+            if let HostYieldOutcome::Yielded { signal_pending: true } = host_yield_if_expired(caller)? {
+                regs.store(caller, &cpu)?;
+                regs.set_pc(caller, cpu.pc())?;
                 return Ok(DELIVER_SIGNAL);
             }
             budget = SLICE_BUDGET;

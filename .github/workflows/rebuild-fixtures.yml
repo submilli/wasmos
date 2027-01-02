@@ -60,9 +60,6 @@ jobs:
             --toolchain-digest "$TOOLCHAIN_DIGEST" \
             --toolchain-label "$TOOLCHAIN_LABEL"
 
-      - name: Vendor and patch Wasmtime
-        run: python3 scripts/apply-wasmtime-patch.py
-
       - name: Verify rebuilt fixtures under kernel and conformance runner
         run: |
           python3 scripts/check-fixtures.py

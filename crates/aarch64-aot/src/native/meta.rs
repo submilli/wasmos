@@ -3,7 +3,7 @@
 //!
 //! When a memory instruction in native arm64 own code traps, the host's CPU registers and the
 //! top of the entry thunk's frame hold the exact guest architectural state (`Arm64TrapRegs` +
-//! `FrameStack::frame_top`). This metadata records where each guest register lives — both the
+//! the words the engine keeps of the top of its frame). This metadata records where each guest register lives — both the
 //! module's canonical [`Regs`] plan and any borrowing loops ([`Loan`]) — right inside the
 //! compiled module's `.text` tail so fault recovery works identically on cold compiles and
 //! warm `.cwasm` cache hits.
@@ -194,29 +194,19 @@ impl RegMap {
     }
 }
 
-/// Reconstructs the guest [`Cpu`] state from a trapping arm64 own-code frame's host registers
-/// and the top words below `fp` (`FrameStack::frame_top`).
+/// Reconstructs the guest [`Cpu`] state from a trapping arm64 own-code frame: the host's
+/// registers `x0` to `x30` and `v0` to `v31`, and the words below the frame pointer, nearest
+/// first (slot `n` is the word at `fp - 8 * (n + 1)`). `None` if any of them is not there.
 #[must_use]
 pub fn recover_cpu(
     regs: &Regs,
     pc: u64,
-    host_x: &[u64; 31],
+    host_x: &[u64],
     pstate: u64,
-    host_v: &[u128; 32],
-    fp: usize,
-    frame_top: Option<(usize, &[usize])>,
+    host_v: &[u128],
+    frame_top: &[u64],
 ) -> Option<Cpu> {
-    let (top_base, top_words) = frame_top?;
-    let word_bytes = core::mem::size_of::<usize>();
-    let read_slot = |slot_idx: u8| -> Option<u64> {
-        let down = usize::from(slot_idx).checked_add(1)?.checked_mul(8)?;
-        let addr = fp.checked_sub(down)?;
-        let rel = addr.checked_sub(top_base)?;
-        if !rel.is_multiple_of(word_bytes) {
-            return None;
-        }
-        top_words.get(rel.checked_div(word_bytes)?).map(|&w| w as u64)
-    };
+    let read_slot = |slot_idx: u8| -> Option<u64> { frame_top.get(usize::from(slot_idx)).copied() };
     let read_host = |reg: u8| -> Option<u64> { host_x.get(usize::from(reg)).copied() };
     let mem_base = read_host(regs.mem)?;
 
@@ -240,8 +230,8 @@ pub fn recover_cpu(
     cpu.set_fpcr(read_slot(slot::FPCR)? & FPCR_MASK);
     cpu.set_fpsr(read_slot(slot::FPSR)? & FPSR_MASK);
     cpu.set_tpidr(read_slot(slot::TPIDR)?);
-    for (reg, &val) in host_v.iter().enumerate() {
-        cpu.vregs_mut().set(reg as u8, val);
+    for reg in 0..32_u8 {
+        cpu.vregs_mut().set(reg, *host_v.get(usize::from(reg))?);
     }
     Some(cpu)
 }
@@ -281,15 +271,10 @@ mod tests {
         let mem_base = 0x1_0000_0000_u64;
         host_x[usize::from(local.mem)] = mem_base;
         host_x[usize::from(local.stack())] = mem_base + 0x104_fff0;
-        let fp = 0x7fff_0000_usize;
-        let top_words_count = 32_usize;
-        let top_base = fp - top_words_count * core::mem::size_of::<usize>();
-        let mut top = vec![0_usize; top_words_count];
+        let mut top = vec![0_u64; usize::from(slot::COUNT)];
         let mut set_slot = |slot_idx: u8, val: u64| {
-            let addr = fp - (usize::from(slot_idx) + 1) * 8;
-            let idx = (addr - top_base) / core::mem::size_of::<usize>();
-            if let Some(cell) = top.get_mut(idx) {
-                *cell = val as usize;
+            if let Some(cell) = top.get_mut(usize::from(slot_idx)) {
+                *cell = val;
             }
         };
         set_slot(slot::FPCR, 0x0200_0000);
@@ -307,8 +292,12 @@ mod tests {
         for (i, v) in host_v.iter_mut().enumerate() {
             *v = 0xabcd_0000_0000_0000_u128 | (i as u128);
         }
-        let cpu = recover_cpu(&local, 0x2010, &host_x, 0xa000_0000, &host_v, fp, Some((top_base, &top)))
+        let cpu = recover_cpu(&local, 0x2010, &host_x, 0xa000_0000, &host_v, &top)
             .unwrap_or_else(|| panic!("recover_cpu failed"));
+        // A frame or a register file that was not captured whole is no state at all.
+        assert!(recover_cpu(&local, 0x2010, &host_x, 0, &host_v, &top[..usize::from(slot::FPCR)]).is_none());
+        assert!(recover_cpu(&local, 0x2010, &host_x[..16], 0, &host_v, &top).is_none());
+        assert!(recover_cpu(&local, 0x2010, &host_x, 0, &host_v[..16], &top).is_none());
         assert_eq!(cpu.pc(), 0x2010);
         assert_eq!(cpu.x(SP), 0x104_fff0);
         assert_eq!(cpu.nzcv(), 0xa000_0000);

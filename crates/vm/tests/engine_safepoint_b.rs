@@ -1,49 +1,24 @@
+//! M0-20: a handler interrupts a loop that calls nothing, and a thread's entry runs no poll
+//! (`docs/arch.md` §10.1, §15; `docs/wasm-engine.md` §3.7). The modules are compiled by
+//! `Host::compile`, which names the poll function and the unpolled entries to the engine; see
+//! `engine_safepoint_a.rs`.
+
 #![allow(clippy::panic)]
 
+mod safepoint_rig;
 mod wasm_builders;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use wasmos_abi::{kernel_block, EXPORT_SIGNAL_POLL};
 use wasmos_kernel::vfs::BaseImage;
 use wasmos_vm::{Host, HostConfig, KernelError, OsConfig};
-use wasmtime::{Engine, FiberStep, FuncType, Global, Linker, Module, Store, Tag, TagType, ValType};
+use wasmos_wasm_engine::{Extern, FuncType, Instance, Progress, Store, Tag, Thread, ValType};
 
+use safepoint_rig::{Sliced, compile, func, global};
 use wasm_builders::{
-    op_call, op_i32, op_i64, op_mem, push_uleb, run_async, safepoint_engine, TestResult, WasmMod,
+    op_call, op_i32, op_i64, op_mem, push_uleb, run_async, TestResult, WasmMod,
 };
-
-fn step_fiber_until_global_eq(
-    engine: &Engine,
-    store: &mut Store<()>,
-    fid: u64,
-    flag_global: &Global,
-    expected: i32,
-) -> TestResult {
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop);
-    let eng_bg = engine.clone();
-    let handle = std::thread::spawn(move || {
-        while !stop_bg.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(1));
-            eng_bg.increment_epoch();
-        }
-    });
-    let res = (|| -> TestResult {
-        loop {
-            let step = run_async(store.step_task_fiber(fid))?;
-            assert_eq!(step, FiberStep::Suspended);
-            if flag_global.get(&mut *store).i32() == Some(expected) {
-                return Ok(());
-            }
-        }
-    })();
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
-    res
-}
 
 fn build_v2_signal_poll_ops(
     deliver_idx: u32,
@@ -268,26 +243,19 @@ fn engine_safepoint_interrupts_call_free_infinite_loop_static_and_imported() -> 
         memory_max: 64 << 20,
         ..OsConfig::default()
     };
-    let host = Arc::new(
-        Host::new(HostConfig::default()).map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?,
-    );
+    let host = Arc::new(Host::new(HostConfig::default()).map_err(|e| format!("{e:?}"))?);
     let (out, budget) = run_async(async {
         let handle = host.create_os(cfg)?.start().await?;
         let budget = Arc::clone(handle.budget());
         Ok::<_, KernelError>((handle.wait().await, budget))
     })
-    .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+    .map_err(|e| format!("{e:?}"))?;
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, b"ONE\nTWO\n");
     assert_eq!(budget.used(), 0);
 
     // Part B: Imported `env.__submilli_signal_poll` interrupts `(loop (br 0))` in a separate module.
-    let engine = safepoint_engine()?;
-    let mut store = Store::new(&engine, ());
-    let tag_ty = TagType::new(FuncType::new(&engine, [ValType::I64], []));
-    let done_tag = Tag::new(&mut store, &tag_ty)?;
-
-    let mut libc_m = WasmMod::default();
+    let mut libc_m = WasmMod { target_flags: Some(0), ..WasmMod::default() };
     let libc_void = libc_m.add_type(&[], &[]);
     let libc_tag_ty = libc_m.add_type(&[0x7e], &[]);
     libc_m.import_tags.push(("env", "done", libc_tag_ty));
@@ -299,7 +267,7 @@ fn engine_safepoint_interrupts_call_free_infinite_loop_static_and_imported() -> 
         .push((libc_void, Vec::new(), libc_poll_ops));
     libc_m.exports.push((EXPORT_SIGNAL_POLL, 0x00, 0));
 
-    let mut app_m = WasmMod::default();
+    let mut app_m = WasmMod { target_flags: Some(0), ..WasmMod::default() };
     let app_void = app_m.add_type(&[], &[]);
     let app_tag_ty = app_m.add_type(&[0x7e], &[]);
     app_m
@@ -319,31 +287,24 @@ fn engine_safepoint_interrupts_call_free_infinite_loop_static_and_imported() -> 
     app_m.exports.push(("caught_val", 0x03, 0));
     app_m.exports.push(("in_loop", 0x03, 1));
 
-    let libc_mod = Module::new(&engine, libc_m.encode())?;
-    let app_mod = Module::new(&engine, app_m.encode())?;
-    let mut linker = Linker::new(&engine);
-    linker.define(&store, "env", "done", done_tag)?;
-    let libc_inst = run_async(linker.instantiate_async(&mut store, &libc_mod))?;
-    let poll_fn = libc_inst
-        .get_func(&mut store, EXPORT_SIGNAL_POLL)
-        .ok_or_else(|| wasmtime::Error::msg("missing libc poll"))?;
-    linker.define(&store, "env", EXPORT_SIGNAL_POLL, poll_fn)?;
-    let app_inst = run_async(linker.instantiate_async(&mut store, &app_mod))?;
-    let run_fn = app_inst.get_typed_func::<(), ()>(&mut store, "run")?;
-    let caught_g = app_inst
-        .get_global(&mut store, "caught_val")
-        .ok_or_else(|| wasmtime::Error::msg("missing caught_val"))?;
-    let in_loop_g = app_inst
-        .get_global(&mut store, "in_loop")
-        .ok_or_else(|| wasmtime::Error::msg("missing in_loop"))?;
+    let libc_mod = compile(&host, &libc_m.encode())?;
+    let app_mod = compile(&host, &app_m.encode())?;
+    let store = Store::new(libc_mod.engine());
+    let mut setup = Thread::new(&store)?;
+    let done_tag = Tag::new(&store, FuncType::new([ValType::I64], []))?;
+    let libc_inst = Instance::new(&store, &libc_mod, &[Extern::Tag(done_tag)], &mut setup)?;
+    let poll_fn = func(&store, libc_inst, EXPORT_SIGNAL_POLL)?;
+    let imports = [Extern::Func(poll_fn), Extern::Tag(done_tag)];
+    let app_inst = Instance::new(&store, &app_mod, &imports, &mut setup)?;
+    let caught_g = global(&store, app_inst, "caught_val")?;
+    let in_loop_g = global(&store, app_inst, "in_loop")?;
 
-    store.epoch_deadline_release_task_fiber(1);
-    store.set_epoch_deadline(1);
-    let fid = store.spawn_task_fiber(run_fn, ())?;
-    step_fiber_until_global_eq(&engine, &mut store, fid, &in_loop_g, 1)?;
-    store.request_signal_poll();
-    assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Completed);
-    assert_eq!(caught_g.get(&mut store).i64(), Some(42));
+    let mut run = Sliced::new(&store, func(&store, app_inst, "run")?, &[])?;
+    run.step_until_global_eq(in_loop_g, 1)?;
+    run.request_poll();
+    // At most the tick that was on its way yields once more; only the poll ends the loop.
+    assert!(run.finish()? <= 1);
+    assert_eq!(run.global(caught_g)?.i64(), Some(42));
     Ok(())
 }
 
@@ -353,7 +314,7 @@ fn engine_safepoint_interrupts_call_free_infinite_loop_static_and_imported() -> 
 // loop headers inside `__submilli_thread_start` still preempt and poll signals normally.
 #[test]
 fn thread_start_entry_omits_signal_poll_until_body_runs() -> TestResult {
-    let mut m = WasmMod::default();
+    let mut m = WasmMod { target_flags: Some(0), ..WasmMod::default() };
     let ty_void = m.add_type(&[], &[]);
     let ty_i64_void = m.add_type(&[0x7e], &[]);
     // global 0 = tls_ready, global 1 = polled_before_tls, global 2 = polled_after_tls
@@ -376,79 +337,74 @@ fn thread_start_entry_omits_signal_poll_until_body_runs() -> TestResult {
     m.defined_funcs = vec![
         (ty_void, Vec::new(), poll_ops),
         (ty_i64_void, Vec::new(), tstart_ops),
+        (ty_void, Vec::new(), Vec::new()), // Func 2: an entry like any other.
     ];
     m.exports = vec![
         (EXPORT_SIGNAL_POLL, 0x00, 0),
         ("__submilli_thread_start", 0x00, 1),
+        ("other_entry", 0x00, 2),
         ("tls_ready", 0x03, 0),
         ("polled_before_tls", 0x03, 1),
         ("polled_after_tls", 0x03, 2),
     ];
 
-    let engine = safepoint_engine()?;
-    let module = Module::new(&engine, m.encode())?;
-    let linker = Linker::new(&engine);
+    let host = Host::new(HostConfig::default()).map_err(|e| format!("{e:?}"))?;
+    let module = compile(&host, &m.encode())?;
+    let engine = module.engine().clone();
+    let start = |store: &Store| -> Result<(Sliced, Instance), wasm_builders::TestError> {
+        let inst = Instance::new(store, &module, &[], &mut Thread::new(store)?)?;
+        let tstart = func(store, inst, "__submilli_thread_start")?;
+        Ok((Sliced::new(store, tstart, &[wasmos_wasm_engine::Val::I64(0)])?, inst))
+    };
 
     // Case 1: Signal poll already requested before `__submilli_thread_start` first executes.
     {
-        let mut store = Store::new(&engine, ());
-        let inst = run_async(linker.instantiate_async(&mut store, &module))?;
-        let tstart = inst.get_typed_func::<i64, ()>(&mut store, "__submilli_thread_start")?;
-        let tls_ready = inst
-            .get_global(&mut store, "tls_ready")
-            .ok_or_else(|| wasmtime::Error::msg("missing tls_ready"))?;
-        let before = inst
-            .get_global(&mut store, "polled_before_tls")
-            .ok_or_else(|| wasmtime::Error::msg("missing polled_before_tls"))?;
-        let after = inst
-            .get_global(&mut store, "polled_after_tls")
-            .ok_or_else(|| wasmtime::Error::msg("missing polled_after_tls"))?;
+        let store = Store::new(&engine);
+        let (mut run, inst) = start(&store)?;
+        let tls_ready = global(&store, inst, "tls_ready")?;
+        let before = global(&store, inst, "polled_before_tls")?;
+        let after = global(&store, inst, "polled_after_tls")?;
 
-        store.epoch_deadline_release_task_fiber(1);
-        store.set_epoch_deadline(1);
-        store.request_signal_poll();
-        let fid = store.spawn_task_fiber(tstart, 0)?;
-        step_fiber_until_global_eq(&engine, &mut store, fid, &tls_ready, 1)?;
-        assert_eq!(before.get(&mut store).i32(), Some(0));
-
-        store.request_signal_poll();
-        assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Completed);
-        assert_eq!(before.get(&mut store).i32(), Some(0));
-        assert_eq!(after.get(&mut store).i32(), Some(1));
+        run.request_poll();
+        // The poll that waited is run by the first safepoint of the loop, after the body
+        // has set `tls_ready`, and that ends the loop.
+        assert!(run.finish()? <= 1);
+        assert_eq!(run.global(tls_ready)?.i32(), Some(1));
+        assert_eq!(run.global(before)?.i32(), Some(0));
+        assert_eq!(run.global(after)?.i32(), Some(1));
     }
 
     // Case 2: Preempted at `__submilli_thread_start` entry before the body runs, then a signal
     // arrives before resume (the exact `pthread_cancel` race).
     {
-        let mut store = Store::new(&engine, ());
-        let inst = run_async(linker.instantiate_async(&mut store, &module))?;
-        let tstart = inst.get_typed_func::<i64, ()>(&mut store, "__submilli_thread_start")?;
-        let tls_ready = inst
-            .get_global(&mut store, "tls_ready")
-            .ok_or_else(|| wasmtime::Error::msg("missing tls_ready"))?;
-        let before = inst
-            .get_global(&mut store, "polled_before_tls")
-            .ok_or_else(|| wasmtime::Error::msg("missing polled_before_tls"))?;
-        let after = inst
-            .get_global(&mut store, "polled_after_tls")
-            .ok_or_else(|| wasmtime::Error::msg("missing polled_after_tls"))?;
+        let store = Store::new(&engine);
+        let (mut run, inst) = start(&store)?;
+        let tls_ready = global(&store, inst, "tls_ready")?;
+        let before = global(&store, inst, "polled_before_tls")?;
+        let after = global(&store, inst, "polled_after_tls")?;
 
-        store.epoch_deadline_release_task_fiber(1);
-        store.set_epoch_deadline(1);
         engine.increment_epoch();
-        let fid = store.spawn_task_fiber(tstart, 0)?;
-        assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Suspended);
-        assert_eq!(tls_ready.get(&mut store).i32(), Some(0));
-        assert_eq!(before.get(&mut store).i32(), Some(0));
+        assert_eq!(run.step()?, Progress::Yielded);
+        assert_eq!(run.global(tls_ready)?.i32(), Some(0));
+        assert_eq!(run.global(before)?.i32(), Some(0));
 
-        store.request_signal_poll();
-        step_fiber_until_global_eq(&engine, &mut store, fid, &tls_ready, 1)?;
-        assert_eq!(before.get(&mut store).i32(), Some(0));
+        run.request_poll();
+        assert!(run.finish()? <= 1);
+        assert_eq!(run.global(tls_ready)?.i32(), Some(1));
+        assert_eq!(run.global(before)?.i32(), Some(0));
+        assert_eq!(run.global(after)?.i32(), Some(1));
+    }
 
-        store.request_signal_poll();
-        assert_eq!(run_async(store.step_task_fiber(fid))?, FiberStep::Completed);
-        assert_eq!(before.get(&mut store).i32(), Some(0));
-        assert_eq!(after.get(&mut store).i32(), Some(1));
+    // Case 3: the entry of any other function does run a poll that was asked for, which is
+    // what the two cases above would show if `__submilli_thread_start` were not named.
+    {
+        let store = Store::new(&engine);
+        let inst = Instance::new(&store, &module, &[], &mut Thread::new(&store)?)?;
+        let before = global(&store, inst, "polled_before_tls")?;
+        let mut run = Sliced::new(&store, func(&store, inst, "other_entry")?, &[])?;
+        run.request_poll();
+        assert_eq!(run.finish()?, 0);
+        assert_eq!(run.global(before)?.i32(), Some(1));
     }
 
     Ok(())

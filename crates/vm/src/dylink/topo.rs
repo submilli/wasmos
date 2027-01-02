@@ -15,7 +15,7 @@ use wasmos_kernel::dylink::{
 use wasmos_kernel::signal::SIGKILL;
 use wasmos_kernel::state::KernelState;
 use wasmos_kernel::vfs::{BindWalkResult, PathPlan, PathSeg, ProcView};
-use wasmtime::Module;
+use wasmos_wasm_engine::Module;
 
 use crate::error::{GuestFault, KernelBug};
 use crate::fault::{VmError, VmResult};
@@ -420,3 +420,23 @@ pub(super) async fn collect_needed_topological(
     }
     Ok(postorder)
 }
+/// Where each of `discovered` goes in one region of the process's memory: the offset and
+/// size of each, the largest alignment any needs, and the bytes to ask for.
+pub(super) fn dlopen_vma_layout(discovered: &[DiscoveredDso]) -> (Vec<(u64, u64)>, u64, u64) {
+    let mut rel_cursor = 0_u64;
+    let mut max_align = 4096_u64;
+    let mut rel_offsets = Vec::with_capacity(discovered.len());
+    for disc in discovered {
+        let align = disc.dylink.mem_align_bytes().max(4096);
+        max_align = max_align.max(align);
+        rel_cursor = crate::memory::align_up_pow2(rel_cursor, align);
+        let sz = disc.dylink.mem_size.max(16);
+        rel_offsets.push((rel_cursor, sz));
+        rel_cursor = rel_cursor.saturating_add(sz);
+    }
+    let head_pad = max_align.saturating_sub(crate::memory::WASM_PAGE_SIZE);
+    let needed_pages = crate::memory::bytes_to_pages(rel_cursor.saturating_add(head_pad)).max(1);
+    let alloc_bytes = needed_pages.saturating_mul(crate::memory::WASM_PAGE_SIZE);
+    (rel_offsets, max_align, alloc_bytes)
+}
+

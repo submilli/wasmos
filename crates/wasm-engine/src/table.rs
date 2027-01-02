@@ -252,6 +252,29 @@ impl TableData {
     }
 }
 
+impl TableData {
+    /// `table.init` from a list of what `reference` makes a reference of, with no list of
+    /// the references in between. Checks the bounds before writing anything; `None` if
+    /// something of the list has no reference.
+    pub(crate) fn init_with<T: Copy>(
+        &self,
+        dst: u64,
+        items: &[T],
+        reference: impl Fn(T) -> Option<u64>,
+    ) -> Option<bool> {
+        let len = u64::try_from(items.len()).ok()?;
+        if !dst.checked_add(len).is_some_and(|end| end <= self.len()) {
+            return Some(false);
+        }
+        let Some(mapping) = self.mapping.as_ref() else {
+            return Some(items.is_empty());
+        };
+        let offset = usize::try_from(dst).ok()?.checked_mul(8)?;
+        mapping.store_words(offset, items, reference)?;
+        Some(true)
+    }
+}
+
 /// A handle to a table of a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Table(pub(crate) Handle);
@@ -301,6 +324,22 @@ impl Table {
         }
         let bits = value.to_bits_in(store)?;
         data.set(index, bits).ok_or_else(outside)
+    }
+
+    /// Sets the `len` elements from `index` on to `value`, or none of them if they are not
+    /// all inside the table.
+    pub fn fill(&self, store: &Store, index: u64, value: Val, len: u64) -> Result<(), Error> {
+        let data = store.table(self.0)?;
+        let element = data.ty().element;
+        if value.ty() != element.val_type() {
+            return Err(Error::Arguments(format!("a {} for a table of {element}", value.ty())));
+        }
+        let bits = value.to_bits_in(store)?;
+        if data.fill(index, bits, len) {
+            Ok(())
+        } else {
+            Err(Error::Arguments("elements outside the table".to_string()))
+        }
     }
 
     /// Grows the table by `delta` elements initialized to `init`, returning the old size, or
